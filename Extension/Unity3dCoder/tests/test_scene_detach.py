@@ -468,3 +468,26 @@ def test_input_validation_without_launching_unity(tools_module, service, workspa
 
     with pytest.raises(ToolValidationError):
         tool.execute(**_arguments(workspace, game_object="  "))
+
+
+def test_detach_script_mengandung_using_System_Reflection(
+    tools_module, monkeypatch, service, workspace
+):
+    """Regresi: template C# wajib punya ``using System.Reflection;``.
+
+    Tanpa using itu ``Assembly`` (dipakai saat me-resolve nama class script)
+    tidak bisa di-compile, Unity gagal compile, script editor sementara tidak
+    menulis file hasil JSON -> scene_detach gagal.
+    """
+    # 1. langsung pada template
+    assert "using System.Reflection;" in tools_module._DETACH_SCRIPT_TEMPLATE
+    assert "Assembly" in tools_module._DETACH_SCRIPT_TEMPLATE
+
+    # 2. dan pada script C# yang benar-benar di-generate untuk Unity
+    fake = FakeUnityCli(scene=workspace["scene"])
+    result = _detach(tools_module, monkeypatch, fake, service, workspace)
+    assert result["status"] == "ok", result
+    assert "using System.Reflection;" in fake.script_source
+    # the using must sit in the header block (before the class declaration)
+    header = fake.script_source.split("public static class")[0]
+    assert "using System.Reflection;" in header
