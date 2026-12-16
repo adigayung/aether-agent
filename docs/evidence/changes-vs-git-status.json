@@ -1,0 +1,112 @@
+{
+  "changes_chip": "Changes: 0",
+  "ui_change_count": 4,
+  "ui_changes": [
+    {
+      "status": "A",
+      "path": ".tmp_run_server.py"
+    },
+    {
+      "status": "M",
+      "path": ".tmp_verify_history_500.py"
+    },
+    {
+      "status": "A",
+      "path": ".tmp_debug_click.py"
+    },
+    {
+      "status": "A",
+      "path": ".tmp_check_changes_parity.py"
+    }
+  ],
+  "git_status_count": 16,
+  "git_status": [
+    {
+      "status": "M",
+      "path": "data/aether.db"
+    },
+    {
+      "status": "M",
+      "path": "web/django_app/api/services.py"
+    },
+    {
+      "status": "??",
+      "path": ".tmp_check_changes_parity.py"
+    },
+    {
+      "status": "??",
+      "path": ".tmp_verify_history_500.py"
+    },
+    {
+      "status": "??",
+      "path": "docs/evidence/01-launcher.png"
+    },
+    {
+      "status": "??",
+      "path": "docs/evidence/02-workbench.png"
+    },
+    {
+      "status": "??",
+      "path": "docs/evidence/03-history-list.png"
+    },
+    {
+      "status": "??",
+      "path": "docs/evidence/04-history-task-opened.png"
+    },
+    {
+      "status": "??",
+      "path": "docs/evidence/05-completed-task-activity.png"
+    },
+    {
+      "status": "??",
+      "path": "docs/evidence/06-history-report.png"
+    },
+    {
+      "status": "??",
+      "path": "docs/evidence/07-live-changes-vs-git-status.png"
+    },
+    {
+      "status": "??",
+      "path": "docs/evidence/before-500-attributeerror.txt"
+    },
+    {
+      "status": "??",
+      "path": "docs/evidence/before-500-raw-debug-page.html"
+    },
+    {
+      "status": "??",
+      "path": "docs/evidence/changes-vs-git-status.json"
+    },
+    {
+      "status": "??",
+      "path": "docs/evidence/history-500-verification.json"
+    },
+    {
+      "status": "??",
+      "path": "docs/fix-history-500.md"
+    }
+  ],
+  "paths_identical": false,
+  "only_in_ui": [
+    ".tmp_debug_click.py",
+    ".tmp_run_server.py"
+  ],
+  "only_in_git": [
+    "data/aether.db",
+    "docs/evidence/01-launcher.png",
+    "docs/evidence/02-workbench.png",
+    "docs/evidence/03-history-list.png",
+    "docs/evidence/04-history-task-opened.png",
+    "docs/evidence/05-completed-task-activity.png",
+    "docs/evidence/06-history-report.png",
+    "docs/evidence/07-live-changes-vs-git-status.png",
+    "docs/evidence/before-500-attributeerror.txt",
+    "docs/evidence/before-500-raw-debug-page.html",
+    "docs/evidence/changes-vs-git-status.json",
+    "docs/evidence/history-500-verification.json",
+    "docs/fix-history-500.md",
+    "web/django_app/api/services.py"
+  ],
+  "env_in_changes": false,
+  "env_in_git_status": false
+}

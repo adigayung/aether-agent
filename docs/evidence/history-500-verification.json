@@ -1,0 +1,219 @@
+{
+  "task_log_before": {
+    "size": 426925,
+    "mtime": 1797441368.400455
+  },
+  "server_health": true,
+  "curl": {
+    "history_detail_task": {
+      "status": "200",
+      "body_len": 4888,
+      "body_head": "{\"task_id\": \"56983455188546159b4a1ef003eb9cc4\", \"first_timestamp\": \"2026-12-16T17:11:40.344407+00:00\", \"last_timestamp\": \"2026-12-16T17:16:08.400455+00:00\", \"status\": \"completed\", "
+    },
+    "history_detail_unknown": {
+      "status": "404",
+      "body_len": 110,
+      "body_head": "{\"error\": {\"code\": \"not_found\", \"message\": \"Task 'deadbeefdeadbeefdeadbeefdeadbeef' tidak ditemukan di log.\"}}"
+    },
+    "history_list": {
+      "status": "200",
+      "body_len": 87502,
+      "body_head": "{\"tasks\": [{\"task_id\": \"05ca44d6c80c4f1c9b7e4333f36d1e8b\", \"first_timestamp\": \"2026-12-16T17:54:30.803905+00:00\", \"last_timestamp\": \"2026-12-16T18:06:20.731989+00:00\", \"status\": \"i"
+    },
+    "activity": {
+      "status": "200",
+      "body_len": 426806,
+      "body_head": "{\"task_id\": \"56983455188546159b4a1ef003eb9cc4\", \"events\": [{\"timestamp\": \"2026-12-16T17:11:40.344407+00:00\", \"task_id\": \"56983455188546159b4a1ef003eb9cc4\", \"event\": \"task_requested"
+    },
+    "report": {
+      "status": "200",
+      "body_len": 2699,
+      "body_head": "{\"task_id\": \"56983455188546159b4a1ef003eb9cc4\", \"status\": \"completed\", \"report\": \"## Ringkasan pekerjaan\\n\\n### 1. Perubahan source\\nFile: `Extension/Unity3dCoder/tools/ui_build_sa"
+    },
+    "set_active_project": {
+      "status": "200",
+      "body_len": 322,
+      "body_head": "{\"active_project\": {\"id\": \"dc718c6b1d3241f7a437e7c93d867f87\", \"name\": \"AETHER\", \"path\": \"J:\\\\AETHER_DI_EDIT\\\\aether-agent\", \"created_at\": \"2026-10-02T17:22:12.265792+00:00\", \"updat"
+    },
+    "restore_active_project": {
+      "status": "200",
+      "body_len": 290,
+      "body_head": "{\"active_project\": {\"id\": \"49ee3a771624499e91048ced1f9d91e2\", \"name\": \"Recap_Film\", \"path\": \"K:\\\\Recap_Film\", \"created_at\": \"2026-10-15T01:23:30.189361+00:00\", \"updated_at\": \"2026-"
+    }
+  },
+  "playwright": {
+    "live_changes": {
+      "count": 0,
+      "paths": [],
+      "git_status_paths": [
+        "data/aether.db",
+        "web/django_app/api/services.py",
+        ".tmp_curl_body.txt",
+        ".tmp_final_verify.txt",
+        "docs/evidence/01-launcher.png",
+        "docs/evidence/02-workbench.png",
+        "docs/evidence/03-history-list.png",
+        "docs/evidence/04-history-task-opened.png",
+        "docs/evidence/05-completed-task-activity.png",
+        "docs/evidence/06-history-report.png",
+        "docs/evidence/07-live-changes-vs-git-status.png",
+        "docs/evidence/before-500-attributeerror.txt",
+        "docs/evidence/before-500-raw-debug-page.html",
+        "docs/evidence/changes-vs-git-status.json",
+        "docs/evidence/history-500-verification.json",
+        "docs/fix-history-500.md",
+        "scripts/check_history_500.py"
+      ],
+      "git_status_count": 17,
+      "paths_equal": false,
+      "env_in_changes": false,
+      "env_in_git_status": false
+    },
+    "history_rows_total": 17,
+    "task_row_clicked": true,
+    "history_detail_call": {
+      "status": 200,
+      "url": "http://127.0.0.1:8480/api/tasks/history/56983455188546159b4a1ef003eb9cc4?project_id=dc718c6b1d3241f7a437e7c93d867f87"
+    },
+    "task_activity_rows_no_load_older": 0,
+    "load_older_label": "Load older (410)",
+    "task_activity_rows_after_load_older": 30,
+    "task_activity_sample": [
+      "[00:11:40]",
+      "🎯",
+      "Policy: Balanced",
+      "Mode: Balanced",
+      "▸",
+      "detail",
+      "[00:11:40]",
+      "▶"
+    ],
+    "task_changes": {
+      "count": 500,
+      "first": [
+        {
+          "status": "A",
+          "path": "scripts/check_model_routing.py"
+        },
+        {
+          "status": "A",
+          "path": "scripts/check_model_selection.py"
+        },
+        {
+          "status": "A",
+          "path": "scripts/check_new_task_config.py"
+        },
+        {
+          "status": "A",
+          "path": "scripts/check_normalize.py"
+        },
+        {
+          "status": "A",
+          "path": "scripts/check_observability.py"
+        }
+      ],
+      "env_in_changes": false
+    },
+    "status_chip_line": "Task: Completed Changes: 0 live",
+    "renderable_row_clicked": true,
+    "renderable_history_detail_call": {
+      "status": 200,
+      "url": "http://127.0.0.1:8480/api/tasks/history/0aab1bbea23e45c5ac172a7e2a3d0fe6?project_id=dc718c6b1d3241f7a437e7c93d867f87"
+    },
+    "renderable_activity_rows": 54,
+    "renderable_activity_sample": [
+      "Load older (90)",
+      "[22:15:05]",
+      "📖",
+      "Reading source",
+      "web/frontend/src/App.vue",
+      "✓ completed",
+      "▸",
+      "detail"
+    ],
+    "renderable_changes": {
+      "count": 0,
+      "first": [],
+      "env_in_changes": false
+    },
+    "report_button_clicked": true,
+    "report_call": {
+      "status": 200,
+      "url": "http://127.0.0.1:8480/api/tasks/56983455188546159b4a1ef003eb9cc4/report?project_id=dc718c6b1d3241f7a437e7c93d867f87"
+    },
+    "report_modal_open": true,
+    "report_modal_task_id": "56983455188546159b4a1ef003eb9cc4",
+    "report_text_len": 2374,
+    "report_text_sample": [
+      "Agent Report",
+      "Completed",
+      "56983455188546159b4a1ef003eb9cc4",
+      "Ringkasan pekerjaan",
+      "1. Perubahan source",
+      "File: Extension/Unity3dCoder/tools/ui_build_save_tools.py"
+    ],
+    "sse_urls_seen": [
+      "http://127.0.0.1:8480/api/events"
+    ],
+    "open_sse_task_scoped": [],
+    "open_sse_global": [
+      "http://127.0.0.1:8480/api/events"
+    ],
+    "api_5xx": [],
+    "history_detail_responses": [
+      {
+        "status": 200,
+        "url": "http://127.0.0.1:8480/api/tasks/history/56983455188546159b4a1ef003eb9cc4?project_id=dc718c6b1d3241f7a437e7c93d867f87"
+      },
+      {
+        "status": 200,
+        "url": "http://127.0.0.1:8480/api/tasks/history/0aab1bbea23e45c5ac172a7e2a3d0fe6?project_id=dc718c6b1d3241f7a437e7c93d867f87"
+      }
+    ],
+    "console_errors": [
+      "[error] TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator))\n    at kt.immediate (http://127.0.0.1:8480/assets/index-NGg2Fxd6.js:44:50231)\n    at zo (http://127.0.0.1:8480/assets/index-NGg2Fxd6.js:14:38)\n    at bs (http://127.0"
+    ]
+  },
+  "git_status_short_after": [
+    " M data/aether.db",
+    " M web/django_app/api/services.py",
+    "?? .tmp_curl_body.txt",
+    "?? .tmp_final_verify.txt",
+    "?? docs/evidence/01-launcher.png",
+    "?? docs/evidence/02-workbench.png",
+    "?? docs/evidence/03-history-list.png",
+    "?? docs/evidence/04-history-task-opened.png",
+    "?? docs/evidence/05-completed-task-activity.png",
+    "?? docs/evidence/06-history-report.png",
+    "?? docs/evidence/07-live-changes-vs-git-status.png",
+    "?? docs/evidence/before-500-attributeerror.txt",
+    "?? docs/evidence/before-500-raw-debug-page.html",
+    "?? docs/evidence/changes-vs-git-status.json",
+    "?? docs/evidence/history-500-verification.json",
+    "?? docs/fix-history-500.md",
+    "?? scripts/check_history_500.py"
+  ],
+  "task_log_after": {
+    "size": 426925,
+    "mtime": 1797441368.400455
+  },
+  "task_log_unchanged": true,
+  "django_log_lines": 51,
+  "django_log_500_lines": [],
+  "django_log_attributeerror_lines": [],
+  "django_log_traceback_lines": [],
+  "django_log_history_lines": [
+    "[17/Dec/2026 01:06:21] \"GET /api/tasks/history/56983455188546159b4a1ef003eb9cc4?project_id=dc718c6b1d3241f7a437e7c93d867f87 HTTP/1.1\" 200 4902",
+    "Not Found: /api/tasks/history/deadbeefdeadbeefdeadbeefdeadbeef",
+    "[17/Dec/2026 01:06:21] \"GET /api/tasks/history/deadbeefdeadbeefdeadbeefdeadbeef?project_id=dc718c6b1d3241f7a437e7c93d867f87 HTTP/1.1\" 404 110",
+    "[17/Dec/2026 01:06:22] \"GET /api/tasks/history?project_id=dc718c6b1d3241f7a437e7c93d867f87 HTTP/1.1\" 200 88030",
+    "[17/Dec/2026 01:06:27] \"GET /api/tasks/history?project_id=dc718c6b1d3241f7a437e7c93d867f87 HTTP/1.1\" 200 88030",
+    "[17/Dec/2026 01:06:27] \"GET /api/tasks/history?project_id=dc718c6b1d3241f7a437e7c93d867f87 HTTP/1.1\" 200 88030",
+    "[17/Dec/2026 01:06:27] \"GET /api/tasks/history?project_id=dc718c6b1d3241f7a437e7c93d867f87 HTTP/1.1\" 200 88030",
+    "[17/Dec/2026 01:06:32] \"GET /api/tasks/history?project_id=dc718c6b1d3241f7a437e7c93d867f87 HTTP/1.1\" 200 88030",
+    "[17/Dec/2026 01:06:36] \"GET /api/tasks/history/56983455188546159b4a1ef003eb9cc4?project_id=dc718c6b1d3241f7a437e7c93d867f87 HTTP/1.1\" 200 4902",
+    "[17/Dec/2026 01:06:47] \"GET /api/tasks/history?project_id=dc718c6b1d3241f7a437e7c93d867f87 HTTP/1.1\" 200 88030",
+    "[17/Dec/2026 01:06:50] \"GET /api/tasks/history/0aab1bbea23e45c5ac172a7e2a3d0fe6?project_id=dc718c6b1d3241f7a437e7c93d867f87 HTTP/1.1\" 200 20299",
+    "[17/Dec/2026 01:06:57] \"GET /api/tasks/history?project_id=dc718c6b1d3241f7a437e7c93d867f87 HTTP/1.1\" 200 88030"
+  ]
+}

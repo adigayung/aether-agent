@@ -1,0 +1,28 @@
+BUKTI SEBELUM (HTTP response body Django debug page, GET /api/tasks/history/56983455188546159b4a1ef003eb9cc4)
+
+AttributeError
+ul.traceback { list-style-type:none; color: #222; }
+ul.traceback li.cause { word-break: break-word; }
+ul.traceback li.frame { padding-bottom:1em; color:#4f4f4f; }
+ul.traceback li.user { background-color:#e0e0e0; color:#000 }
+#traceback { background:#eee; }
+AttributeError
+&#x27;GatewayService&#x27; object has no attribute &#x27;get_task_history&#x27;
+AttributeError
+&#x27;GatewayService&#x27; object has no attribute &#x27;get_task_history&#x27;
+J:\Agent_Ai\web\django_app\api\views.py, line 732, in task_history_detail
+Traceback
+AttributeError(&quot;&#x27;GatewayService&#x27; object has no attribute &#x27;get_task_history&#x27;&quot;)
+J:\Agent_Ai\web\django_app\api\views.py, line 67, in wrapper
+&quot;&#x27;GatewayService&#x27; object has no attribute &#x27;get_task_history&#x27;&quot;
+&lt;api.services.GatewayService object at 0x0000019E783575D0&gt;
+J:\Agent_Ai\web\django_app\api\views.py, line 732, in task_history_detail
+def task_history_detail(request: HttpRequest, service: GatewayService, task_id: str) -&gt; JsonResponse:
+return _json_response(service.get_task_history(task_id, project_id=project_id))
+&lt;api.services.GatewayService object at 0x0000019E783575D0&gt;
+Traceback (most recent call last):
+File "J:\Agent_Ai\web\django_app\api\views.py", line 67, in wrapper
+File "J:\Agent_Ai\web\django_app\api\views.py", line 732, in task_history_detail
+return _json_response(service.get_task_history(task_id, project_id=project_id))
+Exception Type: AttributeError at /api/tasks/history/56983455188546159b4a1ef003eb9cc4
+Exception Value: &#x27;GatewayService&#x27; object has no attribute &#x27;get_task_history&#x27;

@@ -2965,6 +2965,8 @@ class GatewayService:
             )
         return rows
 
+    # FIX: history-500 — expose the existing persistent-log reader used by report/activity.
+    def get_task_history(self, task_id: str, project_id: Optional[str] = None) -> Dict[str, Any]:
         """Ambil ringkasan task spesifik dari .aether/log/.
 
         Args:
