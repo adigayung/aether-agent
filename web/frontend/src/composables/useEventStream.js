@@ -69,6 +69,9 @@ export function useEventStream({ task, handleEvent }) {
   // Stream global queueSource SENGAJA dibiarkan hidup.
   function closeTaskStream(taskId = "") {
     taskStreamTerminal = true;
+    // FIX: sse-close-reset — penanda terminal disimpan PER TASK; supaya
+    // ensureStream() tahu task mana yang stream-nya sudah ditutup.
+    taskStreamTaskId = taskId || taskStreamTaskId;
     if (source) {
       source.close();
       source = null;
@@ -81,7 +84,17 @@ export function useEventStream({ task, handleEvent }) {
   function ensureStream() {
     // FIX: hang-reset — jangan buka ulang task-scoped stream untuk task yang
     // sudah terminal.
-    if (taskStreamTerminal) return;
+    if (taskStreamTerminal) {
+      // FIX: sse-close-reset — penanda terminal berlaku PER TASK. Kalau task
+      // yang dipantau sekarang BEDA dari task yang stream-nya sudah ditutup,
+      // stream task-scoped WAJIB dibuka lagi. Sebelum ini penanda tidak pernah
+      // dilepas, jadi task berikutnya tidak menerima event SSE sama sekali
+      // (Workbench tampak ke-reset / kosong). Task yang SAMA tetap tidak
+      // dibuka ulang (fix hang tetap berlaku).
+      const nextTaskId = task.id || "";
+      if (!nextTaskId || nextTaskId === taskStreamTaskId) return;
+      taskStreamTerminal = false;
+    }
     if (!source) connectStream();
   }
 

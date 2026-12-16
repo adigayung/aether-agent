@@ -1,0 +1,3718 @@
+"""Unity3dCoder tool layer (v0.2.0).
+
+Same shape as ``Extension/playwright/tools/playwright_tools.py``:
+
+* every tool has a **namespaced** name (``unity3d.coder.<action>``) so it is a
+  valid AETHER capability and can live in the shared ToolRegistry next to the
+  Playwright / built-in tools without clashing;
+* every tool exposes a JSON-schema-like ``input_schema``;
+* every tool delegates to :class:`Unity3dCoderService` and returns plain dicts.
+
+Implemented READ-ONLY tools (v0.2.0): ``project_scan``, ``scene_parse``,
+``script_scan``, ``meta_check`` — they really scan the Unity project (nothing
+is written, Unity is never launched). Still skeleton (answer
+``{"status": "not_implemented", ...}``): ``safe_edit``, ``compile_check``,
+``editor_dump``.
+
+Workspace root: the root every path guard validates against is the one INJECTED
+by the caller (``build_unity_tools(service, root=...)`` / ``tool.with_root(root)``
+from ``agent_ai.tools.registry.build_registry(root=...)``). Only when nothing is
+injected the tools fall back to the AETHER default root (backward compatible).
+
+Hard guarantees:
+
+* nothing here launches the Unity Editor, writes a file or creates a C# editor
+  script;
+* every incoming path goes through the EXISTING AETHER workspace boundary
+  helper (``agent_ai.tools.filesystem._resolve_within_root``), so path
+  traversal and symlink escape are rejected with ``ToolValidationError``;
+* every other failure (wrong suffix, missing file, unparseable content) is
+  returned as ``{"status": "error", "reason": ...}`` — never raised, so the
+  Agent loop cannot crash;
+* ``action_class`` / ``approval_mode`` are declared declaratively: read tools
+  are ``ActionClass.READ_ONLY``, write / Unity-launching tools ask for approval
+  (``PolicyMode.REQUIRE_APPROVAL``).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+from agent_ai.permission.models import ActionClass, PolicyMode
+from agent_ai.tools.base import BaseTool, ToolValidationError
+
+try:  # workspace boundary helper yang sudah ada di AETHER core
+    from agent_ai.tools.filesystem import _resolve_within_root
+except Exception:  # pragma: no cover - boundary helper tidak tersedia
+
+    def _resolve_within_root(path: str, root: Path) -> Path:  # type: ignore[misc]
+        raise ToolValidationError(
+            "AETHER workspace boundary helper tidak tersedia; path ditolak."
+        )
+
+if TYPE_CHECKING:  # pragma: no cover - typing only, avoids runtime import
+    from ..services.unity_service import Unity3dCoderService
+
+#: Extension namespace every tool id must start with.
+NAMESPACE = "unity3d.coder."
+
+#: Directory names a Unity project must never be edited in (cache / temp / output).
+_FORBIDDEN_DIR_PARTS = frozenset({"library", "temp", "build", "obj"})
+#: Generated solution/project files — never edited by the extension.
+_FORBIDDEN_SUFFIXES = (".csproj", ".sln")
+#: Editor version stamp — only touched when the USER explicitly asks for it.
+_FORBIDDEN_REL_PATHS = frozenset({"projectsettings/projectversion.txt"})
+
+
+# ---------------------------------------------------------------------------
+# Workspace boundary (root di-INJECT pemanggil + helper AETHER core)
+# ---------------------------------------------------------------------------
+#: Root yang di-inject pemanggil (registry / extension) sebagai batas validasi.
+#: ``None`` = belum ada injeksi -> fallback ke default root AETHER (perilaku
+#: lama). Tidak pernah dipakai sebagai nilai tetap install dir bila root sudah
+#: di-inject.
+_INJECTED_ROOT: "Path | None" = None
+
+
+def set_injected_root(root: "Path | str | None") -> None:
+    """Inject the workspace root every Unity path guard must stay inside of."""
+    global _INJECTED_ROOT
+    _INJECTED_ROOT = Path(root) if root is not None else None
+
+
+def _default_root() -> "Path | None":
+    """Lazy fallback: default root AETHER — hanya dipakai bila belum ada inject."""
+    try:
+        from agent_ai.tools.filesystem import _DEFAULT_ROOT as _root
+    except Exception:  # pragma: no cover - boundary helper tidak tersedia
+        return None
+    return Path(_root) if _root is not None else None
+
+
+def _workspace_root() -> Path:
+    """Root validasi: root hasil inject, atau default AETHER bila belum ada."""
+    if _INJECTED_ROOT is not None:
+        return Path(_INJECTED_ROOT)
+    default = _default_root()
+    return default if default is not None else Path.cwd()
+
+
+def _require_path_argument(value: Any, *, tool: str, argument: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ToolValidationError(
+            f"Tool '{tool}' membutuhkan argumen '{argument}' berupa path yang tidak kosong."
+        )
+    return value.strip()
+
+
+def _resolve_in_workspace(
+    value: Any,
+    *,
+    tool: str,
+    argument: str,
+    root: "Path | str | None" = None,
+) -> Path:
+    """Resolve ``value`` inside the workspace boundary.
+
+    Delegates to the existing AETHER helper, which rejects path traversal and
+    symlink/junction escapes (``Path.resolve()`` follows links before the
+    containment check). ``root`` (root yang di-inject) mengalahkan fallback
+    default root.
+    """
+    raw = _require_path_argument(value, tool=tool, argument=argument)
+    base = Path(root) if root is not None else _workspace_root()
+    return _resolve_within_root(raw, base)
+
+
+# ---------------------------------------------------------------------------
+# Base
+# ---------------------------------------------------------------------------
+class _UnityTool(BaseTool):
+    """Common base for Unity tools: holds the shared service instance."""
+
+    #: Namespaced tool id; subclasses override.
+    name: str = NAMESPACE + "tool"
+    description: str = ""
+    input_schema: Dict[str, Any] = {"type": "object", "properties": {}}
+
+    #: Declarative impact class (read vs write/run) — same enum used by the
+    #: AETHER permission layer.
+    action_class: ActionClass = ActionClass.READ_ONLY
+    #: Declarative approval requirement (write / Unity-launching tools ask).
+    approval_mode: PolicyMode = PolicyMode.ALLOW
+
+    def __init__(
+        self, service: "Unity3dCoderService", root: "Path | str | None" = None
+    ) -> None:
+        self._service = service
+        #: Workspace root yang di-inject (None -> fallback default root AETHER).
+        self._root: "Path | None" = Path(root) if root is not None else None
+
+    @property
+    def service(self) -> "Unity3dCoderService":
+        return self._service
+
+    @property
+    def bound_root(self) -> Path:
+        """Root yang benar-benar dipakai guard tool ini."""
+        return Path(self._root) if self._root is not None else _workspace_root()
+
+    def _resolve(self, value: Any, *, argument: str) -> Path:
+        return _resolve_in_workspace(
+            value, tool=self.name, argument=argument, root=self._root
+        )
+
+    def with_root(self, root: "Path | str | None") -> "_UnityTool":
+        """Return a copy of this tool bound to ``root`` (per-task workspace)."""
+        return type(self)(self._service, root)
+
+    @property
+    def requires_approval(self) -> bool:
+        return self.approval_mode == PolicyMode.REQUIRE_APPROVAL
+
+
+
+
+# ---------------------------------------------------------------------------
+# 8. scene_attach (WRITE: tempel .cs lewat Unity batchmode CLI)
+# ---------------------------------------------------------------------------
+#: ``guid: <hex>`` line inside a ``.meta`` file (read-only input).
+_META_GUID_RE = re.compile(r"^[ \t]*guid:[ \t]*([0-9a-fA-F]+)[ \t]*$", re.MULTILINE)
+#: Field name that may be passed to the generated C# field assignment.
+_FIELD_NAME_RE = re.compile(r"^[A-Za-z_]\w*$")
+#: Temporary C# Editor script dropped into ``Assets/Editor/`` (removed again).
+_ATTACH_SCRIPT_NAME = "AetherTools_Attach.cs"
+#: Unity ``-executeMethod`` entry point of the temporary script.
+_ATTACH_METHOD = "AetherTools_Attach.AttachComponent"
+#: Unity batchmode timeout in seconds.
+_ATTACH_TIMEOUT = 120
+#: Suffix appended to the ``-logFile`` path to derive the JSON result path.
+_ATTACH_RESULT_SUFFIX = ".result.json"
+
+
+def _run_unity_cli(command: List[str], timeout: int) -> Any:
+    """Jalankan Unity batchmode CLI (thin wrapper supaya test bisa mock)."""
+    import subprocess
+
+    return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+
+
+#: Temporary C# Editor script dropped into ``Assets/Editor/`` for one attach run.
+#: Placeholders: ``__RESULT__`` (JSON hasil), ``__SCENE__``, ``__OBJECT__``,
+#: ``__CLASS__``, ``__FIELD_NAMES__``, ``__FIELD_PAIRS__``.
+_ATTACH_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.scene_attach (deleted again).
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+public static class AetherTools_Attach
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string ScenePath = @"__SCENE__";
+    private const string ObjectName = @"__OBJECT__";
+    private const string ClassName = @"__CLASS__";
+    private static readonly string Quote = ((char)34).ToString();
+    private static readonly string[] FieldNames = new string[] { __FIELD_NAMES__ };
+    private static readonly string[] AttachFields = new string[] { __FIELD_PAIRS__ };
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string JsonArray(IEnumerable<string> values)
+    {
+        var parts = new List<string>();
+        foreach (string value in values) { parts.Add(Quote + value + Quote); }
+        return "[" + string.Join(", ", parts.ToArray()) + "]";
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    private static Type FindType(string name)
+    {
+        Type direct = Type.GetType(name + ", Assembly-CSharp");
+        if (direct != null) { return direct; }
+        foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            Type candidate = assembly.GetType(name, false);
+            if (candidate != null && typeof(Component).IsAssignableFrom(candidate)) { return candidate; }
+        }
+        return null;
+    }
+
+    private static bool SetField(Component component, string name, string raw)
+    {
+        FieldInfo field = component.GetType().GetField(
+            name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        if (field == null) { return false; }
+        Type type = field.FieldType;
+        object value;
+        if (type == typeof(float)) { value = float.Parse(raw, CultureInfo.InvariantCulture); }
+        else if (type == typeof(int)) { value = int.Parse(raw, CultureInfo.InvariantCulture); }
+        else if (type == typeof(double)) { value = double.Parse(raw, CultureInfo.InvariantCulture); }
+        else if (type == typeof(bool)) { value = raw == "1" || raw.Equals("true", StringComparison.OrdinalIgnoreCase); }
+        else if (type == typeof(string)) { value = raw; }
+        else { value = Convert.ChangeType(raw, type, CultureInfo.InvariantCulture); }
+        field.SetValue(component, value);
+        return true;
+    }
+
+    public static void AttachComponent()
+    {
+        try
+        {
+            var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+            var go = GameObject.Find(ObjectName);
+            if (go == null)
+            {
+                WriteResult(Payload(Field("status", "NOT_FOUND"), Field("game_object", Esc(ObjectName))));
+                return;
+            }
+
+            Type type = FindType(ClassName);
+            if (type == null)
+            {
+                WriteResult(Payload(Field("status", "TYPE_NOT_FOUND"), Field("script", Esc(ClassName))));
+                return;
+            }
+
+            if (go.GetComponent(type) != null)
+            {
+                WriteResult(Payload(
+                    Field("status", "ALREADY_ATTACHED"),
+                    Field("game_object", Esc(ObjectName)),
+                    Field("script", Esc(ClassName))));
+                return;
+            }
+
+            Component component = go.AddComponent(type);
+            if (component == null)
+            {
+                WriteResult(Payload(Field("status", "TYPE_NOT_FOUND"), Field("script", Esc(ClassName))));
+                return;
+            }
+
+            var missing = new List<string>();
+            for (int i = 0; i + 1 < AttachFields.Length; i += 2)
+            {
+                if (!SetField(component, AttachFields[i], AttachFields[i + 1])) { missing.Add(AttachFields[i]); }
+            }
+            if (missing.Count > 0)
+            {
+                WriteResult(Payload(Field("status", "FIELD_NOT_FOUND"), Quote + "fields" + Quote + ": " + JsonArray(missing)));
+                return;
+            }
+
+            EditorSceneManager.MarkSceneDirty(scene);
+            EditorSceneManager.SaveScene(scene);
+            AssetDatabase.SaveAssets();
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("game_object", Esc(ObjectName)),
+                Field("script", Esc(ClassName)),
+                Field("scene", Esc(ScenePath)),
+                Quote + "fields" + Quote + ": " + JsonArray(FieldNames)));
+        }
+        catch (Exception ex)
+        {
+            WriteResult(Payload(Field("status", "ERROR"), Field("reason", Esc(ex.GetType().Name + ": " + ex.Message))));
+        }
+    }
+}
+'''
+
+
+def _verbatim(text: Any) -> str:
+    """Escape a value for a C# verbatim string literal (``@"..."``)."""
+    quote = chr(34)
+    return str(text).replace(quote, quote + quote).replace("\r", " ").replace("\n", " ")
+
+
+def _cs_literal(text: Any) -> str:
+    """C# string literal for a generated field name / value."""
+    backslash = chr(92)
+    quote = chr(34)
+    body = str(text).replace(backslash, backslash + backslash).replace(quote, backslash + quote)
+    body = body.replace("\r", " ").replace("\n", " ")
+    return quote + body + quote
+
+
+def _build_attach_script(
+    result_path: str,
+    scene_arg: str,
+    go_name: str,
+    class_name: str,
+    fields: Dict[str, str],
+) -> str:
+    """Isi file sementara ``Assets/Editor/AetherTools_Attach.cs``."""
+    names: List[str] = []
+    pairs: List[str] = []
+    for key in sorted(fields, key=str):
+        names.append(_cs_literal(key))
+        pairs.append(_cs_literal(key))
+        pairs.append(_cs_literal(fields[key]))
+    return (
+        _ATTACH_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__SCENE__", _verbatim(scene_arg))
+        .replace("__OBJECT__", _verbatim(go_name))
+        .replace("__CLASS__", _verbatim(class_name))
+        .replace("__FIELD_NAMES__", ", ".join(names))
+        .replace("__FIELD_PAIRS__", ", ".join(pairs))
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# 9. scene_detach (WRITE: lepas .cs dari GameObject lewat Unity batchmode CLI)
+# ---------------------------------------------------------------------------
+#: Temporary C# Editor script dropped into ``Assets/Editor/`` (removed again).
+_DETACH_SCRIPT_NAME = "AetherTools_Detach.cs"
+#: Unity ``-executeMethod`` entry point of the temporary script.
+_DETACH_METHOD = "AetherTools_Detach.DetachComponent"
+#: Unity batchmode timeout in seconds.
+_DETACH_TIMEOUT = 120
+#: Suffix appended to the ``-logFile`` path to derive the JSON result path.
+_DETACH_RESULT_SUFFIX = ".result.json"
+
+
+#: Temporary C# Editor script dropped into ``Assets/Editor/`` for one detach run.
+#: Placeholders: ``__RESULT__`` (JSON hasil), ``__SCENE__``, ``__OBJECT__``,
+#: ``__CLASS__``.
+_DETACH_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.scene_detach (deleted again).
+using System;
+using System.IO;
+using System.Reflection;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+public static class AetherTools_Detach
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string ScenePath = @"__SCENE__";
+    private const string ObjectName = @"__OBJECT__";
+    private const string ClassName = @"__CLASS__";
+    private static readonly string Quote = ((char)34).ToString();
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    private static Type FindType(string name)
+    {
+        Type direct = Type.GetType(name + ", Assembly-CSharp");
+        if (direct != null) { return direct; }
+        foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            Type candidate = assembly.GetType(name, false);
+            if (candidate != null && typeof(Component).IsAssignableFrom(candidate)) { return candidate; }
+        }
+        return null;
+    }
+
+    public static void DetachComponent()
+    {
+        try
+        {
+            var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+            var go = GameObject.Find(ObjectName);
+            if (go == null)
+            {
+                WriteResult(Payload(Field("status", "NOT_FOUND"), Field("game_object", Esc(ObjectName))));
+                return;
+            }
+
+            Type type = FindType(ClassName);
+            if (type == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "NOT_ATTACHED"),
+                    Field("game_object", Esc(ObjectName)),
+                    Field("script", Esc(ClassName))));
+                return;
+            }
+
+            Component component = go.GetComponent(type);
+            if (component == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "NOT_ATTACHED"),
+                    Field("game_object", Esc(ObjectName)),
+                    Field("script", Esc(ClassName))));
+                return;
+            }
+
+            UnityEngine.Object.DestroyImmediate(component);
+            EditorSceneManager.MarkSceneDirty(scene);
+            EditorSceneManager.SaveScene(scene);
+            AssetDatabase.SaveAssets();
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("game_object", Esc(ObjectName)),
+                Field("script", Esc(ClassName)),
+                Field("scene", Esc(ScenePath))));
+        }
+        catch (Exception ex)
+        {
+            WriteResult(Payload(Field("status", "ERROR"), Field("reason", Esc(ex.GetType().Name + ": " + ex.Message))));
+        }
+    }
+}
+'''
+
+
+def _build_detach_script(
+    result_path: str,
+    scene_arg: str,
+    go_name: str,
+    class_name: str,
+) -> str:
+    """Isi file sementara ``Assets/Editor/AetherTools_Detach.cs``."""
+    return (
+        _DETACH_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__SCENE__", _verbatim(scene_arg))
+        .replace("__OBJECT__", _verbatim(go_name))
+        .replace("__CLASS__", _verbatim(class_name))
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# 10. scene_create (WRITE: bikin GameObject baru lewat Unity batchmode CLI)
+# ---------------------------------------------------------------------------
+#: Temporary C# Editor script dropped into ``Assets/Editor/`` (removed again).
+_CREATE_SCRIPT_NAME = "AetherTools_Create.cs"
+#: Unity ``-executeMethod`` entry point of the temporary script.
+_CREATE_METHOD = "AetherTools_Create.CreateGameObject"
+#: Unity batchmode timeout in seconds.
+_CREATE_TIMEOUT = 120
+#: Suffix appended to the ``-logFile`` path to derive the JSON result path.
+_CREATE_RESULT_SUFFIX = ".result.json"
+
+#: ``object_type`` yang didukung (key lowercase -> nama kanonik).
+_CREATE_OBJECT_TYPES: Dict[str, str] = {
+    "empty": "Empty",
+    "cube": "Cube",
+    "sphere": "Sphere",
+    "capsule": "Capsule",
+    "cylinder": "Cylinder",
+    "plane": "Plane",
+    "light": "Light",
+    "camera": "Camera",
+}
+
+#: Komponen yang WAJIB dilaporkan ``scene_parse`` untuk tiap object_type.
+_CREATE_EXPECTED_COMPONENTS: Dict[str, "tuple[str, ...]"] = {
+    "Empty": ("Transform",),
+    "Cube": ("Transform", "MeshRenderer", "BoxCollider"),
+    "Sphere": ("Transform", "MeshRenderer", "SphereCollider"),
+    "Capsule": ("Transform", "MeshRenderer", "CapsuleCollider"),
+    "Cylinder": ("Transform", "MeshRenderer", "CapsuleCollider"),
+    "Plane": ("Transform", "MeshRenderer", "MeshCollider"),
+    "Light": ("Transform", "Light"),
+    "Camera": ("Transform", "Camera"),
+}
+
+#: Temporary C# Editor script dropped into ``Assets/Editor/`` for one create run.
+#: Placeholders: ``__RESULT__`` (JSON hasil), ``__SCENE__``, ``__OBJECT__``,
+#: ``__TYPE__``, ``__PARENT__``, ``__POSITION__``, ``__ROTATION__``, ``__SCALE__``.
+_CREATE_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.scene_create (deleted again).
+using System;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+public static class AetherTools_Create
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string ScenePath = @"__SCENE__";
+    private const string ObjectName = @"__OBJECT__";
+    private const string ObjectType = @"__TYPE__";
+    private const string ParentName = @"__PARENT__";
+    private static readonly Vector3 Position = new Vector3(__POSITION__);
+    private static readonly Vector3 Rotation = new Vector3(__ROTATION__);
+    private static readonly Vector3 Scale = new Vector3(__SCALE__);
+    private static readonly string Quote = ((char)34).ToString();
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string Number(float value)
+    {
+        return value.ToString("0.######", CultureInfo.InvariantCulture);
+    }
+
+    private static string Vec3Json(Vector3 value)
+    {
+        return "{" + Quote + "x" + Quote + ": " + Number(value.x)
+            + ", " + Quote + "y" + Quote + ": " + Number(value.y)
+            + ", " + Quote + "z" + Quote + ": " + Number(value.z) + "}";
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    private static string ObjectFileId(GameObject go)
+    {
+        try
+        {
+            string raw = GlobalObjectId.GetGlobalObjectIdSlow(go).ToString();
+            string[] bits = raw.Split('-');
+            if (bits.Length >= 2) { return bits[bits.Length - 2]; }
+        }
+        catch (Exception) { }
+        return "";
+    }
+
+    public static void CreateGameObject()
+    {
+        try
+        {
+            var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+
+            GameObject parentGo = null;
+            if (ParentName.Length > 0)
+            {
+                parentGo = GameObject.Find(ParentName);
+                if (parentGo == null)
+                {
+                    WriteResult(Payload(
+                        Field("status", "PARENT_NOT_FOUND"),
+                        Field("game_object", Esc(ObjectName)),
+                        Field("parent", Esc(ParentName))));
+                    return;
+                }
+            }
+
+            if (GameObject.Find(ObjectName) != null)
+            {
+                WriteResult(Payload(
+                    Field("status", "ALREADY_EXISTS"),
+                    Field("game_object", Esc(ObjectName))));
+                return;
+            }
+
+            GameObject go = null;
+            switch (ObjectType)
+            {
+                case "Empty": go = new GameObject(ObjectName); break;
+                case "Cube": go = GameObject.CreatePrimitive(PrimitiveType.Cube); break;
+                case "Sphere": go = GameObject.CreatePrimitive(PrimitiveType.Sphere); break;
+                case "Capsule": go = GameObject.CreatePrimitive(PrimitiveType.Capsule); break;
+                case "Cylinder": go = GameObject.CreatePrimitive(PrimitiveType.Cylinder); break;
+                case "Plane": go = GameObject.CreatePrimitive(PrimitiveType.Plane); break;
+                case "Light":
+                    go = new GameObject(ObjectName);
+                    go.AddComponent<Light>();
+                    break;
+                case "Camera":
+                    go = new GameObject(ObjectName);
+                    go.AddComponent<Camera>();
+                    break;
+                default:
+                    WriteResult(Payload(
+                        Field("status", "UNKNOWN_TYPE"),
+                        Field("object_type", Esc(ObjectType))));
+                    return;
+            }
+
+            go.name = ObjectName;
+            if (parentGo != null) { go.transform.SetParent(parentGo.transform, false); }
+            go.transform.position = Position;
+            go.transform.eulerAngles = Rotation;
+            go.transform.localScale = Scale;
+
+            EditorSceneManager.MarkSceneDirty(scene);
+            EditorSceneManager.SaveScene(scene);
+            AssetDatabase.SaveAssets();
+
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("game_object", Esc(ObjectName)),
+                Field("object_type", Esc(ObjectType)),
+                Quote + "position" + Quote + ": " + Vec3Json(Position),
+                Quote + "rotation" + Quote + ": " + Vec3Json(Rotation),
+                Quote + "scale" + Quote + ": " + Vec3Json(Scale),
+                Field("parent", Esc(ParentName)),
+                Field("file_id", ObjectFileId(go))));
+        }
+        catch (Exception ex)
+        {
+            WriteResult(Payload(Field("status", "ERROR"), Field("reason", Esc(ex.GetType().Name + ": " + ex.Message))));
+        }
+    }
+}
+'''
+
+
+def _cs_float(value: Any) -> str:
+    """C# ``float`` literal for a finite number (invariant, ``f`` suffix)."""
+    number = float(value)
+    text = repr(number)
+    if "e" in text or "E" in text or "inf" in text or "nan" in text:
+        text = f"{number:.6f}"
+    return text + "f"
+
+
+def _vector_literal(values: "tuple[float, float, float]") -> str:
+    """``x, y, z`` C# float literals for ``new Vector3(...)``."""
+    return ", ".join(_cs_float(item) for item in values)
+
+
+def _parse_vector(
+    value: Any, *, key: str, default: float
+) -> "tuple[tuple[float, float, float], str]":
+    """Validasi argumen opsional ``{x, y, z}`` -> ``((x, y, z), '')``."""
+    base = (float(default), float(default), float(default))
+    if value is None:
+        return base, ""
+    if not isinstance(value, dict):
+        return base, f"Argumen '{key}' harus berupa object {{\"x\": 0, \"y\": 0, \"z\": 0}}."
+    parsed: List[float] = []
+    for axis, fallback in zip(("x", "y", "z"), base):
+        raw = value.get(axis, fallback)
+        if raw is None:
+            raw = fallback
+        if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+            return base, f"Nilai '{key}.{axis}' harus berupa angka (dapat: {raw!r})."
+        try:
+            number = float(raw)
+        except Exception:  # noqa: BLE001 - dilaporkan sebagai validasi argumen
+            return base, f"Nilai '{key}.{axis}' bukan angka yang valid (dapat: {raw!r})."
+        if number != number or number in (float("inf"), float("-inf")):
+            return base, f"Nilai '{key}.{axis}' harus angka finite (dapat: {raw!r})."
+        parsed.append(number)
+    return (parsed[0], parsed[1], parsed[2]), ""
+
+
+def _build_create_script(
+    result_path: str,
+    scene_arg: str,
+    go_name: str,
+    object_type: str,
+    position: "tuple[float, float, float]",
+    rotation: "tuple[float, float, float]",
+    scale: "tuple[float, float, float]",
+    parent_name: str,
+) -> str:
+    """Isi file sementara ``Assets/Editor/AetherTools_Create.cs``."""
+    return (
+        _CREATE_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__SCENE__", _verbatim(scene_arg))
+        .replace("__OBJECT__", _verbatim(go_name))
+        .replace("__TYPE__", _verbatim(object_type))
+        .replace("__PARENT__", _verbatim(parent_name))
+        .replace("__POSITION__", _vector_literal(position))
+        .replace("__ROTATION__", _vector_literal(rotation))
+        .replace("__SCALE__", _vector_literal(scale))
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# 11. scene_move (WRITE: pindah / rotasi / scale GameObject lewat Unity CLI)
+# ---------------------------------------------------------------------------
+#: Temporary C# Editor script dropped into ``Assets/Editor/`` (removed again).
+_MOVE_SCRIPT_NAME = "AetherTools_Move.cs"
+#: Unity ``-executeMethod`` entry point of the temporary move script.
+_MOVE_METHOD = "AetherTools_Move.MoveGameObject"
+#: Unity batchmode timeout in seconds.
+_MOVE_TIMEOUT = 120
+#: Suffix appended to the ``-logFile`` path to derive the JSON result path.
+_MOVE_RESULT_SUFFIX = ".result.json"
+
+#: Temporary C# Editor script for one move run. Placeholders: ``__RESULT__``,
+#: ``__SCENE__``, ``__OBJECT__``, ``__POSITION__``, ``__ROTATION__``,
+#: ``__SCALE__``, ``__FLAG_ROTATION__``, ``__FLAG_SCALE__``.
+_MOVE_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.scene_move (deleted again).
+using System;
+using System.Globalization;
+using System.IO;
+using System.Reflection;   // kept: reflection-based fallback lookups must compile
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+public static class AetherTools_Move
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string ScenePath = @"__SCENE__";
+    private const string ObjectName = @"__OBJECT__";
+    private static readonly Vector3 Position = new Vector3(__POSITION__);
+    private static readonly Vector3 Rotation = new Vector3(__ROTATION__);
+    private static readonly Vector3 Scale = new Vector3(__SCALE__);
+    private static readonly bool HasRotation = __FLAG_ROTATION__;
+    private static readonly bool HasScale = __FLAG_SCALE__;
+    private static readonly string Quote = ((char)34).ToString();
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string BoolField(string key, bool value)
+    {
+        return Quote + key + Quote + ": " + (value ? "true" : "false");
+    }
+
+    private static string Number(float value)
+    {
+        return value.ToString("0.######", CultureInfo.InvariantCulture);
+    }
+
+    private static string Vec3Json(Vector3 value)
+    {
+        return "{" + Quote + "x" + Quote + ": " + Number(value.x)
+            + ", " + Quote + "y" + Quote + ": " + Number(value.y)
+            + ", " + Quote + "z" + Quote + ": " + Number(value.z) + "}";
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    private static string ObjectFileId(GameObject go)
+    {
+        try
+        {
+            string raw = GlobalObjectId.GetGlobalObjectIdSlow(go).ToString();
+            string[] bits = raw.Split('-');
+            if (bits.Length >= 2) { return bits[bits.Length - 2]; }
+        }
+        catch (Exception) { }
+        return "";
+    }
+
+    public static void MoveGameObject()
+    {
+        try
+        {
+            var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+            GameObject go = GameObject.Find(ObjectName);
+            if (go == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "NOT_FOUND"),
+                    Field("game_object", Esc(ObjectName))));
+                return;
+            }
+
+            go.transform.position = Position;
+            if (HasRotation) { go.transform.eulerAngles = Rotation; }
+            if (HasScale) { go.transform.localScale = Scale; }
+
+            EditorSceneManager.MarkSceneDirty(scene);
+            bool saved = EditorSceneManager.SaveScene(scene);
+            AssetDatabase.SaveAssets();
+
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("game_object", Esc(ObjectName)),
+                BoolField("moved", true),
+                Quote + "position" + Quote + ": " + Vec3Json(go.transform.position),
+                Quote + "rotation" + Quote + ": " + Vec3Json(go.transform.eulerAngles),
+                Quote + "scale" + Quote + ": " + Vec3Json(go.transform.localScale),
+                BoolField("saved", saved),
+                Field("file_id", ObjectFileId(go))));
+        }
+        catch (Exception ex)
+        {
+            WriteResult(Payload(Field("status", "ERROR"), Field("reason", Esc(ex.GetType().Name + ": " + ex.Message))));
+        }
+    }
+}
+'''
+
+#: Split a Unity scene YAML into documents, capturing each document's anchor id.
+_SCENE_DOC_RE = re.compile(r"^--- !u!\d+ &(-?\d+)[^\n]*\n", re.M)
+#: ``m_GameObject: {fileID: N}`` reference inside a component document.
+_SCENE_GO_REF_RE = re.compile(r"m_GameObject:\s*\{\s*fileID:\s*(-?\d+)")
+#: ``m_LocalPosition: {x: 0, y: 0, z: 0}`` of a Transform / RectTransform.
+_SCENE_LOCAL_POSITION_RE = re.compile(
+    r"m_LocalPosition:\s*\{\s*x:\s*(-?[\d.eE+\-]+)\s*,\s*y:\s*(-?[\d.eE+\-]+)\s*,"
+    r"\s*z:\s*(-?[\d.eE+\-]+)"
+)
+
+
+def _vectors_close(
+    left: "tuple[float, float, float]",
+    right: "tuple[float, float, float]",
+    tolerance: float = 1e-3,
+) -> bool:
+    """True when two ``(x, y, z)`` triples agree within ``tolerance``."""
+    return all(abs(a - b) <= tolerance for a, b in zip(left, right))
+
+
+def _build_move_script(
+    result_path: str,
+    scene_arg: str,
+    go_name: str,
+    position: "tuple[float, float, float]",
+    rotation: "tuple[float, float, float]",
+    scale: "tuple[float, float, float]",
+    has_rotation: bool,
+    has_scale: bool,
+) -> str:
+    """Isi file sementara ``Assets/Editor/AetherTools_Move.cs``."""
+    return (
+        _MOVE_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__SCENE__", _verbatim(scene_arg))
+        .replace("__OBJECT__", _verbatim(go_name))
+        .replace("__POSITION__", _vector_literal(position))
+        .replace("__ROTATION__", _vector_literal(rotation))
+        .replace("__SCALE__", _vector_literal(scale))
+        .replace("__FLAG_ROTATION__", "true" if has_rotation else "false")
+        .replace("__FLAG_SCALE__", "true" if has_scale else "false")
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# 12. scene_delete (WRITE: hapus GameObject lewat Unity batchmode CLI)
+# ---------------------------------------------------------------------------
+#: Temporary C# Editor script dropped into ``Assets/Editor/`` (removed again).
+_DELETE_SCRIPT_NAME = "AetherTools_Delete.cs"
+#: Unity ``-executeMethod`` entry point of the temporary delete script.
+_DELETE_METHOD = "AetherTools_Delete.DeleteGameObject"
+#: Unity batchmode timeout in seconds.
+_DELETE_TIMEOUT = 120
+#: Suffix appended to the ``-logFile`` path to derive the JSON result path.
+_DELETE_RESULT_SUFFIX = ".result.json"
+
+#: Temporary C# Editor script for one delete run. Placeholders: ``__RESULT__``,
+#: ``__SCENE__``, ``__OBJECT__``.
+_DELETE_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.scene_delete (deleted again).
+using System;
+using System.Globalization;
+using System.IO;
+using System.Reflection;   // kept: reflection-based fallback lookups must compile
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+public static class AetherTools_Delete
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string ScenePath = @"__SCENE__";
+    private const string ObjectName = @"__OBJECT__";
+    private static readonly string Quote = ((char)34).ToString();
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string BoolField(string key, bool value)
+    {
+        return Quote + key + Quote + ": " + (value ? "true" : "false");
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    private static string ObjectFileId(GameObject go)
+    {
+        try
+        {
+            string raw = GlobalObjectId.GetGlobalObjectIdSlow(go).ToString();
+            string[] bits = raw.Split('-');
+            if (bits.Length >= 2) { return bits[bits.Length - 2]; }
+        }
+        catch (Exception) { }
+        return "";
+    }
+
+    public static void DeleteGameObject()
+    {
+        try
+        {
+            var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+            GameObject go = GameObject.Find(ObjectName);
+            if (go == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "NOT_FOUND"),
+                    Field("game_object", Esc(ObjectName))));
+                return;
+            }
+
+            string fileId = ObjectFileId(go);
+            UnityEngine.Object.DestroyImmediate(go);
+
+            EditorSceneManager.MarkSceneDirty(scene);
+            bool saved = EditorSceneManager.SaveScene(scene);
+            AssetDatabase.SaveAssets();
+
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("game_object", Esc(ObjectName)),
+                BoolField("deleted", true),
+                BoolField("saved", saved),
+                Field("file_id", fileId)));
+        }
+        catch (Exception ex)
+        {
+            WriteResult(Payload(Field("status", "ERROR"), Field("reason", Esc(ex.GetType().Name + ": " + ex.Message))));
+        }
+    }
+}
+'''
+
+
+def _build_delete_script(result_path: str, scene_arg: str, go_name: str) -> str:
+    """Isi file sementara ``Assets/Editor/AetherTools_Delete.cs``."""
+    return (
+        _DELETE_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__SCENE__", _verbatim(scene_arg))
+        .replace("__OBJECT__", _verbatim(go_name))
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# 13-16. Extra write tools (ADDITIVE): ``scene_set_parent``, ``scene_set_tag``,
+#        ``scene_add_component``, ``prefab_set_field``.
+#
+# Semua kode di bawah ini BARU: 12 tool lama (termasuk helper-nya) tidak
+# diubah sama sekali. Plumbing bersama (script sementara + Unity batchmode CLI
+# + pembersihan + parsing hasil JSON) diambil alih oleh base class baru
+# ``_UnityCliWriteTool``.
+# ---------------------------------------------------------------------------
+#: ``m_Father: {fileID: N}`` di dalam dokumen Transform / RectTransform.
+_SCENE_FATHER_RE = re.compile(r"m_Father:\s*\{\s*fileID:\s*(-?\d+)")
+#: ``m_TagString: <tag>`` di dalam dokumen GameObject.
+_SCENE_TAG_RE = re.compile(r"^\s*m_TagString:\s*(\S+)\s*$", re.M)
+
+#: Komponen bawaan Unity yang boleh ditambahkan lewat ``scene_add_component``.
+ADDABLE_COMPONENTS = (
+    "Rigidbody",
+    "BoxCollider",
+    "SphereCollider",
+    "CapsuleCollider",
+    "AudioSource",
+)
+
+
+def _scene_transform_ref(asset: Path, go_file_id: str) -> "tuple[str, str]":
+    """``(anchor id, m_Father fileID)`` milik Transform GameObject ``go_file_id``."""
+    if not go_file_id:
+        return "", ""
+    try:
+        text = asset.read_text(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001 - best effort
+        return "", ""
+    docs = list(_SCENE_DOC_RE.finditer(text))
+    for index, match in enumerate(docs):
+        start = match.end()
+        end = docs[index + 1].start() if index + 1 < len(docs) else len(text)
+        body = text[start:end]
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        if not lines or lines[0] not in ("Transform:", "RectTransform:"):
+            continue
+        ref = _SCENE_GO_REF_RE.search(body)
+        if ref is None or ref.group(1) != go_file_id:
+            continue
+        father = _SCENE_FATHER_RE.search(body)
+        return str(match.group(1)), (father.group(1) if father else "")
+    return "", ""
+
+
+def _scene_go_tag(asset: Path, go_file_id: str) -> str:
+    """``m_TagString`` dokumen GameObject ``go_file_id`` ('' bila tidak terbaca)."""
+    if not go_file_id:
+        return ""
+    try:
+        text = asset.read_text(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001 - best effort
+        return ""
+    docs = list(_SCENE_DOC_RE.finditer(text))
+    for index, match in enumerate(docs):
+        if str(match.group(1)) != go_file_id:
+            continue
+        start = match.end()
+        end = docs[index + 1].start() if index + 1 < len(docs) else len(text)
+        body = text[start:end]
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        if not lines or lines[0] != "GameObject:":
+            continue
+        tag = _SCENE_TAG_RE.search(body)
+        return tag.group(1).strip() if tag else ""
+    return ""
+
+
+def _prefab_field_values(text: str, field: str) -> List[str]:
+    """Semua nilai YAML mentah untuk key ``field`` di sebuah ``.prefab``."""
+    pattern = re.compile(r"^\s*" + re.escape(field) + r":\s*(.+?)\s*$", re.M)
+    return [match.group(1).strip() for match in pattern.finditer(text)]
+
+
+def _value_matches(candidates: List[str], expected: str) -> bool:
+    """True bila salah satu nilai YAML cocok dengan ``expected`` (angka / teks)."""
+    for candidate in candidates:
+        if candidate == expected:
+            return True
+        try:
+            if float(candidate) == float(expected):
+                return True
+        except Exception:  # noqa: BLE001 - bukan angka
+            continue
+    return False
+
+
+def _scalar_text(value: Any) -> "tuple[str, str]":
+    """Normalisasi argumen skalar (angka / bool / string) menjadi teks C#.
+
+    Returns ``(text, failure)`` — ``failure`` kosong bila nilainya valid.
+    """
+    if value is None:
+        return "", "argumen 'value' wajib diisi (angka, boolean, atau string)."
+    if isinstance(value, bool):
+        return ("true" if value else "false"), ""
+    if isinstance(value, (int, float)):
+        return str(value), ""
+    if isinstance(value, str) and value.strip():
+        return value.strip(), ""
+    return "", "argumen 'value' harus berupa angka, boolean, atau string yang tidak kosong."
+
+
+class _UnityCliWriteTool(_UnityTool):
+    """Plumbing bersama 4 tool write baru (temp script + Unity batchmode CLI).
+
+    Sengaja kelas BARU (additive) supaya ``SceneAttachTool`` .. ``SceneDeleteTool``
+    tidak tersentuh. Pola yang dipakai sama dengan tool ke-8..ke-12: script
+    sementara di ``Assets/Editor/``, Unity batchmode, lalu script + ``.meta`` +
+    folder temp dibersihkan lagi.
+    """
+
+    action_class: ActionClass = ActionClass.WORKSPACE_WRITE
+    approval_mode: PolicyMode = PolicyMode.REQUIRE_APPROVAL
+
+    #: Konstanta per tool (di-override subclass).
+    script_name: str = ""
+    execute_method: str = ""
+    cli_timeout: int = 120
+    log_name: str = "unity_cli.log"
+    temp_prefix: str = "aether_unity_cli_"
+    result_suffix: str = ".result.json"
+    asset_suffix: str = ".unity"
+
+    # -- errors / guards -------------------------------------------------
+    def _error(self, reason: str, **extra: Any) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "status": "error",
+            "tool": self.name,
+            "reason": reason,
+        }
+        payload.update(extra)
+        return payload
+
+    @property
+    def _short_name(self) -> str:
+        return self.name.rsplit(".", 1)[-1]
+
+    def _deny_reason(self, target: Path) -> str:
+        """Return the deny reason for ``target`` or '' when it may be used."""
+        root = self.bound_root
+        try:
+            rel = target.resolve().relative_to(root.resolve())
+        except Exception:
+            rel = target
+        for part in [p.lower() for p in rel.parts[:-1]]:
+            if part in _FORBIDDEN_DIR_PARTS:
+                return (
+                    f"'{part}/' adalah cache/temp/output Unity — {self._short_name} tidak "
+                    "boleh menyentuhnya (hanya file di bawah Assets/)."
+                )
+        return ""
+
+    def _check_asset(self, asset: Path, context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Guard path (cache/temp + suffix + keberadaan file)."""
+        reason = self._deny_reason(asset)
+        if reason:
+            return self._error(reason, **context)
+        if asset.suffix.lower() != self.asset_suffix:
+            return self._error(
+                f"File '{asset.name}' bukan file {self.asset_suffix} — "
+                f"{self._short_name} hanya menerima file {self.asset_suffix}.",
+                **context,
+            )
+        if not asset.is_file():
+            return self._error(f"File tidak ditemukan: {asset.as_posix()}", **context)
+        return None
+
+    def _resolve_editor(
+        self, arguments: Dict[str, Any], context: Dict[str, Any]
+    ) -> "tuple[Optional[Path], Optional[Dict[str, Any]]]":
+        """Resolve ``editor_path`` (argumen atau config service) ke Unity.exe."""
+        editor_raw = arguments.get("editor_path")
+        editor_text = str(editor_raw).strip() if editor_raw is not None else ""
+        if not editor_text:
+            try:
+                editor_text = str(self._service.editor_path or "").strip()
+            except Exception:  # pragma: no cover - defensif
+                editor_text = ""
+        if not editor_text:
+            return None, self._error(
+                "editor_path wajib diisi dengan lokasi Unity.exe; Unity tidak dijalankan.",
+                **context,
+            )
+        editor = Path(editor_text)
+        if not editor.is_file():
+            return None, self._error(
+                f"editor_path tidak ditemukan: {editor_text} (butuh Unity.exe).", **context
+            )
+        if editor.name.lower() != "unity.exe":
+            return None, self._error(
+                f"editor_path harus menunjuk ke Unity.exe (dapat: '{editor.name}').", **context
+            )
+        return editor, None
+
+    # -- shared plumbing -------------------------------------------------
+    @staticmethod
+    def _result_path_for(log_path: Path) -> Path:
+        """Path file hasil JSON: nama log + '.result.json' (deterministik)."""
+        return log_path.with_name(log_path.name + ".result.json")
+
+    @staticmethod
+    def _read_result(result_path: Path) -> Optional[Dict[str, Any]]:
+        """Parse the JSON result written by the generated C# script (or None)."""
+        try:
+            if not result_path.is_file():
+                return None
+            parsed = json.loads(result_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:  # noqa: BLE001 - dilaporkan sebagai "tidak ada hasil"
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    @staticmethod
+    def _log_tail(log_path: Path, limit: int = 20) -> List[str]:
+        """Last ``limit`` lines of the Unity ``-logFile`` ([] when missing)."""
+        try:
+            if not log_path.is_file():
+                return []
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:  # noqa: BLE001 - best effort
+            return []
+        return [line[:300] for line in lines[-limit:]]
+
+    @staticmethod
+    def _license_hint(log_tail: List[str]) -> str:
+        """Hint lisensi bila log Unity menyebut masalah licensing."""
+        blob = " ".join(log_tail).lower()
+        if "license" in blob or "licensing" in blob:
+            return " Log Unity menyebut masalah lisensi (lihat log_tail)."
+        return ""
+
+    @staticmethod
+    def _cleanup_script(script_file: Path, editor_dir: Path, created_dir: bool) -> None:
+        """Hapus script sementara (+ ``.meta``) dan folder yang kita bikin."""
+        meta = script_file.with_name(script_file.name + ".meta")
+        for path in (script_file, meta):
+            try:
+                if path.is_file():
+                    path.unlink()
+            except Exception:  # pragma: no cover - best effort
+                pass
+        if not created_dir:
+            return
+        dir_meta = editor_dir.with_name(editor_dir.name + ".meta")
+        try:
+            if dir_meta.is_file():
+                dir_meta.unlink()
+        except Exception:  # pragma: no cover - best effort
+            pass
+        try:
+            if editor_dir.is_dir() and not any(editor_dir.iterdir()):
+                editor_dir.rmdir()
+        except Exception:  # pragma: no cover - best effort
+            pass
+
+    @staticmethod
+    def _cleanup_temp(temp_dir: Path) -> None:
+        """Hapus folder temp (log Unity + file hasil JSON)."""
+        try:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        except Exception:  # pragma: no cover - best effort
+            pass
+
+    def _asset_arg(self, asset: Path) -> str:
+        """Path aset relatif terhadap root project (argumen untuk script C#)."""
+        root = self.bound_root
+        try:
+            return asset.resolve().relative_to(root.resolve()).as_posix()
+        except Exception:
+            return asset.resolve().as_posix()
+
+    def _scene_objects(self, scene: Path) -> "tuple[Optional[List[Dict[str, Any]]], str]":
+        """``game_objects`` dari ``scene_parse`` (atau None + alasan kegagalan)."""
+        try:
+            parsed = self._service.scene_parse(str(scene))
+        except Exception as exc:  # noqa: BLE001 - dilaporkan, tidak di-raise
+            return None, f"scene_parse gagal dipanggil: {type(exc).__name__}: {exc}"
+        if not isinstance(parsed, dict) or parsed.get("status") != "ok":
+            reason = parsed.get("reason") if isinstance(parsed, dict) else parsed
+            return None, f"scene_parse tidak mengembalikan status ok ({reason})."
+        objects = parsed.get("game_objects")
+        if not isinstance(objects, list):
+            return None, "scene_parse tidak mengembalikan daftar game_objects."
+        return [item for item in objects if isinstance(item, dict)], ""
+
+    def _matches(
+        self, scene: Path, go_name: str
+    ) -> "tuple[Optional[List[Dict[str, Any]]], str]":
+        """Seluruh GameObject di ``scene`` yang namanya ``go_name``."""
+        objects, failure = self._scene_objects(scene)
+        if objects is None:
+            return None, failure
+        return [item for item in objects if str(item.get("name", "")).strip() == go_name], ""
+
+    def _invoke_unity(
+        self, *, editor: Path, script_builder: Any
+    ) -> Dict[str, Any]:
+        """Tulis script sementara, jalankan Unity batchmode, bersihkan lagi."""
+        root = self.bound_root
+        temp_dir = Path(tempfile.mkdtemp(prefix=self.temp_prefix))
+        log_path = temp_dir / self.log_name
+        result_path = self._result_path_for(log_path)
+
+        editor_dir = root / "Assets" / "Editor"
+        created_dir = not editor_dir.exists()
+        try:
+            editor_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            self._cleanup_temp(temp_dir)
+            return {
+                "setup_error": (
+                    f"Gagal membuat folder Assets/Editor: {type(exc).__name__}: {exc}"
+                )
+            }
+
+        script_file = editor_dir / self.script_name
+        try:
+            script_file.write_text(script_builder(result_path), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            self._cleanup_script(script_file, editor_dir, created_dir)
+            self._cleanup_temp(temp_dir)
+            return {
+                "setup_error": (
+                    f"Gagal menulis script sementara: {type(exc).__name__}: {exc}"
+                )
+            }
+
+        command = [
+            str(editor),
+            "-batchmode",
+            "-nographics",
+            "-quit",
+            "-projectPath",
+            str(root),
+            "-executeMethod",
+            self.execute_method,
+            "-logFile",
+            str(log_path),
+        ]
+        returncode: Any = None
+        result: Optional[Dict[str, Any]] = None
+        log_tail: List[str] = []
+        cli_error = ""
+        try:
+            try:
+                completed = _run_unity_cli(command, self.cli_timeout)
+                returncode = getattr(completed, "returncode", None)
+            except Exception as exc:  # noqa: BLE001 - dilaporkan sebagai error tool
+                if type(exc).__name__ == "TimeoutExpired":
+                    cli_error = (
+                        f"Unity CLI timeout setelah {self.cli_timeout} detik "
+                        "(lihat log_tail)."
+                    )
+                else:
+                    cli_error = (
+                        f"Unity CLI gagal dijalankan: {type(exc).__name__}: {exc}"
+                    )
+            result = self._read_result(result_path)
+            log_tail = self._log_tail(log_path)
+        finally:
+            self._cleanup_script(script_file, editor_dir, created_dir)
+            self._cleanup_temp(temp_dir)
+
+        return {
+            "setup_error": "",
+            "command": command,
+            "returncode": returncode,
+            "result": result,
+            "log_tail": log_tail,
+            "cli_error": cli_error,
+        }
+
+    def _outcome(
+        self, run: Dict[str, Any], *, context: Dict[str, Any], status_reason: Any
+    ) -> "tuple[str, Optional[Dict[str, Any]]]":
+        """Terjemahkan hasil CLI/JSON Unity menjadi (status, payload error)."""
+        log_tail = run.get("log_tail") or []
+        hint = self._license_hint(log_tail)
+        if run.get("cli_error"):
+            return "", self._error(
+                run["cli_error"] + hint,
+                command=run["command"],
+                returncode=run["returncode"],
+                log_tail=log_tail,
+                **context,
+            )
+        result = run.get("result")
+        if not isinstance(result, dict):
+            return "", self._error(
+                "Unity tidak menulis file hasil JSON (lihat log_tail)." + hint,
+                command=run["command"],
+                returncode=run["returncode"],
+                log_tail=log_tail,
+                **context,
+            )
+        status = str(result.get("status") or "")
+        if status != "ok":
+            return status, self._error(
+                status_reason(status, result) + hint,
+                unity_status=status,
+                unity_result=result,
+                command=run["command"],
+                returncode=run["returncode"],
+                log_tail=log_tail,
+                **context,
+            )
+        return status, None
+
+
+# ---------------------------------------------------------------------------
+# 13. scene_set_parent (WRITE: pindah 1 GameObject ke dalam parent lewat CLI)
+# ---------------------------------------------------------------------------
+#: Temporary C# Editor script dropped into ``Assets/Editor/`` (removed again).
+_SET_PARENT_SCRIPT_NAME = "AetherTools_SetParent.cs"
+#: Unity ``-executeMethod`` entry point of the temporary set-parent script.
+_SET_PARENT_METHOD = "AetherTools_SetParent.SetParent"
+#: Unity batchmode timeout in seconds.
+_SET_PARENT_TIMEOUT = 120
+
+#: Temporary C# Editor script for one set-parent run. Placeholders:
+#: ``__RESULT__``, ``__SCENE__``, ``__OBJECT__``, ``__PARENT__``.
+_SET_PARENT_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.scene_set_parent (deleted again).
+using System;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+public static class AetherTools_SetParent
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string ScenePath = @"__SCENE__";
+    private const string ObjectName = @"__OBJECT__";
+    private const string ParentName = @"__PARENT__";
+    private static readonly string Quote = ((char)34).ToString();
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string BoolField(string key, bool value)
+    {
+        return Quote + key + Quote + ": " + (value ? "true" : "false");
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    private static string ObjectFileId(GameObject go)
+    {
+        try
+        {
+            string raw = GlobalObjectId.GetGlobalObjectIdSlow(go).ToString();
+            string[] bits = raw.Split('-');
+            if (bits.Length >= 2) { return bits[bits.Length - 2]; }
+        }
+        catch (Exception) { }
+        return "";
+    }
+
+    public static void SetParent()
+    {
+        try
+        {
+            var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+            GameObject go = GameObject.Find(ObjectName);
+            if (go == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "NOT_FOUND"),
+                    Field("game_object", Esc(ObjectName))));
+                return;
+            }
+
+            GameObject parent = GameObject.Find(ParentName);
+            if (parent == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "PARENT_NOT_FOUND"),
+                    Field("game_object", Esc(ObjectName)),
+                    Field("parent", Esc(ParentName))));
+                return;
+            }
+
+            if (go == parent)
+            {
+                WriteResult(Payload(
+                    Field("status", "SAME_OBJECT"),
+                    Field("game_object", Esc(ObjectName)),
+                    Field("parent", Esc(ParentName))));
+                return;
+            }
+
+            if (parent.transform.IsChildOf(go.transform))
+            {
+                WriteResult(Payload(
+                    Field("status", "CYCLE"),
+                    Field("game_object", Esc(ObjectName)),
+                    Field("parent", Esc(ParentName))));
+                return;
+            }
+
+            string fileId = ObjectFileId(go);
+            go.transform.SetParent(parent.transform, true);
+
+            EditorSceneManager.MarkSceneDirty(scene);
+            bool saved = EditorSceneManager.SaveScene(scene);
+            AssetDatabase.SaveAssets();
+
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("game_object", Esc(ObjectName)),
+                Field("parent", Esc(ParentName)),
+                BoolField("saved", saved),
+                Field("file_id", fileId)));
+        }
+        catch (Exception ex)
+        {
+            WriteResult(Payload(Field("status", "ERROR"), Field("reason", Esc(ex.GetType().Name + ": " + ex.Message))));
+        }
+    }
+}
+'''
+
+
+def _build_set_parent_script(
+    result_path: str, scene_arg: str, go_name: str, parent_name: str
+) -> str:
+    """Isi file sementara ``Assets/Editor/AetherTools_SetParent.cs``."""
+    return (
+        _SET_PARENT_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__SCENE__", _verbatim(scene_arg))
+        .replace("__OBJECT__", _verbatim(go_name))
+        .replace("__PARENT__", _verbatim(parent_name))
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# 14. scene_set_tag (WRITE: pasang tag (harus ada di TagManager) lewat CLI)
+# ---------------------------------------------------------------------------
+_SET_TAG_SCRIPT_NAME = "AetherTools_SetTag.cs"
+_SET_TAG_METHOD = "AetherTools_SetTag.SetTag"
+_SET_TAG_TIMEOUT = 120
+
+_SET_TAG_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.scene_set_tag (deleted again).
+using System;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+public static class AetherTools_SetTag
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string ScenePath = @"__SCENE__";
+    private const string ObjectName = @"__OBJECT__";
+    private const string TagName = @"__TAG__";
+    private static readonly string Quote = ((char)34).ToString();
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string BoolField(string key, bool value)
+    {
+        return Quote + key + Quote + ": " + (value ? "true" : "false");
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    private static string ObjectFileId(GameObject go)
+    {
+        try
+        {
+            string raw = GlobalObjectId.GetGlobalObjectIdSlow(go).ToString();
+            string[] bits = raw.Split('-');
+            if (bits.Length >= 2) { return bits[bits.Length - 2]; }
+        }
+        catch (Exception) { }
+        return "";
+    }
+
+    private static bool TagExistsInTagManager(string tag)
+    {
+        UnityEngine.Object[] assets =
+            AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/TagManager.asset");
+        if (assets == null || assets.Length == 0) { return false; }
+        SerializedObject manager = new SerializedObject(assets[0]);
+        SerializedProperty tags = manager.FindProperty("tags");
+        if (tags == null || !tags.isArray) { return false; }
+        for (int i = 0; i < tags.arraySize; i++)
+        {
+            SerializedProperty entry = tags.GetArrayElementAtIndex(i);
+            if (entry != null && entry.stringValue == tag) { return true; }
+        }
+        return false;
+    }
+
+    public static void SetTag()
+    {
+        try
+        {
+            var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+            GameObject go = GameObject.Find(ObjectName);
+            if (go == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "NOT_FOUND"),
+                    Field("game_object", Esc(ObjectName)),
+                    Field("tag", Esc(TagName))));
+                return;
+            }
+
+            if (!TagExistsInTagManager(TagName))
+            {
+                WriteResult(Payload(
+                    Field("status", "TAG_NOT_FOUND"),
+                    Field("game_object", Esc(ObjectName)),
+                    Field("tag", Esc(TagName))));
+                return;
+            }
+
+            string fileId = ObjectFileId(go);
+            bool changed = go.tag != TagName;
+            go.tag = TagName;
+
+            EditorSceneManager.MarkSceneDirty(scene);
+            bool saved = EditorSceneManager.SaveScene(scene);
+            AssetDatabase.SaveAssets();
+
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("game_object", Esc(ObjectName)),
+                Field("tag", Esc(TagName)),
+                BoolField("changed", changed),
+                BoolField("saved", saved),
+                Field("file_id", fileId)));
+        }
+        catch (Exception ex)
+        {
+            WriteResult(Payload(Field("status", "ERROR"), Field("reason", Esc(ex.GetType().Name + ": " + ex.Message))));
+        }
+    }
+}
+'''
+
+
+def _build_set_tag_script(
+    result_path: str, scene_arg: str, go_name: str, tag_name: str
+) -> str:
+    """Isi file sementara ``Assets/Editor/AetherTools_SetTag.cs``."""
+    return (
+        _SET_TAG_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__SCENE__", _verbatim(scene_arg))
+        .replace("__OBJECT__", _verbatim(go_name))
+        .replace("__TAG__", _verbatim(tag_name))
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# 15. scene_add_component (WRITE: AddComponent bawaan Unity lewat CLI)
+# ---------------------------------------------------------------------------
+_ADD_COMPONENT_SCRIPT_NAME = "AetherTools_AddComponent.cs"
+_ADD_COMPONENT_METHOD = "AetherTools_AddComponent.AddComponent"
+_ADD_COMPONENT_TIMEOUT = 120
+
+_ADD_COMPONENT_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.scene_add_component (deleted again).
+using System;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+public static class AetherTools_AddComponent
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string ScenePath = @"__SCENE__";
+    private const string ObjectName = @"__OBJECT__";
+    private const string ComponentName = @"__COMPONENT__";
+    private static readonly string Quote = ((char)34).ToString();
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string BoolField(string key, bool value)
+    {
+        return Quote + key + Quote + ": " + (value ? "true" : "false");
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    private static string ObjectFileId(GameObject go)
+    {
+        try
+        {
+            string raw = GlobalObjectId.GetGlobalObjectIdSlow(go).ToString();
+            string[] bits = raw.Split('-');
+            if (bits.Length >= 2) { return bits[bits.Length - 2]; }
+        }
+        catch (Exception) { }
+        return "";
+    }
+
+    private static Type ResolveComponent(string name)
+    {
+        if (name == "Rigidbody") { return typeof(Rigidbody); }
+        if (name == "BoxCollider") { return typeof(BoxCollider); }
+        if (name == "SphereCollider") { return typeof(SphereCollider); }
+        if (name == "CapsuleCollider") { return typeof(CapsuleCollider); }
+        if (name == "AudioSource") { return typeof(AudioSource); }
+        return null;
+    }
+
+    public static void AddComponent()
+    {
+        try
+        {
+            var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+            GameObject go = GameObject.Find(ObjectName);
+            if (go == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "NOT_FOUND"),
+                    Field("game_object", Esc(ObjectName)),
+                    Field("component", Esc(ComponentName))));
+                return;
+            }
+
+            Type type = ResolveComponent(ComponentName);
+            if (type == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "UNKNOWN_TYPE"),
+                    Field("game_object", Esc(ObjectName)),
+                    Field("component", Esc(ComponentName))));
+                return;
+            }
+
+            if (go.GetComponent(type) != null)
+            {
+                WriteResult(Payload(
+                    Field("status", "ALREADY_EXISTS"),
+                    Field("game_object", Esc(ObjectName)),
+                    Field("component", Esc(ComponentName))));
+                return;
+            }
+
+            string fileId = ObjectFileId(go);
+            Component added = go.AddComponent(type);
+            if (added == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "ERROR"),
+                    Field("reason", Esc("AddComponent mengembalikan null")),
+                    Field("game_object", Esc(ObjectName)),
+                    Field("component", Esc(ComponentName))));
+                return;
+            }
+
+            EditorSceneManager.MarkSceneDirty(scene);
+            bool saved = EditorSceneManager.SaveScene(scene);
+            AssetDatabase.SaveAssets();
+
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("game_object", Esc(ObjectName)),
+                Field("component", Esc(ComponentName)),
+                BoolField("added", true),
+                BoolField("saved", saved),
+                Field("file_id", fileId)));
+        }
+        catch (Exception ex)
+        {
+            WriteResult(Payload(Field("status", "ERROR"), Field("reason", Esc(ex.GetType().Name + ": " + ex.Message))));
+        }
+    }
+}
+'''
+
+
+def _build_add_component_script(
+    result_path: str, scene_arg: str, go_name: str, component_name: str
+) -> str:
+    """Isi file sementara ``Assets/Editor/AetherTools_AddComponent.cs``."""
+    return (
+        _ADD_COMPONENT_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__SCENE__", _verbatim(scene_arg))
+        .replace("__OBJECT__", _verbatim(go_name))
+        .replace("__COMPONENT__", _verbatim(component_name))
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# 16. prefab_set_field (WRITE: ubah 1 field .prefab lewat PrefabUtility + CLI)
+# ---------------------------------------------------------------------------
+_PREFAB_SET_FIELD_SCRIPT_NAME = "AetherTools_PrefabSetField.cs"
+_PREFAB_SET_FIELD_METHOD = "AetherTools_PrefabSetField.SetField"
+_PREFAB_SET_FIELD_TIMEOUT = 120
+
+_PREFAB_SET_FIELD_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.prefab_set_field (deleted again).
+using System;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+
+public static class AetherTools_PrefabSetField
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string PrefabPath = @"__PREFAB__";
+    private const string ObjectName = @"__OBJECT__";
+    private const string ComponentName = @"__COMPONENT__";
+    private const string FieldName = @"__FIELD__";
+    private const string ValueText = @"__VALUE__";
+    private static readonly string Quote = ((char)34).ToString();
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    private static GameObject FindInPrefab(GameObject root, string name)
+    {
+        if (root == null) { return null; }
+        if (root.name == name) { return root; }
+        foreach (Transform child in root.GetComponentsInChildren<Transform>(true))
+        {
+            if (child != null && child.gameObject != null && child.name == name)
+            {
+                return child.gameObject;
+            }
+        }
+        return null;
+    }
+
+    private static bool ApplyValue(SerializedProperty property, string raw, out string problem)
+    {
+        problem = "";
+        if (property.propertyType == SerializedPropertyType.Float)
+        {
+            float parsed;
+            if (!float.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed))
+            {
+                problem = "bukan angka float";
+                return false;
+            }
+            property.floatValue = parsed;
+            return true;
+        }
+        if (property.propertyType == SerializedPropertyType.Integer)
+        {
+            int parsed;
+            if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+            {
+                problem = "bukan angka integer";
+                return false;
+            }
+            property.intValue = parsed;
+            return true;
+        }
+        if (property.propertyType == SerializedPropertyType.Boolean)
+        {
+            property.boolValue = raw == "1" || raw.Equals("true", StringComparison.OrdinalIgnoreCase);
+            return true;
+        }
+        if (property.propertyType == SerializedPropertyType.String)
+        {
+            property.stringValue = raw;
+            return true;
+        }
+        problem = property.propertyType.ToString();
+        return false;
+    }
+
+    public static void SetField()
+    {
+        GameObject root = null;
+        try
+        {
+            root = PrefabUtility.LoadPrefabContents(PrefabPath);
+            if (root == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "PREFAB_NOT_FOUND"),
+                    Field("prefab", Esc(PrefabPath))));
+                return;
+            }
+
+            GameObject target = ObjectName == "" ? root : FindInPrefab(root, ObjectName);
+            if (target == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "NOT_FOUND"),
+                    Field("prefab", Esc(PrefabPath)),
+                    Field("game_object", Esc(ObjectName))));
+                PrefabUtility.UnloadPrefabContents(root);
+                root = null;
+                return;
+            }
+            string targetName = target.name;
+
+            Component found = null;
+            SerializedObject foundObject = null;
+            string unsupported = "";
+            foreach (Component component in target.GetComponents<Component>())
+            {
+                if (component == null) { continue; }
+                string typeName = component.GetType().Name;
+                if (ComponentName != "" && typeName != ComponentName) { continue; }
+                SerializedObject candidate = new SerializedObject(component);
+                SerializedProperty property = candidate.FindProperty(FieldName);
+                if (property == null) { continue; }
+                string problem;
+                if (!ApplyValue(property, ValueText, out problem))
+                {
+                    unsupported = typeName + ":" + problem;
+                    break;
+                }
+                found = component;
+                foundObject = candidate;
+                break;
+            }
+
+            if (unsupported != "")
+            {
+                WriteResult(Payload(
+                    Field("status", "UNSUPPORTED_TYPE"),
+                    Field("prefab", Esc(PrefabPath)),
+                    Field("field", Esc(FieldName)),
+                    Field("type", Esc(unsupported))));
+                PrefabUtility.UnloadPrefabContents(root);
+                root = null;
+                return;
+            }
+
+            if (found == null || foundObject == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "FIELD_NOT_FOUND"),
+                    Field("prefab", Esc(PrefabPath)),
+                    Field("game_object", Esc(targetName)),
+                    Field("component", Esc(ComponentName)),
+                    Field("field", Esc(FieldName))));
+                PrefabUtility.UnloadPrefabContents(root);
+                root = null;
+                return;
+            }
+
+            string appliedComponent = found.GetType().Name;
+            foundObject.ApplyModifiedPropertiesWithoutUndo();
+
+            PrefabUtility.SaveAsPrefabAsset(root, PrefabPath);
+            PrefabUtility.UnloadPrefabContents(root);
+            root = null;
+            AssetDatabase.SaveAssets();
+
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("prefab", Esc(PrefabPath)),
+                Field("game_object", Esc(targetName)),
+                Field("component", Esc(appliedComponent)),
+                Field("field", Esc(FieldName)),
+                Field("value", Esc(ValueText))));
+        }
+        catch (Exception ex)
+        {
+            if (root != null)
+            {
+                try { PrefabUtility.UnloadPrefabContents(root); }
+                catch (Exception) { }
+            }
+            WriteResult(Payload(Field("status", "ERROR"), Field("reason", Esc(ex.GetType().Name + ": " + ex.Message))));
+        }
+    }
+}
+'''
+
+
+def _build_prefab_set_field_script(
+    result_path: str,
+    prefab_arg: str,
+    object_name: str,
+    component_name: str,
+    field_name: str,
+    value_text: str,
+) -> str:
+    """Isi file sementara ``Assets/Editor/AetherTools_PrefabSetField.cs``."""
+    return (
+        _PREFAB_SET_FIELD_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__PREFAB__", _verbatim(prefab_arg))
+        .replace("__OBJECT__", _verbatim(object_name))
+        .replace("__COMPONENT__", _verbatim(component_name))
+        .replace("__FIELD__", _verbatim(field_name))
+        .replace("__VALUE__", _verbatim(value_text))
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# 17..24 shared plumbing (ADDITIVE — 16 tool lama tidak disentuh)
+# ---------------------------------------------------------------------------
+#: Scene default untuk tool yang hanya menerima nama GameObject di scene.
+DEFAULT_SCENE_REL = "Assets/Scenes/SampleScene.unity"
+#: Ekstensi model 3D yang boleh dijadikan sumber ``prefab_create_from_fbx``.
+MODEL_SUFFIXES = (".fbx", ".obj", ".gltf", ".glb", ".dae")
+
+
+# --- Tahap 4: ``_asset_guid`` dipindah ke scene_tools.py --------------------
+# Definisi lama di sini sudah TIDAK ADA lagi; helper bersama itu sekarang
+# tinggal di scene_tools.py (dekat ``_META_GUID_RE``) supaya bisa dipakai
+# bareng modul material_tools.py tanpa import circular. Nama ``_asset_guid``
+# di-rebind dari scene_tools.py sehingga AudioSetClipTool / AnimatorAssignTool
+# di file ini memakai implementasi yang sama (tidak diduplikasi).
+# Tidak circular: scene_tools.py tidak meng-import unity_tools.py.
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from scene_tools import _asset_guid  # noqa: E402,F401
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu_guid
+    import sys as _sys_guid
+
+    _st_mod_guid = _sys_guid.modules.get("scene_tools")
+    if _st_mod_guid is None:
+        _spec_guid = _ilu_guid.spec_from_file_location(
+            "scene_tools", str(Path(__file__).resolve().parent / "scene_tools.py")
+        )
+        if _spec_guid is None or _spec_guid.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load scene_tools.py")
+        _st_mod_guid = _ilu_guid.module_from_spec(_spec_guid)
+        _sys_guid.modules["scene_tools"] = _st_mod_guid
+        _spec_guid.loader.exec_module(_st_mod_guid)
+    _asset_guid = _st_mod_guid._asset_guid
+
+
+def _scene_component_doc(asset: Path, go_file_id: str, doc_key: str) -> str:
+    """Body dokumen ``doc_key`` (mis. ``'AudioSource:'``) milik GameObject ``go_file_id``."""
+    if not go_file_id:
+        return ""
+    try:
+        text = asset.read_text(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001 - best effort
+        return ""
+    docs = list(_SCENE_DOC_RE.finditer(text))
+    for index, match in enumerate(docs):
+        start = match.end()
+        end = docs[index + 1].start() if index + 1 < len(docs) else len(text)
+        body = text[start:end]
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        if not lines or lines[0] != doc_key + ":":
+            continue
+        ref = _SCENE_GO_REF_RE.search(body)
+        if ref is not None and ref.group(1) == go_file_id:
+            return body
+    return ""
+
+
+def _doc_number(doc: str, key: str) -> Optional[float]:
+    """Nilai numerik field ``key`` (``Key:`` atau ``m_Key:``) dalam dokumen komponen."""
+    if not doc:
+        return None
+    match = re.search(
+        r"^[ \t]*(?:m_)?" + re.escape(key) + r":[ \t]*([-0-9.eE+]+)[ \t]*$", doc, re.M
+    )
+    if match is None:
+        return None
+    try:
+        return float(match.group(1))
+    except Exception:  # noqa: BLE001 - bukan angka
+        return None
+
+
+def _scene_name_candidates(root: Path, scene_name: str) -> List[Path]:
+    """Semua ``<scene_name>.unity`` di bawah ``Assets/`` (sorted, dedup)."""
+    assets = root / "Assets"
+    if not assets.is_dir():
+        return []
+    wanted = scene_name.lower()
+    try:
+        found = sorted(
+            path for path in assets.rglob("*.unity") if path.stem.lower() == wanted
+        )
+    except Exception:  # noqa: BLE001 - best effort
+        return []
+    return found
+
+
+class _UnityCliAssetTool(_UnityCliWriteTool):
+    """Plumbing tambahan tool ke-17..ke-24 (subclass BARU, additive).
+
+    Menambah guard scene, resolusi scene lewat nama file, dan verifikasi
+    read-only dari YAML scene (dokumen komponen). Tidak mengubah apa pun yang
+    dipakai 16 tool lama.
+    """
+
+    # -- CLI hints -------------------------------------------------------
+    @staticmethod
+    def _license_hint(log_tail: List[str]) -> str:
+        """Hint lisensi (warisan base lama) + hint Unity Editor masih terbuka."""
+        hint = _UnityCliWriteTool._license_hint(log_tail)
+        blob = " ".join(str(line) for line in log_tail).lower()
+        for marker in (
+            "handleprojectalreadyopen",
+            "already open",
+            "another unity instance",
+            "multiple unity instances",
+        ):
+            if marker in blob:
+                hint += (
+                    " Unity Editor sepertinya masih terbuka untuk project ini — tutup dulu "
+                    "sebelum menjalankan CLI (HandleProjectAlreadyOpen)."
+                )
+                break
+        return hint
+
+    # -- guards ----------------------------------------------------------
+    def _check_scene(self, scene: Path, context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Guard path scene (cache/temp + suffix ``.unity`` + keberadaan file)."""
+        reason = self._deny_reason(scene)
+        if reason:
+            return self._error(reason, **context)
+        if scene.suffix.lower() != ".unity":
+            return self._error(
+                f"File '{scene.name}' bukan file .unity — {self._short_name} hanya menerima "
+                "scene .unity.",
+                **context,
+            )
+        if not scene.is_file():
+            return self._error(f"Scene tidak ditemukan: {scene.as_posix()}", **context)
+        return None
+
+    def _check_asset_file(
+        self, asset: Path, suffixes: "tuple[str, ...]", label: str, context: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Guard aset dengan daftar suffix yang diizinkan (mis. ``.mat``)."""
+        reason = self._deny_reason(asset)
+        if reason:
+            return self._error(reason, **context)
+        if asset.suffix.lower() not in suffixes:
+            return self._error(
+                f"File '{asset.name}' bukan file {label} ({'/'.join(suffixes)}) — "
+                f"{self._short_name} hanya menerima {label}.",
+                **context,
+            )
+        if not asset.is_file():
+            return self._error(f"File tidak ditemukan: {asset.as_posix()}", **context)
+        return None
+
+    # -- scene resolution ------------------------------------------------
+    def _scene_optional(
+        self, arguments: Dict[str, Any], context: Dict[str, Any]
+    ) -> "tuple[Optional[Path], Optional[Dict[str, Any]]]":
+        """``scene_path`` opsional; default ``Assets/Scenes/SampleScene.unity``."""
+        raw = arguments.get("scene_path")
+        text = raw.strip() if isinstance(raw, str) else ""
+        if not text:
+            scene = self._resolve(DEFAULT_SCENE_REL, argument="scene_path")
+            context["scene"] = scene.as_posix()
+            if not scene.is_file():
+                return None, self._error(
+                    "Argumen 'scene_path' kosong dan scene default "
+                    f"'{DEFAULT_SCENE_REL}' tidak ada — sertakan 'scene_path'.",
+                    **context,
+                )
+            return scene, None
+        scene = self._resolve(text, argument="scene_path")
+        context["scene"] = scene.as_posix()
+        return scene, None
+
+    def _scene_by_name(
+        self, value: Any, context: Dict[str, Any]
+    ) -> "tuple[Optional[Path], Optional[Dict[str, Any]]]":
+        """Resolve ``scene_name`` (mis. ``SampleScene``) ke satu file ``.unity``."""
+        raw = _require_path_argument(value, tool=self.name, argument="scene_name").strip()
+        if raw.lower().endswith(".unity") or "/" in raw or "\\" in raw:
+            scene = self._resolve(raw, argument="scene_name")
+            context["scene"] = scene.as_posix()
+            return scene, None
+        candidates = _scene_name_candidates(self.bound_root, raw)
+        if not candidates:
+            return None, self._error(
+                f"Scene '{raw}' tidak ditemukan di bawah Assets/ (dicari '{raw}.unity').",
+                **context,
+            )
+        if len(candidates) > 1:
+            listed = ", ".join(path.as_posix() for path in candidates[:5])
+            return None, self._error(
+                f"Ada {len(candidates)} scene bernama '{raw}' ({listed}) — pakai path lengkap "
+                "'.unity' agar tidak ambigu.",
+                **context,
+            )
+        scene = candidates[0]
+        context["scene"] = scene.as_posix()
+        return scene, None
+
+    # -- GameObject lookup (via scene_parse, read-only) ------------------
+    def _require_go(
+        self, scene: Path, go_name: str, context: Dict[str, Any]
+    ) -> "tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]":
+        """``(item, None)`` untuk GameObject di scene, atau ``(None, payload error)``."""
+        matches, failure = self._matches(scene, go_name)
+        if matches is None:
+            return None, self._error(
+                f"Tidak bisa memeriksa GameObject '{go_name}': {failure}", **context
+            )
+        if not matches:
+            return None, self._error(
+                f"GameObject '{go_name}' tidak ditemukan di scene (status: NOT_FOUND) — "
+                f"{self._short_name} dibatalkan.",
+                unity_status="NOT_FOUND",
+                **context,
+            )
+        if len(matches) > 1:
+            return None, self._error(
+                f"scene_parse menemukan {len(matches)} GameObject bernama '{go_name}' "
+                "(duplikat) — pakai nama yang unik.",
+                **context,
+            )
+        return matches[0], None
+
+    @staticmethod
+    def _go_components(item: Dict[str, Any]) -> List[str]:
+        labels = item.get("components")
+        return [str(label).strip() for label in labels] if isinstance(labels, list) else []
+
+    def _verify_component(
+        self,
+        scene: Path,
+        go_name: str,
+        component: str,
+        context: Dict[str, Any],
+    ) -> "tuple[str, str]":
+        """Verifikasi ``scene_parse``: '' bila komponen ada di GameObject."""
+        item, error = self._require_go(scene, go_name, context)
+        if error is not None or item is None:
+            return str((error or {}).get("reason") or "verifikasi GameObject gagal"), ""
+        file_id = str(item.get("file_id") or "")
+        labels = self._go_components(item)
+        if component not in labels:
+            return (
+                f"komponen '{component}' tidak ada di daftar komponen GameObject "
+                f"'{go_name}' ({labels!r}) menurut scene_parse.",
+                file_id,
+            )
+        return "", file_id
+
+    # -- read-only verification helpers ----------------------------------
+    @staticmethod
+    def _guid_in_scene(scene: Path, guid: str, label: str) -> str:
+        """'' bila ``guid`` aset benar-benar direferensikan di file scene."""
+        if not guid:
+            return f"GUID {label} tidak bisa dibaca dari .meta-nya."
+        try:
+            text = scene.read_text(encoding="utf-8", errors="replace")
+        except Exception as exc:  # noqa: BLE001 - dilaporkan, tidak di-raise
+            return f"Tidak bisa membaca scene untuk verifikasi: {type(exc).__name__}: {exc}"
+        if guid not in text:
+            return (
+                f"scene '{scene.name}' tidak mereferensikan GUID {label} ({guid}) — "
+                "penugasan tidak tersimpan."
+            )
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# 17. asset_import (WRITE: copy file luar -> Assets/ + ImportAsset lewat CLI)
+# ---------------------------------------------------------------------------
+_ASSET_IMPORT_SCRIPT_NAME = "AetherTools_ImportAsset.cs"
+_ASSET_IMPORT_METHOD = "AetherTools_ImportAsset.ImportAsset"
+_ASSET_IMPORT_TIMEOUT = 120
+
+_ASSET_IMPORT_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.asset_import (deleted again).
+using System;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+
+public static class AetherTools_ImportAsset
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string SourcePath = @"__SOURCE__";
+    private const string DestPath = @"__DEST__";
+    private static readonly string Quote = ((char)34).ToString();
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string BoolField(string key, bool value)
+    {
+        return Quote + key + Quote + ": " + (value ? "true" : "false");
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    public static void ImportAsset()
+    {
+        try
+        {
+            if (!File.Exists(SourcePath))
+            {
+                WriteResult(Payload(
+                    Field("status", "SOURCE_NOT_FOUND"),
+                    Field("source", Esc(SourcePath))));
+                return;
+            }
+
+            string normalized = DestPath.Replace('\\', '/');
+            if (!normalized.StartsWith("Assets/"))
+            {
+                WriteResult(Payload(
+                    Field("status", "DEST_NOT_IN_ASSETS"),
+                    Field("dest", Esc(normalized))));
+                return;
+            }
+
+            string folder = Path.GetDirectoryName(DestPath);
+            if (!string.IsNullOrEmpty(folder) && !Directory.Exists(folder))
+            {
+                Directory.CreateDirectory(folder);
+            }
+
+            File.Copy(SourcePath, DestPath, true);
+            AssetDatabase.ImportAsset(normalized, ImportAssetOptions.ForceUpdate);
+            AssetDatabase.Refresh();
+
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("source", Esc(SourcePath)),
+                Field("dest", Esc(normalized)),
+                BoolField("file_exists", File.Exists(DestPath)),
+                BoolField("meta_exists", File.Exists(DestPath + ".meta"))));
+        }
+        catch (Exception ex)
+        {
+            WriteResult(Payload(Field("status", "ERROR"), Field("reason", Esc(ex.GetType().Name + ": " + ex.Message))));
+        }
+    }
+}
+'''
+
+
+def _build_asset_import_script(result_path: str, source_arg: str, dest_arg: str) -> str:
+    """Isi file sementara ``Assets/Editor/AetherTools_ImportAsset.cs``."""
+    return (
+        _ASSET_IMPORT_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__SOURCE__", _verbatim(source_arg))
+        .replace("__DEST__", _verbatim(dest_arg))
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# 18. prefab_create_from_fbx (WRITE: buat .prefab dari FBX lewat PrefabUtility)
+# ---------------------------------------------------------------------------
+_PREFAB_FROM_FBX_SCRIPT_NAME = "AetherTools_PrefabFromFbx.cs"
+_PREFAB_FROM_FBX_METHOD = "AetherTools_PrefabFromFbx.CreatePrefab"
+_PREFAB_FROM_FBX_TIMEOUT = 120
+
+_PREFAB_FROM_FBX_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.prefab_create_from_fbx (deleted again).
+using System;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+
+public static class AetherTools_PrefabFromFbx
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string FbxPath = @"__FBX__";
+    private const string PrefabPath = @"__PREFAB__";
+    private static readonly string Quote = ((char)34).ToString();
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string BoolField(string key, bool value)
+    {
+        return Quote + key + Quote + ": " + (value ? "true" : "false");
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    public static void CreatePrefab()
+    {
+        try
+        {
+            GameObject model = AssetDatabase.LoadAssetAtPath<GameObject>(FbxPath);
+            if (model == null)
+            {
+                AssetDatabase.Refresh();
+                model = AssetDatabase.LoadAssetAtPath<GameObject>(FbxPath);
+            }
+            if (model == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "FBX_NOT_FOUND"),
+                    Field("fbx", Esc(FbxPath))));
+                return;
+            }
+
+            string normalized = PrefabPath.Replace('\\', '/');
+            if (!normalized.StartsWith("Assets/"))
+            {
+                WriteResult(Payload(
+                    Field("status", "DEST_NOT_IN_ASSETS"),
+                    Field("prefab", Esc(normalized))));
+                return;
+            }
+
+            string folder = Path.GetDirectoryName(normalized);
+            if (!string.IsNullOrEmpty(folder) && !Directory.Exists(folder))
+            {
+                Directory.CreateDirectory(folder);
+                AssetDatabase.Refresh();
+            }
+
+            GameObject saved = PrefabUtility.SaveAsPrefabAsset(model, normalized);
+            if (saved == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "SAVE_FAILED"),
+                    Field("prefab", Esc(normalized))));
+                return;
+            }
+
+            AssetDatabase.SaveAssets();
+            AssetDatabase.Refresh();
+
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("fbx", Esc(FbxPath)),
+                Field("prefab", Esc(normalized)),
+                Field("name", Esc(saved.name)),
+                BoolField("prefab_exists", File.Exists(normalized)),
+                BoolField("meta_exists", File.Exists(normalized + ".meta"))));
+        }
+        catch (Exception ex)
+        {
+            WriteResult(Payload(Field("status", "ERROR"), Field("reason", Esc(ex.GetType().Name + ": " + ex.Message))));
+        }
+    }
+}
+'''
+
+
+def _build_prefab_from_fbx_script(result_path: str, fbx_arg: str, prefab_arg: str) -> str:
+    """Isi file sementara ``Assets/Editor/AetherTools_PrefabFromFbx.cs``."""
+    return (
+        _PREFAB_FROM_FBX_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__FBX__", _verbatim(fbx_arg))
+        .replace("__PREFAB__", _verbatim(prefab_arg))
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# 19. prefab_instantiate (WRITE: InstantiatePrefab ke scene lewat CLI)
+# ---------------------------------------------------------------------------
+_PREFAB_INSTANTIATE_SCRIPT_NAME = "AetherTools_PrefabInstantiate.cs"
+_PREFAB_INSTANTIATE_METHOD = "AetherTools_PrefabInstantiate.Instantiate"
+_PREFAB_INSTANTIATE_TIMEOUT = 120
+
+_PREFAB_INSTANTIATE_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.prefab_instantiate (deleted again).
+using System;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+public static class AetherTools_PrefabInstantiate
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string ScenePath = @"__SCENE__";
+    private const string PrefabPath = @"__PREFAB__";
+    private const string ParentName = @"__PARENT__";
+    private const string NameOverride = @"__NAME__";
+    private static readonly string Quote = ((char)34).ToString();
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string BoolField(string key, bool value)
+    {
+        return Quote + key + Quote + ": " + (value ? "true" : "false");
+    }
+
+    private static string NumberField(string key, float value)
+    {
+        return Quote + key + Quote + ": " + value.ToString("R", CultureInfo.InvariantCulture);
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    private static string ObjectFileId(GameObject go)
+    {
+        try
+        {
+            string raw = GlobalObjectId.GetGlobalObjectIdSlow(go).ToString();
+            string[] bits = raw.Split('-');
+            if (bits.Length >= 2) { return bits[bits.Length - 2]; }
+        }
+        catch (Exception) { }
+        return "";
+    }
+
+    public static void Instantiate()
+    {
+        try
+        {
+            var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+            GameObject prefab = AssetDatabase.LoadAssetAtPath<GameObject>(PrefabPath);
+            if (prefab == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "PREFAB_NOT_FOUND"),
+                    Field("prefab", Esc(PrefabPath))));
+                return;
+            }
+
+            GameObject parentGo = null;
+            if (ParentName != "")
+            {
+                parentGo = GameObject.Find(ParentName);
+                if (parentGo == null)
+                {
+                    WriteResult(Payload(
+                        Field("status", "PARENT_NOT_FOUND"),
+                        Field("prefab", Esc(PrefabPath)),
+                        Field("parent", Esc(ParentName))));
+                    return;
+                }
+            }
+
+            GameObject instance = PrefabUtility.InstantiatePrefab(prefab) as GameObject;
+            if (instance == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "INSTANTIATE_FAILED"),
+                    Field("prefab", Esc(PrefabPath))));
+                return;
+            }
+
+            if (NameOverride != "") { instance.name = NameOverride; }
+            instance.transform.position = new Vector3(__POSITION__);
+            if (parentGo != null) { instance.transform.SetParent(parentGo.transform, true); }
+
+            string fileId = ObjectFileId(instance);
+            string instanceName = instance.name;
+            Vector3 world = instance.transform.position;
+            string parentNow = instance.transform.parent != null ? instance.transform.parent.name : "";
+
+            EditorSceneManager.MarkSceneDirty(scene);
+            bool saved = EditorSceneManager.SaveScene(scene);
+            AssetDatabase.SaveAssets();
+
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("name", Esc(instanceName)),
+                Field("prefab", Esc(PrefabPath)),
+                Field("parent", Esc(parentNow)),
+                Field("file_id", Esc(fileId)),
+                BoolField("saved", saved),
+                NumberField("x", world.x),
+                NumberField("y", world.y),
+                NumberField("z", world.z)));
+        }
+        catch (Exception ex)
+        {
+            WriteResult(Payload(Field("status", "ERROR"), Field("reason", Esc(ex.GetType().Name + ": " + ex.Message))));
+        }
+    }
+}
+'''
+
+
+def _build_prefab_instantiate_script(
+    result_path: str,
+    scene_arg: str,
+    prefab_arg: str,
+    position: "tuple[float, float, float]",
+    parent_name: str,
+    name_override: str,
+) -> str:
+    """Isi file sementara ``Assets/Editor/AetherTools_PrefabInstantiate.cs``."""
+    return (
+        _PREFAB_INSTANTIATE_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__SCENE__", _verbatim(scene_arg))
+        .replace("__PREFAB__", _verbatim(prefab_arg))
+        .replace("__POSITION__", _vector_literal(position))
+        .replace("__PARENT__", _verbatim(parent_name))
+        .replace("__NAME__", _verbatim(name_override))
+    )
+
+
+
+
+# ---------------------------------------------------------------------------
+# 20. material_assign (WRITE: pasang Material ke Renderer lewat CLI)
+# ---------------------------------------------------------------------------
+#: Komponen yang dianggap "Renderer" (punya ``sharedMaterial``).
+RENDERER_COMPONENTS = (
+    "MeshRenderer",
+    "SkinnedMeshRenderer",
+    "SpriteRenderer",
+    "LineRenderer",
+    "TrailRenderer",
+)
+
+_MATERIAL_ASSIGN_SCRIPT_NAME = "AetherTools_MaterialAssign.cs"
+_MATERIAL_ASSIGN_METHOD = "AetherTools_MaterialAssign.Assign"
+_MATERIAL_ASSIGN_TIMEOUT = 120
+
+_MATERIAL_ASSIGN_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.material_assign (deleted again).
+using System;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+public static class AetherTools_MaterialAssign
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string ScenePath = @"__SCENE__";
+    private const string ObjectName = @"__OBJECT__";
+    private const string MaterialPath = @"__MATERIAL__";
+    private static readonly string Quote = ((char)34).ToString();
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string BoolField(string key, bool value)
+    {
+        return Quote + key + Quote + ": " + (value ? "true" : "false");
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    private static string ObjectFileId(GameObject go)
+    {
+        try
+        {
+            string raw = GlobalObjectId.GetGlobalObjectIdSlow(go).ToString();
+            string[] bits = raw.Split('-');
+            if (bits.Length >= 2) { return bits[bits.Length - 2]; }
+        }
+        catch (Exception) { }
+        return "";
+    }
+
+    public static void Assign()
+    {
+        try
+        {
+            var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+            GameObject go = GameObject.Find(ObjectName);
+            if (go == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "NOT_FOUND"),
+                    Field("game_object", Esc(ObjectName))));
+                return;
+            }
+
+            Material material = AssetDatabase.LoadAssetAtPath<Material>(MaterialPath);
+            if (material == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "MATERIAL_NOT_FOUND"),
+                    Field("material", Esc(MaterialPath))));
+                return;
+            }
+
+            Renderer renderer = go.GetComponent<Renderer>();
+            if (renderer == null)
+            {
+                WriteResult(Payload(
+                    Field("status", "RENDERER_NOT_FOUND"),
+                    Field("game_object", Esc(ObjectName))));
+                return;
+            }
+
+            string fileId = ObjectFileId(go);
+            renderer.sharedMaterial = material;
+
+            EditorSceneManager.MarkSceneDirty(scene);
+            bool saved = EditorSceneManager.SaveScene(scene);
+            AssetDatabase.SaveAssets();
+
+            Material readBack = renderer.sharedMaterial;
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("game_object", Esc(ObjectName)),
+                Field("material", Esc(MaterialPath)),
+                Field("material_name", Esc(readBack != null ? readBack.name : "")),
+                Field("renderer", Esc(renderer.GetType().Name)),
+                Field("file_id", Esc(fileId)),
+                BoolField("saved", saved)));
+        }
+        catch (Exception ex)
+        {
+            WriteResult(Payload(Field("status", "ERROR"), Field("reason", Esc(ex.GetType().Name + ": " + ex.Message))));
+        }
+    }
+}
+'''
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# --- Tahap 1 pemecahan unity_tools.py ---------------------------------------
+# Tool Scene (parse / attach / detach / create / move / delete / set_parent /
+# set_tag / add_component + factory ``build_scene_*``) sekarang tinggal di
+# ``scene_tools.py``. Definisi lama di file ini SENGAJA belum dihapus (tahap 1);
+# import di bawah me-rebind nama publik Scene ke implementasi scene_tools.py.
+# Tidak circular: scene_tools.py tidak meng-import unity_tools.py.
+_SCENE_PUBLIC_NAMES = (
+    "SceneParseTool",
+    "SceneAttachTool",
+    "SceneDetachTool",
+    "SceneCreateTool",
+    "SceneMoveTool",
+    "SceneDeleteTool",
+    "SceneSetParentTool",
+    "SceneSetTagTool",
+    "SceneAddComponentTool",
+    "build_scene_attach_tool",
+    "build_scene_detach_tool",
+    "build_scene_create_tool",
+    "build_scene_move_tool",
+    "build_scene_delete_tool",
+    "build_scene_set_parent_tool",
+    "build_scene_set_tag_tool",
+    "build_scene_add_component_tool",
+)
+
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from scene_tools import (  # noqa: E402,F401
+        SceneParseTool,
+        SceneAttachTool,
+        SceneDetachTool,
+        SceneCreateTool,
+        SceneMoveTool,
+        SceneDeleteTool,
+        SceneSetParentTool,
+        SceneSetTagTool,
+        SceneAddComponentTool,
+        build_scene_attach_tool,
+        build_scene_detach_tool,
+        build_scene_create_tool,
+        build_scene_move_tool,
+        build_scene_delete_tool,
+        build_scene_set_parent_tool,
+        build_scene_set_tag_tool,
+        build_scene_add_component_tool,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu
+    import sys as _sys
+
+    _st_mod = _sys.modules.get("scene_tools")
+    if _st_mod is None:
+        _spec = _ilu.spec_from_file_location(
+            "scene_tools", str(Path(__file__).resolve().parent / "scene_tools.py")
+        )
+        if _spec is None or _spec.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load scene_tools.py")
+        _st_mod = _ilu.module_from_spec(_spec)
+        _sys.modules["scene_tools"] = _st_mod
+        _spec.loader.exec_module(_st_mod)
+    globals().update({_n: getattr(_st_mod, _n) for _n in _SCENE_PUBLIC_NAMES})
+
+
+# --- Tahap 2 pemecahan unity_tools.py ---------------------------------------
+# Tool Prefab (prefab_set_field / prefab_create_from_fbx / prefab_instantiate +
+# factory build_prefab_*) sekarang tinggal di prefab_tools.py. Definisi lama di
+# file ini SENGAJA belum dihapus (tahap 2); import di bawah me-rebind nama
+# publik Prefab ke implementasi prefab_tools.py.
+# Tidak circular: prefab_tools.py tidak meng-import unity_tools.py.
+_PREFAB_PUBLIC_NAMES = (
+    "PrefabSetFieldTool",
+    "PrefabCreateFromFbxTool",
+    "PrefabInstantiateTool",
+    "build_prefab_set_field_tool",
+    "build_prefab_create_from_fbx_tool",
+    "build_prefab_instantiate_tool",
+)
+
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from prefab_tools import (  # noqa: E402,F401
+        PrefabSetFieldTool,
+        PrefabCreateFromFbxTool,
+        PrefabInstantiateTool,
+        build_prefab_set_field_tool,
+        build_prefab_create_from_fbx_tool,
+        build_prefab_instantiate_tool,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu
+    import sys as _sys
+
+    _pf_mod = _sys.modules.get("prefab_tools")
+    if _pf_mod is None:
+        _spec = _ilu.spec_from_file_location(
+            "prefab_tools", str(Path(__file__).resolve().parent / "prefab_tools.py")
+        )
+        if _spec is None or _spec.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load prefab_tools.py")
+        _pf_mod = _ilu.module_from_spec(_spec)
+        _sys.modules["prefab_tools"] = _pf_mod
+        _spec.loader.exec_module(_pf_mod)
+    globals().update({_n: getattr(_pf_mod, _n) for _n in _PREFAB_PUBLIC_NAMES})
+
+
+# --- Tahap 3 pemecahan unity_tools.py ---------------------------------------
+# Tool Asset Import (asset_import + factory build_asset_import_tool) sekarang
+# tinggal di asset_import_tools.py. Definisi lama di file ini SENGAJA belum
+# dihapus (tahap 3); import di bawah me-rebind nama publik Asset Import ke
+# implementasi asset_import_tools.py.
+# Tidak circular: asset_import_tools.py tidak meng-import unity_tools.py.
+_ASSET_IMPORT_PUBLIC_NAMES = (
+    "AssetImportTool",
+    "build_asset_import_tool",
+)
+
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from asset_import_tools import (  # noqa: E402,F401
+        AssetImportTool,
+        build_asset_import_tool,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu
+    import sys as _sys
+
+    _ai_mod = _sys.modules.get("asset_import_tools")
+    if _ai_mod is None:
+        _spec = _ilu.spec_from_file_location(
+            "asset_import_tools",
+            str(Path(__file__).resolve().parent / "asset_import_tools.py"),
+        )
+        if _spec is None or _spec.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load asset_import_tools.py")
+        _ai_mod = _ilu.module_from_spec(_spec)
+        _sys.modules["asset_import_tools"] = _ai_mod
+        _spec.loader.exec_module(_ai_mod)
+    globals().update({_n: getattr(_ai_mod, _n) for _n in _ASSET_IMPORT_PUBLIC_NAMES})
+
+
+# --- Tahap 4 pemecahan unity_tools.py ---------------------------------------
+# Tool Material (material_assign + factory build_material_assign_tool +
+# helper _build_material_assign_script) sekarang tinggal di material_tools.py.
+# Definisi lama di file ini SENGAJA belum dihapus (tahap 4); import di bawah
+# me-rebind nama publik Material ke implementasi material_tools.py.
+# Tidak circular: material_tools.py tidak meng-import unity_tools.py (helper
+# bersama _asset_guid diambil dari scene_tools.py).
+_MATERIAL_PUBLIC_NAMES = (
+    "MaterialAssignTool",
+    "build_material_assign_tool",
+    "_build_material_assign_script",
+)
+
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from material_tools import (  # noqa: E402,F401
+        MaterialAssignTool,
+        build_material_assign_tool,
+        _build_material_assign_script,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu
+    import sys as _sys
+
+    _mt_mod = _sys.modules.get("material_tools")
+    if _mt_mod is None:
+        _spec = _ilu.spec_from_file_location(
+            "material_tools", str(Path(__file__).resolve().parent / "material_tools.py")
+        )
+        if _spec is None or _spec.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load material_tools.py")
+        _mt_mod = _ilu.module_from_spec(_spec)
+        _sys.modules["material_tools"] = _mt_mod
+        _spec.loader.exec_module(_mt_mod)
+    globals().update({_n: getattr(_mt_mod, _n) for _n in _MATERIAL_PUBLIC_NAMES})
+
+
+# --- Tahap 5 pemecahan unity_tools.py ---------------------------------------
+# Kelompok Animation (animator_assign + bagian script-builder animator_set)
+# sekarang tinggal di animation_tools.py. Definisi lama di file ini SENGAJA
+# belum dihapus (tahap 5); import di bawah me-rebind nama publik Animation ke
+# implementasi animation_tools.py.
+# AnimatorSetTool + build_animator_set_tool SENGAJA DITINGGAL di file ini
+# karena masih memakai helper bersama SET_VALUE_TOLERANCE / _set_number /
+# _set_int / _set_bool / _set_as_number / _set_as_int / _set_as_bool / _unq /
+# _unity_lock_message yang juga dipakai ImportSetTool + PhysicsSetTool.
+# Tidak circular: animation_tools.py tidak meng-import unity_tools.py (helper
+# bersama diambil dari scene_tools.py / prefab_tools.py).
+_ANIMATION_PUBLIC_NAMES = (
+    "_ANIMATOR_ASSIGN_SCRIPT_NAME",
+    "_ANIMATOR_ASSIGN_METHOD",
+    "_ANIMATOR_ASSIGN_TIMEOUT",
+    "_ANIMATOR_ASSIGN_SCRIPT_TEMPLATE",
+    "_build_animator_assign_script",
+    "AnimatorAssignTool",
+    "build_animator_assign_tool",
+    "ANIMATOR_PARAM_TYPES",
+    "ANIMATOR_CONDITION_MODES",
+    "ANIMATOR_INTERRUPTION_SOURCES",
+    "_ANIMATOR_SET_SCRIPT_NAME",
+    "_ANIMATOR_SET_METHOD",
+    "_ANIMATOR_SET_TIMEOUT",
+    "_ANIMATOR_SET_SCRIPT_TEMPLATE",
+    "_cs_string_array",
+    "_cs_bool_array",
+    "_cs_float_array",
+    "_build_animator_set_script",
+)
+
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from animation_tools import (  # noqa: E402,F401
+        _ANIMATOR_ASSIGN_SCRIPT_NAME,
+        _ANIMATOR_ASSIGN_METHOD,
+        _ANIMATOR_ASSIGN_TIMEOUT,
+        _ANIMATOR_ASSIGN_SCRIPT_TEMPLATE,
+        _build_animator_assign_script,
+        AnimatorAssignTool,
+        build_animator_assign_tool,
+        ANIMATOR_PARAM_TYPES,
+        ANIMATOR_CONDITION_MODES,
+        ANIMATOR_INTERRUPTION_SOURCES,
+        _ANIMATOR_SET_SCRIPT_NAME,
+        _ANIMATOR_SET_METHOD,
+        _ANIMATOR_SET_TIMEOUT,
+        _ANIMATOR_SET_SCRIPT_TEMPLATE,
+        _cs_string_array,
+        _cs_bool_array,
+        _cs_float_array,
+        _build_animator_set_script,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu3
+    import sys as _sys3
+
+    _at_mod = _sys3.modules.get("animation_tools")
+    if _at_mod is None:
+        _spec = _ilu3.spec_from_file_location(
+            "animation_tools",
+            str(Path(__file__).resolve().parent / "animation_tools.py"),
+        )
+        if _spec is None or _spec.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load animation_tools.py")
+        _at_mod = _ilu3.module_from_spec(_spec)
+        _sys3.modules["animation_tools"] = _at_mod
+        _spec.loader.exec_module(_at_mod)
+    globals().update({_n: getattr(_at_mod, _n) for _n in _ANIMATION_PUBLIC_NAMES})
+
+
+# --- Tahap 6 pemecahan unity_tools.py ---------------------------------------
+# SEMUA Set-tool (ImportSetTool / AnimatorSetTool / PhysicsSetTool + factory
+# build_*_set_tool) DAN helper bersama SET_VALUE_TOLERANCE / PHYSICS_COLLIDER_TYPES
+# / _unity_lock_message / _unq / _set_number / _set_int / _set_bool /
+# _set_as_number / _set_as_int / _set_as_bool + IMPORT_* / _import_* +
+# _IMPORT_SET_* + _PHYSICS_* / _physics_key / _scene_go_layer sekarang tinggal
+# di ``set_tools.py``. Definisi lama di file ini SENGAJA belum dihapus (tahap 6);
+# import di bawah me-rebind nama publik Set ke implementasi set_tools.py.
+# Semua helper di atas dicek dengan AST: hanya dipakai ImportSetTool /
+# AnimatorSetTool / PhysicsSetTool, jadi tidak ada tool lain yang kehilangan
+# helper (tidak perlu definisi lama diganti import ulang satu per satu).
+# Tidak circular: set_tools.py tidak meng-import unity_tools.py.
+_SET_PUBLIC_NAMES = (
+    "SET_VALUE_TOLERANCE",
+    "PHYSICS_COLLIDER_TYPES",
+    "_unity_lock_message",
+    "_unq",
+    "_set_number",
+    "_set_int",
+    "_set_bool",
+    "_set_as_number",
+    "_set_as_int",
+    "_set_as_bool",
+    "IMPORT_PROFILES",
+    "IMPORT_MODEL_SUFFIXES",
+    "IMPORT_TEXTURE_SUFFIXES",
+    "IMPORT_AUDIO_SUFFIXES",
+    "_import_kind",
+    "_import_profile_from_name",
+    "_import_model_scale",
+    "_import_model_rig",
+    "_import_texture_max_size",
+    "_import_texture_type",
+    "_import_texture_compression",
+    "_import_texture_wrap",
+    "_import_texture_filter",
+    "_import_audio_load_type",
+    "_import_audio_compression",
+    "_import_audio_sample_rate",
+    "_import_audio_force_mono",
+    "_IMPORT_SET_SCRIPT_NAME",
+    "_IMPORT_SET_METHOD",
+    "_IMPORT_SET_TIMEOUT",
+    "_IMPORT_SET_SCRIPT_TEMPLATE",
+    "_build_import_set_script",
+    "ImportSetTool",
+    "build_import_set_tool",
+    "AnimatorSetTool",
+    "build_animator_set_tool",
+    "_PHYSICS_SET_SCRIPT_NAME",
+    "_PHYSICS_SET_METHOD",
+    "_PHYSICS_SET_TIMEOUT",
+    "_PHYSICS_RIGIDBODY_KEYS",
+    "_PHYSICS_COLLIDER_KEYS",
+    "_PHYSICS_SET_SCRIPT_TEMPLATE",
+    "_physics_key",
+    "_build_physics_set_script",
+    "_scene_go_layer",
+    "PhysicsSetTool",
+    "build_physics_set_tool",
+ )
+
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from set_tools import (  # noqa: E402,F401
+        SET_VALUE_TOLERANCE,
+        PHYSICS_COLLIDER_TYPES,
+        _unity_lock_message,
+        _unq,
+        _set_number,
+        _set_int,
+        _set_bool,
+        _set_as_number,
+        _set_as_int,
+        _set_as_bool,
+        IMPORT_PROFILES,
+        IMPORT_MODEL_SUFFIXES,
+        IMPORT_TEXTURE_SUFFIXES,
+        IMPORT_AUDIO_SUFFIXES,
+        _import_kind,
+        _import_profile_from_name,
+        _import_model_scale,
+        _import_model_rig,
+        _import_texture_max_size,
+        _import_texture_type,
+        _import_texture_compression,
+        _import_texture_wrap,
+        _import_texture_filter,
+        _import_audio_load_type,
+        _import_audio_compression,
+        _import_audio_sample_rate,
+        _import_audio_force_mono,
+        _IMPORT_SET_SCRIPT_NAME,
+        _IMPORT_SET_METHOD,
+        _IMPORT_SET_TIMEOUT,
+        _IMPORT_SET_SCRIPT_TEMPLATE,
+        _build_import_set_script,
+        ImportSetTool,
+        build_import_set_tool,
+        AnimatorSetTool,
+        build_animator_set_tool,
+        _PHYSICS_SET_SCRIPT_NAME,
+        _PHYSICS_SET_METHOD,
+        _PHYSICS_SET_TIMEOUT,
+        _PHYSICS_RIGIDBODY_KEYS,
+        _PHYSICS_COLLIDER_KEYS,
+        _PHYSICS_SET_SCRIPT_TEMPLATE,
+        _physics_key,
+        _build_physics_set_script,
+        _scene_go_layer,
+        PhysicsSetTool,
+        build_physics_set_tool,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu6
+    import sys as _sys6
+
+    _set_mod = _sys6.modules.get("set_tools")
+    if _set_mod is None:
+        _spec = _ilu6.spec_from_file_location(
+            "set_tools",
+            str(Path(__file__).resolve().parent / "set_tools.py"),
+        )
+        if _spec is None or _spec.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load set_tools.py")
+        _set_mod = _ilu6.module_from_spec(_spec)
+        _sys6.modules["set_tools"] = _set_mod
+        _spec.loader.exec_module(_set_mod)
+    globals().update({_n: getattr(_set_mod, _n) for _n in _SET_PUBLIC_NAMES})
+
+
+# --- Tahap 8 pemecahan unity_tools.py ---------------------------------------
+# Sisa tool yang BELUM dipecah di Tahap 1-6 sekarang tinggal di
+# ``remaining_tools.py``: kelompok Scan/utility (ProjectScanTool, ScriptScanTool,
+# MetaCheckTool, SafeEditTool, CompileCheckTool, EditorDumpTool), Audio
+# (AudioSetClipTool + _build_audio_set_clip_script + build_audio_set_clip_tool),
+# NavMesh (NavMeshBakeTool + _build_navmesh_bake_script +
+# build_navmesh_bake_tool), Particle (ParticleSetTool +
+# _build_particle_set_script + build_particle_set_tool) dan Terrain
+# (TerrainCreateTool / TerrainSetHeightTool / TerrainPaintTool /
+# TerrainPlaceTreeTool + _UnityTerrainTool + 4 script builder + 4 factory) beserta
+# konstanta/template _AUDIO_SET_CLIP_* / _NAVMESH_* / _PARTICLE_SET_* /
+# _TERRAIN_* / TERRAIN_* + PARTICLE_SHAPES / _hex_color / _color_literal.
+# TAHAP 9 (terakhir): definisi lama kelompok "remaining" di file ini SUDAH
+# DIHAPUS; yang tersisa hanya re-export di bawah (import + rebind nama publik
+# kelompok "remaining" ke implementasi remaining_tools.py).
+# DITINGGAL di file ini: _UnityTool & _UnityCliWriteTool (base class), juga
+# _FORBIDDEN_DIR_PARTS / _FORBIDDEN_SUFFIXES / _FORBIDDEN_REL_PATHS +
+# _META_GUID_RE / _FIELD_NAME_RE (helper bersama; remaining_tools.py mengambil
+# yang tersedia dari scene_tools.py dan menyalin dua konstanta kecil sisanya).
+# Tidak circular: remaining_tools.py tidak meng-import unity_tools.py.
+_REMAINING_PUBLIC_NAMES = (
+    "ProjectScanTool",
+    "ScriptScanTool",
+    "MetaCheckTool",
+    "SafeEditTool",
+    "CompileCheckTool",
+    "EditorDumpTool",
+    "_AUDIO_SET_CLIP_SCRIPT_NAME",
+    "_AUDIO_SET_CLIP_METHOD",
+    "_AUDIO_SET_CLIP_TIMEOUT",
+    "_AUDIO_SET_CLIP_SCRIPT_TEMPLATE",
+    "_build_audio_set_clip_script",
+    "AudioSetClipTool",
+    "build_audio_set_clip_tool",
+    "_NAVMESH_BAKE_SCRIPT_NAME",
+    "_NAVMESH_BAKE_METHOD",
+    "_NAVMESH_BAKE_TIMEOUT",
+    "NAVMESH_GROUND_NAME",
+    "_NAVMESH_BAKE_SCRIPT_TEMPLATE",
+    "_build_navmesh_bake_script",
+    "NavMeshBakeTool",
+    "build_navmesh_bake_tool",
+    "PARTICLE_SHAPES",
+    "_hex_color",
+    "_color_literal",
+    "_PARTICLE_SET_SCRIPT_NAME",
+    "_PARTICLE_SET_METHOD",
+    "_PARTICLE_SET_TIMEOUT",
+    "_PARTICLE_SET_SCRIPT_TEMPLATE",
+    "_build_particle_set_script",
+    "ParticleSetTool",
+    "build_particle_set_tool",
+    "_TERRAIN_CS_HELPERS",
+    "_TERRAIN_CREATE_SCRIPT_NAME",
+    "_TERRAIN_CREATE_METHOD",
+    "_TERRAIN_CREATE_TIMEOUT",
+    "_TERRAIN_SET_HEIGHT_SCRIPT_NAME",
+    "_TERRAIN_SET_HEIGHT_METHOD",
+    "_TERRAIN_SET_HEIGHT_TIMEOUT",
+    "_TERRAIN_PAINT_SCRIPT_NAME",
+    "_TERRAIN_PAINT_METHOD",
+    "_TERRAIN_PAINT_TIMEOUT",
+    "_TERRAIN_PLACE_TREE_SCRIPT_NAME",
+    "_TERRAIN_PLACE_TREE_METHOD",
+    "_TERRAIN_PLACE_TREE_TIMEOUT",
+    "TERRAIN_HEIGHT_MODES",
+    "TERRAIN_TEXTURE_SUFFIXES",
+    "TERRAIN_DATA_FOLDER",
+    "_TERRAIN_CREATE_SCRIPT_TEMPLATE",
+    "_TERRAIN_SET_HEIGHT_SCRIPT_TEMPLATE",
+    "_TERRAIN_PAINT_SCRIPT_TEMPLATE",
+    "_TERRAIN_PLACE_TREE_SCRIPT_TEMPLATE",
+    "_build_terrain_create_script",
+    "_build_terrain_set_height_script",
+    "_build_terrain_paint_script",
+    "_build_terrain_place_tree_script",
+    "_UnityTerrainTool",
+    "TerrainCreateTool",
+    "TerrainSetHeightTool",
+    "TerrainPaintTool",
+    "TerrainPlaceTreeTool",
+    "build_terrain_create_tool",
+    "build_terrain_set_height_tool",
+    "build_terrain_paint_tool",
+    "build_terrain_place_tree_tool",
+)
+
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from remaining_tools import (  # noqa: E402,F401
+        ProjectScanTool,
+        ScriptScanTool,
+        MetaCheckTool,
+        SafeEditTool,
+        CompileCheckTool,
+        EditorDumpTool,
+        _AUDIO_SET_CLIP_SCRIPT_NAME,
+        _AUDIO_SET_CLIP_METHOD,
+        _AUDIO_SET_CLIP_TIMEOUT,
+        _AUDIO_SET_CLIP_SCRIPT_TEMPLATE,
+        _build_audio_set_clip_script,
+        AudioSetClipTool,
+        build_audio_set_clip_tool,
+        _NAVMESH_BAKE_SCRIPT_NAME,
+        _NAVMESH_BAKE_METHOD,
+        _NAVMESH_BAKE_TIMEOUT,
+        NAVMESH_GROUND_NAME,
+        _NAVMESH_BAKE_SCRIPT_TEMPLATE,
+        _build_navmesh_bake_script,
+        NavMeshBakeTool,
+        build_navmesh_bake_tool,
+        PARTICLE_SHAPES,
+        _hex_color,
+        _color_literal,
+        _PARTICLE_SET_SCRIPT_NAME,
+        _PARTICLE_SET_METHOD,
+        _PARTICLE_SET_TIMEOUT,
+        _PARTICLE_SET_SCRIPT_TEMPLATE,
+        _build_particle_set_script,
+        ParticleSetTool,
+        build_particle_set_tool,
+        _TERRAIN_CS_HELPERS,
+        _TERRAIN_CREATE_SCRIPT_NAME,
+        _TERRAIN_CREATE_METHOD,
+        _TERRAIN_CREATE_TIMEOUT,
+        _TERRAIN_SET_HEIGHT_SCRIPT_NAME,
+        _TERRAIN_SET_HEIGHT_METHOD,
+        _TERRAIN_SET_HEIGHT_TIMEOUT,
+        _TERRAIN_PAINT_SCRIPT_NAME,
+        _TERRAIN_PAINT_METHOD,
+        _TERRAIN_PAINT_TIMEOUT,
+        _TERRAIN_PLACE_TREE_SCRIPT_NAME,
+        _TERRAIN_PLACE_TREE_METHOD,
+        _TERRAIN_PLACE_TREE_TIMEOUT,
+        TERRAIN_HEIGHT_MODES,
+        TERRAIN_TEXTURE_SUFFIXES,
+        TERRAIN_DATA_FOLDER,
+        _TERRAIN_CREATE_SCRIPT_TEMPLATE,
+        _TERRAIN_SET_HEIGHT_SCRIPT_TEMPLATE,
+        _TERRAIN_PAINT_SCRIPT_TEMPLATE,
+        _TERRAIN_PLACE_TREE_SCRIPT_TEMPLATE,
+        _build_terrain_create_script,
+        _build_terrain_set_height_script,
+        _build_terrain_paint_script,
+        _build_terrain_place_tree_script,
+        _UnityTerrainTool,
+        TerrainCreateTool,
+        TerrainSetHeightTool,
+        TerrainPaintTool,
+        TerrainPlaceTreeTool,
+        build_terrain_create_tool,
+        build_terrain_set_height_tool,
+        build_terrain_paint_tool,
+        build_terrain_place_tree_tool,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu8
+    import sys as _sys8
+
+    _rm_mod = _sys8.modules.get("remaining_tools")
+    if _rm_mod is None:
+        _spec = _ilu8.spec_from_file_location(
+            "remaining_tools",
+            str(Path(__file__).resolve().parent / "remaining_tools.py"),
+        )
+        if _spec is None or _spec.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load remaining_tools.py")
+        _rm_mod = _ilu8.module_from_spec(_spec)
+        _sys8.modules["remaining_tools"] = _rm_mod
+        _spec.loader.exec_module(_rm_mod)
+    globals().update({_n: getattr(_rm_mod, _n) for _n in _REMAINING_PUBLIC_NAMES})
+
+
+#: 3 tool setting tambahan (29..31) — daftar TERPISAH supaya ``EXTRA_TOOL_CLASSES``
+#: (tool ke-8..ke-28) tidak berubah sama sekali.
+SETTING_TOOL_CLASSES: List[type] = [
+    ImportSetTool,
+    AnimatorSetTool,
+    PhysicsSetTool,
+]
+
+
+def build_setting_tools(
+    service: "Unity3dCoderService", root: "Path | str | None" = None
+) -> List[BaseTool]:
+    """Instantiate the 29..31 setting tools (separate loop, tool 1..28 utuh)."""
+    if root is not None:
+        set_injected_root(root)
+    return [cls(service, root=root) for cls in SETTING_TOOL_CLASSES]
+
+
+#: Extra tool classes registered on top of :data:`TOOL_CLASSES` (kept separate so
+#: the 7 existing tools / ``build_unity_tools`` contract stay untouched).
+EXTRA_TOOL_CLASSES: List[type] = [
+    SceneAttachTool,
+    SceneDetachTool,
+    SceneCreateTool,
+    SceneMoveTool,
+    SceneDeleteTool,
+    SceneSetParentTool,
+    SceneSetTagTool,
+    SceneAddComponentTool,
+    PrefabSetFieldTool,
+    AssetImportTool,
+    PrefabCreateFromFbxTool,
+    PrefabInstantiateTool,
+    MaterialAssignTool,
+    AudioSetClipTool,
+    AnimatorAssignTool,
+    NavMeshBakeTool,
+    ParticleSetTool,
+    TerrainCreateTool,
+    TerrainSetHeightTool,
+    TerrainPaintTool,
+    TerrainPlaceTreeTool,
+]
+
+
+
+
+
+
+
+
+
+
+
+
+#: Ordered list of tool classes exposed by this extension (4 read tools
+#: implemented + 3 skeleton tools: safe_edit, compile_check, editor_dump).
+TOOL_CLASSES: List[type] = [
+    ProjectScanTool,
+    SceneParseTool,
+    ScriptScanTool,
+    MetaCheckTool,
+    SafeEditTool,
+    CompileCheckTool,
+    EditorDumpTool,
+]
+
+
+def build_unity_tools(
+    service: "Unity3dCoderService", root: "Path | str | None" = None
+) -> List[BaseTool]:
+    """Instantiate every Unity tool bound to ``service``.
+
+    Args:
+        service: the Unity3dCoderService instance.
+        root: workspace root the path guards must stay inside of (di-inject dari
+            registry / extension). ``None`` -> fallback ke default root AETHER
+            (perilaku lama, backward compatible).
+    """
+    if root is not None:
+        set_injected_root(root)
+    return [cls(service, root=root) for cls in TOOL_CLASSES]
+
+
+__all__ = [
+    "build_unity_tools",
+    "build_scene_attach_tool",
+    "build_scene_detach_tool",
+    "build_scene_create_tool",
+    "build_scene_move_tool",
+    "build_scene_delete_tool",
+    "build_scene_set_parent_tool",
+    "build_scene_set_tag_tool",
+    "build_scene_add_component_tool",
+    "build_prefab_set_field_tool",
+    "build_asset_import_tool",
+    "build_prefab_create_from_fbx_tool",
+    "build_prefab_instantiate_tool",
+    "build_material_assign_tool",
+    "build_audio_set_clip_tool",
+    "build_animator_assign_tool",
+    "build_navmesh_bake_tool",
+    "build_particle_set_tool",
+    "build_terrain_create_tool",
+    "build_terrain_set_height_tool",
+    "build_terrain_paint_tool",
+    "build_terrain_place_tree_tool",
+    "build_import_set_tool",
+    "build_animator_set_tool",
+    "build_physics_set_tool",
+    "build_setting_tools",
+    "ADDABLE_COMPONENTS",
+    "AssetImportTool",
+    "PrefabCreateFromFbxTool",
+    "PrefabInstantiateTool",
+    "MaterialAssignTool",
+    "AudioSetClipTool",
+    "AnimatorAssignTool",
+    "NavMeshBakeTool",
+    "ParticleSetTool",
+    "TerrainCreateTool",
+    "TerrainSetHeightTool",
+    "TerrainPaintTool",
+    "TerrainPlaceTreeTool",
+    "ImportSetTool",
+    "AnimatorSetTool",
+    "PhysicsSetTool",
+    "SETTING_TOOL_CLASSES",
+    "IMPORT_PROFILES",
+    "IMPORT_MODEL_SUFFIXES",
+    "IMPORT_TEXTURE_SUFFIXES",
+    "IMPORT_AUDIO_SUFFIXES",
+    "ANIMATOR_PARAM_TYPES",
+    "ANIMATOR_CONDITION_MODES",
+    "ANIMATOR_INTERRUPTION_SOURCES",
+    "PHYSICS_COLLIDER_TYPES",
+    "SET_VALUE_TOLERANCE",
+    "DEFAULT_SCENE_REL",
+    "MODEL_SUFFIXES",
+    "PARTICLE_SHAPES",
+    "TERRAIN_HEIGHT_MODES",
+    "TERRAIN_TEXTURE_SUFFIXES",
+    "RENDERER_COMPONENTS",
+    "NAVMESH_GROUND_NAME",
+    "SceneSetParentTool",
+    "SceneSetTagTool",
+    "SceneAddComponentTool",
+    "PrefabSetFieldTool",
+    "set_injected_root",
+    "TOOL_CLASSES",
+    "EXTRA_TOOL_CLASSES",
+    "SceneAttachTool",
+    "SceneDetachTool",
+    "SceneCreateTool",
+    "SceneMoveTool",
+    "SceneDeleteTool",
+    "NAMESPACE",
+    "ProjectScanTool",
+    "SceneParseTool",
+    "ScriptScanTool",
+    "MetaCheckTool",
+    "SafeEditTool",
+    "CompileCheckTool",
+    "EditorDumpTool",
+]
+
+

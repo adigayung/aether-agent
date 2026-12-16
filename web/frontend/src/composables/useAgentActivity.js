@@ -563,14 +563,36 @@ export function useAgentActivity({
     return typeof value === "string" && value ? value : null;
   }
 
+  // FIX: sse-close-reset — CACHE per taskId: log + laporan task yang sudah
+  // diterima/dimuat TIDAK ikut hilang saat task-scoped stream ditutup atau saat
+  // user pindah/buka task lain. Tampilan saja; backend tetap sumber kebenaran.
+  const viewCache = new Map();
+
   // FIX: hang-reset — simpan SNAPSHOT TAMPILAN (taskId + history terbatas +
   // report) ke sessionStorage. Tampilan saja; data asli tetap di backend.
   function saveCurrentViewSnapshot(taskId = "") {
-    saveViewSnapshot({
+    const snap = {
       taskId: taskId || currentViewTaskId.value || task.id || "",
       historyEvents: historyEventsFull.value || historyEvents.value || events.value || [],
       report: currentReportSnapshot(),
-    });
+    };
+    // FIX: sse-close-reset — simpan juga ke cache per taskId.
+    if (snap.taskId && ((snap.historyEvents || []).length || snap.report)) {
+      viewCache.set(snap.taskId, snap);
+    }
+    saveViewSnapshot(snap);
+  }
+
+  // FIX: sse-close-reset — pulihkan log + laporan sebuah task dari cache
+  // per taskId (fallback instan saat pindah task / setelah stream ditutup).
+  // Tidak menaikkan generation: fetch backend sesudahnya tetap boleh menimpa.
+  function restoreCachedView(taskId = "") {
+    if (!taskId) return null;
+    const cached = viewCache.get(taskId);
+    if (!cached) return null;
+    if ((cached.historyEvents || []).length) setHistoryEvents(cached.historyEvents);
+    if (cached.report && typeof setReport === "function") setReport(cached.report);
+    return cached;
   }
 
   // FIX: hang-reset — pulihkan snapshot tampilan terakhir saat App.vue mount
@@ -674,6 +696,7 @@ export function useAgentActivity({
     lastCompletedHistory,
     lastCompletedReport,
     saveCurrentViewSnapshot,
+    restoreCachedView,
     restoreViewSnapshot,
     runtime,
     validation,

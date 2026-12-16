@@ -818,7 +818,7 @@ public class __CLASS__
         int start = text.IndexOf(marker, StringComparison.Ordinal);
         if (start < 0) return fallback;
         start += marker.Length;
-        while (start < text.Length && (text[start] == ' ' || text[start] == '\\t')) start++;
+        while (start < text.Length && (text[start] == ' ' || text[start] == '	')) start++;
         if (type == "string" || type == "Vector3")
         {
             if (start >= text.Length || text[start] != '\"') return fallback;

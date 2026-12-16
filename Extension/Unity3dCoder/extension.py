@@ -339,6 +339,7 @@ class Unity3dCoderExtension(Extension):
         # Tool ke-29..ke-31 (write): ``import_set``, ``animator_set``, ``physics_set``
         # — loop TERPISAH, additive; loop tool ke-17..ke-28 di atas tidak diubah.
         for setting_builder_name in (
+            # FIX: rig-setting — rig_setting didaftarkan lewat loader modul terpisah di bawah.
             "build_import_set_tool",
             "build_animator_set_tool",
             "build_physics_set_tool",
@@ -351,6 +352,18 @@ class Unity3dCoderExtension(Extension):
                     ]
             except Exception:
                 pass
+        # FIX: rig-setting — tool ke-45 rig_setting (FBX ModelImporter lengkap) additive.
+        try:
+            rig_module = _load_local(
+                "tools/rig_setting_tools.py", "tools.rig_setting_tools"
+            )
+            rig_builder = getattr(rig_module, "build_rig_setting_tool", None)
+            if callable(rig_builder):
+                tools = list(tools) + [
+                    rig_builder(self.get_service(context), root=root, base_module=module)
+                ]
+        except Exception:
+            pass
         # FIX: ui-build-save — tool ke-32..ke-44 (UI, Build, Save/Load) additive.
         try:
             extra_module = _load_local(

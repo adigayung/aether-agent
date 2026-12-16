@@ -45,6 +45,8 @@ export function useTaskLifecycle({
     bumpLoadGeneration,
     isCurrentGeneration,
     saveCurrentViewSnapshot,
+    // FIX: sse-close-reset — cache log+report per taskId (task lama tidak hilang).
+    restoreCachedView,
   } = activity;
 
   const submitting = ref(false);
@@ -223,6 +225,10 @@ export function useTaskLifecycle({
     // FIX: hang-reset — buka task = pindah tampilan: generation baru, hasil
     // fetch async milik tampilan sebelumnya jadi basi.
     const gen = beginView(taskId);
+    // FIX: sse-close-reset — pindah/buka task lain: task lama TIDAK dihapus,
+    // log+report-nya sudah tersimpan di cache per taskId; tampilkan instan
+    // dulu, lalu 1x fetch backend menimpanya dengan data terbaru.
+    if (typeof restoreCachedView === "function") restoreCachedView(taskId);
     try {
       const info = await getTaskHistory(taskId, projectId);
       if (!isCurrentGeneration(gen, taskId)) {
@@ -286,6 +292,11 @@ export function useTaskLifecycle({
     // state bila tampilan MASIH untuk task yang sama (belum reset / pindah
     // task). Generation dinaikkan agar reload yang lebih baru menang.
     const gen = bumpLoadGeneration();
+    // FIX: sse-close-reset — stream task-scoped sudah DITUTUP (task terminal).
+    // Tampilkan dulu log+report yang tersimpan untuk taskId ini (cache per
+    // task) supaya Workbench tidak kosong/reset, lalu 1x fetch backend di
+    // bawah menyegarkannya (tanpa polling). Backend tetap sumber kebenaran.
+    if (typeof restoreCachedView === "function") restoreCachedView(taskId);
     try {
       const activityData = await getTaskActivity(taskId, projectId);
       const list = activityData.events || [];
