@@ -227,6 +227,36 @@ class Unity3dCoderExtension(Extension):
             tools = module.build_unity_tools(self.get_service(context), root=root)
         except Exception:
             return
+        # Tool ke-8 (write): ``scene_attach`` didaftarkan terpisah supaya kontrak
+        # ``build_unity_tools`` (7 tool lama) tidak berubah.
+        try:
+            extra_builder = getattr(module, "build_scene_attach_tool", None)
+            if callable(extra_builder):
+                tools = list(tools) + [
+                    extra_builder(self.get_service(context), root=root)
+                ]
+        except Exception:
+            pass
+        # Tool ke-9 (write): ``scene_detach`` — pola sama, tetap terpisah supaya
+        # kontrak ``build_unity_tools`` + tool ke-8 tidak berubah.
+        try:
+            detach_builder = getattr(module, "build_scene_detach_tool", None)
+            if callable(detach_builder):
+                tools = list(tools) + [
+                    detach_builder(self.get_service(context), root=root)
+                ]
+        except Exception:
+            pass
+        # Tool ke-10 (write): ``scene_create`` — pola sama, tetap terpisah supaya
+        # kontrak ``build_unity_tools`` + tool ke-8/ke-9 tidak berubah.
+        try:
+            create_builder = getattr(module, "build_scene_create_tool", None)
+            if callable(create_builder):
+                tools = list(tools) + [
+                    create_builder(self.get_service(context), root=root)
+                ]
+        except Exception:
+            pass
         registered: List[Any] = []
         for tool in tools:
             try:
