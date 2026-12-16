@@ -34,6 +34,15 @@ export const TASK_ACTIVITY_EVENT_TYPES = new Set([
   "agent_commentary",
 ]);
 
+// FIX: log-hilang — event TERMINAL task: feed live berhenti di sini, sehingga
+// log + report yang sudah dimuat TIDAK boleh dilepas sebelum reload selesai
+// mengisi yang baru (lihat handleEvent + reloadLastTaskFromLog).
+export const TERMINAL_EVENT_TYPES = new Set([
+  "task_completed",
+  "task_failed",
+  "task_cancelled",
+]);
+
 // Agent Activity + event state (#51).
 //
 // Bertanggung jawab atas: feed activity (live SSE atau history persistent log),
@@ -317,7 +326,13 @@ export function useAgentActivity({
     }
 
     // Event live untuk task aktif -> tampilkan alur SSE (bukan history lama).
-    if (evt.task_id && task.id && evt.task_id === task.id) {
+    // FIX: log-hilang — untuk event TERMINAL (task_completed/failed/cancelled)
+    // historyEvents + historyEventsFull DITAHAN dulu: reloadLastTaskLog belum
+    // selesai mengisi log baru, dan stream task-scoped langsung ditutup. Kalau
+    // di-null-kan di sini, Agent Activity + Final Report task ini hilang sesaat
+    // (placeholder kosong) sebelum reload datang. Pelepasan ditangani
+    // reloadLastTaskFromLog setelah reload sukses (atau rollback bila gagal).
+    if (evt.task_id && task.id && evt.task_id === task.id && !TERMINAL_EVENT_TYPES.has(evt.event_type)) {
       historyEvents.value = null;
       // FIX: hang-reset — history penuh ikut dilepas (kembali ke feed live).
       historyEventsFull.value = null;
@@ -525,7 +540,33 @@ export function useAgentActivity({
     // FIX: hang-reset — task yang SEDANG ditampilkan = task yang laporannya
     // dimuat ulang; penanda tampilan harus menunjuk task ini (kalau belum).
     if (!currentViewTaskId.value && task.id === taskId) currentViewTaskId.value = taskId;
-    reloadLastTask(taskId);
+    // FIX: log-hilang — log + report LAMA ditahan sampai reload sukses mengisi
+    // yang baru. Bila reload GAGAL (promise ditolak), yang lama dikembalikan
+    // (tidak dibiarkan null / kosong). Promise ditolak = tidak ada pengisian
+    // baru; bila resolve, setHistoryEvents sudah memasang log baru (atau log
+    // lama dipertahankan karena API tidak mengembalikan event).
+    let pending;
+    try {
+      pending = reloadLastTask(taskId);
+    } catch (e) {
+      return;
+    }
+    if (pending && typeof pending.then === "function") {
+      pending.then(undefined, () => {
+        // Rollback: tampilan masih task ini -> jangan biarkan kosong.
+        if (currentViewTaskId.value && currentViewTaskId.value !== taskId) return;
+        const cached = viewCache.get(taskId);
+        const kept = asEventList(historyEventsFull.value) || asEventList(historyEvents.value);
+        if (!kept || !kept.length) {
+          const fallback = cached && asEventList(cached.historyEvents);
+          if (fallback && fallback.length) setHistoryEvents(fallback);
+        }
+        const reportKept = currentReportSnapshot();
+        if (!reportKept && cached && cached.report && typeof setReport === "function") {
+          setReport(cached.report);
+        }
+      });
+    }
   }
 
   // FIX: hang-reset — EventSource task-scoped milik task yang sudah TERMINAL
@@ -638,11 +679,18 @@ export function useAgentActivity({
 
     // FIX: hang-reset — SEBELUM menghapus apa pun, snapshot tampilan terakhir
     // disimpan ke sessionStorage + variabel lastCompleted*.
-    saveViewSnapshot({
+    // FIX: viewcache-gap — snapshot ini WAJIB masuk viewCache juga (bukan cuma
+    // saveViewSnapshot/sessionStorage), supaya restoreCachedView(taskId) untuk
+    // task ini masih menemukan log+report setelah workspace direset.
+    const snapshot = {
       taskId: viewedId,
       historyEvents: loadedHistory || events.value || [],
       report: loadedReport,
-    });
+    };
+    saveViewSnapshot(snapshot);
+    if (snapshot.taskId && (snapshot.historyEvents.length || snapshot.report)) {
+      viewCache.set(snapshot.taskId, snapshot);
+    }
     if (loadedHistory && loadedHistory.length) {
       lastCompletedHistory.value = limitEvents(loadedHistory, MAX_ACTIVITY);
     }

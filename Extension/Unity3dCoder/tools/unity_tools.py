@@ -802,9 +802,26 @@ from material_tools import (  # noqa: E402,F401
 from remaining_tools import (  # noqa: E402,F401
     _FORBIDDEN_REL_PATHS,
 )
-from ui_build_save_tools import (  # noqa: E402,F401
-    DEFAULT_SCENE_REL,
-)
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from ui_build_save_tools import (  # noqa: E402,F401
+        DEFAULT_SCENE_REL,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu_ui
+    import sys as _sys_ui
+
+    _ub_mod_ui = _sys_ui.modules.get("ui_build_save_tools")
+    if _ub_mod_ui is None:
+        _spec_ui = _ilu_ui.spec_from_file_location(
+            "ui_build_save_tools",
+            str(Path(__file__).resolve().parent / "ui_build_save_tools.py"),
+        )
+        if _spec_ui is None or _spec_ui.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load ui_build_save_tools.py")
+        _ub_mod_ui = _ilu_ui.module_from_spec(_spec_ui)
+        _sys_ui.modules["ui_build_save_tools"] = _ub_mod_ui
+        _spec_ui.loader.exec_module(_ub_mod_ui)
+    DEFAULT_SCENE_REL = _ub_mod_ui.DEFAULT_SCENE_REL
 
 
 #: 3 tool setting tambahan (29..31) — daftar TERPISAH supaya ``EXTRA_TOOL_CLASSES``
