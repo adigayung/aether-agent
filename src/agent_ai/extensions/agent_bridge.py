@@ -83,10 +83,16 @@ def get_agent_extension_manager():
         )
         try:
             loader.load_all()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - jangan diam: error harus terlihat
             # Satu Extension bermasalah tidak boleh menggagalkan yang lain;
-            # loader sudah mengisolasi kegagalan per-Extension.
-            pass
+            # loader sudah mengisolasi kegagalan per-Extension. Tetapi kegagalan
+            # loader TIDAK boleh ditelan diam-diam: tanpa ini Agent hanya melihat
+            # tool Extension "hilang" tanpa sebab yang jelas.
+            print(
+                f"[agent_bridge] Extension load_all() gagal: "
+                f"{type(exc).__name__}: {exc}",
+                flush=True,
+            )
 
         _manager = ExtensionManager(
             registry=extension_registry,

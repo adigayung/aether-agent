@@ -159,12 +159,26 @@ class AgentRuntime:
             try:
                 from pathlib import Path as _Path
 
+                from agent_ai.extensions.agent_bridge import (
+                    ensure_agent_extensions_loaded,
+                )
                 from agent_ai.tools.registry import build_registry
 
+                # Tool Extension (ENABLED) harus terdaftar di registry bersama
+                # SEBELUM registry Agent dirakit, agar build_registry() dibawah
+                # ikut membawa tool Extension. Best-effort: kegagalan tidak
+                # menggagalkan perakitan registry.
+                ensure_agent_extensions_loaded()
+
+                _registry = build_registry(
+                    root=_Path(project_root), cancel_token=cancel_token
+                )
+                print(
+                    f"[runtime] extension loaded, tool_count={len(_registry.list())}",
+                    flush=True,
+                )
                 self.executor = ToolExecutor(
-                    registry=build_registry(
-                        root=_Path(project_root), cancel_token=cancel_token
-                    ),
+                    registry=_registry,
                     workspace_root=project_root,
                 )
             except Exception:  # noqa: BLE001 - fallback ke registry default

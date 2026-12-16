@@ -111,7 +111,7 @@ watch(
 // diganti (emit kosong bila belum ada).
 watch(
   () => [activeSideTab.value, props.projectId],
-  ([tab], [prevTab, prevProjectId]) => {
+  ([tab], [prevTab, prevProjectId] = []) => {
     if (prevProjectId !== undefined && prevProjectId !== props.projectId) {
       _resetForProjectChange();
     }
