@@ -1,6 +1,11 @@
 import { computed, ref } from "vue";
 import { cancelTask, listTaskQueue } from "../api.js";
-import { isQueueSlotOccupied, isViewedTaskRunning, shouldFollowStartedTask } from "../taskView.js";
+import {
+  isQueueSlotOccupied,
+  isTerminalTaskStatus, // FIX: hang-reset — guard adopsi task terminal
+  isViewedTaskRunning,
+  shouldFollowStartedTask,
+} from "../taskView.js";
 import { normalizeExecutionMode } from "../executionMode.js";
 
 // Queue & "task yang dipantau" (Global Task Queue AETHER — SATU sumber
@@ -78,7 +83,13 @@ export function useTaskQueue({
       // sudah diminta tetapi lifecycle eksekusinya belum selesai) sehingga
       // tombol Stop tetap menunjuk task yang benar.
       const running = items.find(
-        (t) => isQueueSlotOccupied(t.queue_state) && t.task_id !== terminalTaskId.value
+        (t) =>
+          isQueueSlotOccupied(t.queue_state) &&
+          t.task_id !== terminalTaskId.value &&
+          // FIX: hang-reset — item antrian yang status lifecycle-nya sudah
+          // terminal (respons queue stale sesaat setelah task selesai) TIDAK
+          // boleh dianggap running / di-adopt (biang self-adopt Task A).
+          !isTerminalTaskStatus(t.status)
       );
       // Fallback follow: bila scheduler sudah menjalankan task yang kita antrikan
       // (deferred) sementara kita TIDAK memantau task running mana pun -> ikuti
@@ -97,7 +108,12 @@ export function useTaskQueue({
         {
           const d2 = deferredTaskIds.get(running.task_id);
           const d2Mode = typeof d2 === "object" && d2 ? d2.executionMode : null;
-          adoptRunningTask(running.task_id, running.task, running.execution_mode || running.executionMode || d2Mode);
+          adoptRunningTask(
+            running.task_id,
+            running.task,
+            running.execution_mode || running.executionMode || d2Mode,
+            running.status || running.queue_state || ""
+          );
         }
       }
       runningTaskId.value = running ? running.task_id : "";
@@ -119,8 +135,41 @@ export function useTaskQueue({
   // mulai running. Dipakai HANYA saat UI mengikuti task antrian berikutnya
   // setelah task sebelumnya selesai. Murni memilih task mana yang ditampilkan:
   // TIDAK menyentuh scheduler/queue backend.
-  function adoptRunningTask(taskId, text = "", executionMode = null) {
-    if (!taskId || taskId === task.id) return;
+  function adoptRunningTask(taskId, text = "", executionMode = null, adoptStatus = "") {
+    if (!taskId) return false;
+    const viewedId = task.id || "";
+
+    // FIX: hang-reset — SELF-ADOPT: task yang mau di-adopt SAMA dengan task yang
+    // sedang ditampilkan (Task A yang baru selesai masih terbaca "running" di
+    // /api/tasks/queue). JANGAN adopt, JANGAN resetWorkspace() (itu yang
+    // menghapus historyEvents + currentReport Task A yang baru dimuat).
+    if (taskId === viewedId) {
+      // eslint-disable-next-line no-console
+      console.log(`[adopt] skip self-adopt ${taskId} (sudah ditampilkan)`);
+      return false;
+    }
+
+    // FIX: hang-reset — task yang sudah TERMINAL tidak boleh di-adopt.
+    if (isTerminalTaskStatus(adoptStatus) || taskId === terminalTaskId.value) {
+      // eslint-disable-next-line no-console
+      console.log(
+        `[adopt] skip terminal task ${taskId} (status=${adoptStatus || "terminal"})`
+      );
+      return false;
+    }
+
+    // FIX: hang-reset — task yang sedang ditampilkan sudah TERMINAL (log +
+    // laporan Task A sudah dimuat): JANGAN pindah otomatis ke task lain. User
+    // yang memilih (klik task lain / submit task baru) agar Workbench tidak
+    // ke-reset sendiri.
+    if (isTerminalTaskStatus(task.status)) {
+      // eslint-disable-next-line no-console
+      console.log(
+        `[adopt] skip auto-switch ke ${taskId}: task tampil ${viewedId} sudah terminal (${task.status})`
+      );
+      return false;
+    }
+
     task.id = taskId;
     if (text) task.text = text;
     task.status = "running";
@@ -129,10 +178,12 @@ export function useTaskQueue({
     // Task ini tidak lagi "tertunda" follow.
     deferredTaskIds.delete(taskId);
     // Pantauan berpindah task -> buang activity/timing task sebelumnya.
-    resetWorkspace();
+    // taskId diteruskan agar resetWorkspace tahu task TUJUAN (bukan self-adopt).
+    resetWorkspace({ taskId, reason: "adopt" });
     ensureStream();
     // resetWorkspace mengosongkan timing -> set waktu mulai task yang diadopsi.
     markStartedIfUnset();
+    return true;
   }
 
   // Panel TASKS di Consultant (SATU queue global AETHER). Refresh dipicu setelah

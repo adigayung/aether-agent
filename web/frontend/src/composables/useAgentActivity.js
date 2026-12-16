@@ -8,6 +8,8 @@ import {
 import { shouldFollowStartedTask } from "../taskView.js";
 import { playStatusSound } from "../audioRegistry.js";
 import { buildAgentActivityCopy } from "../activityCopy.js";
+// FIX: hang-reset — batas event (MAX_ACTIVITY) + snapshot tampilan terakhir.
+import { limitEvents, loadViewSnapshot, saveViewSnapshot } from "../viewSnapshot.js";
 
 // Event "aktivitas task": jenis event yang HANYA bermakna untuk Agent task
 // (runtime/tool/lifecycle/reasoning). Event konsultasi Consultant memakai jenis
@@ -61,6 +63,13 @@ export function useAgentActivity({
   bumpQueueRefresh,
   refreshTaskHistory,
   clearReport,
+  // FIX: hang-reset — DI tambahan (opsional, guard typeof di bawah):
+  //   getReport      = baca currentReport yang sekarang (untuk snapshot).
+  //   setReport      = pasang report hasil snapshot (tampilan saja).
+  //   closeTaskStream= tutup EventSource task-scoped yang sudah terminal.
+  getReport,
+  setReport,
+  closeTaskStream,
   getCopyMeta,
   reloadLastTask,
 }) {
@@ -93,6 +102,19 @@ export function useAgentActivity({
   const events = ref([]);
   // Activity dari persistent log (Activity API). null = pakai live events (SSE).
   const historyEvents = ref(null);
+  // FIX: hang-reset — penanda generasi tampilan:
+  //   currentViewTaskId = task yang datanya SEDANG ditampilkan,
+  //   loadGeneration    = naik setiap reset / pindah task / reload baru,
+  // sehingga hasil fetch async yang sudah BASI bisa dibuang (tidak menimpa
+  // state task yang baru).
+  const currentViewTaskId = ref("");
+  const loadGeneration = ref(0);
+  // Data task terakhir yang sudah dimuat (fallback tampilan, BUKAN sumber
+  // kebenaran — data asli tetap di backend /.aether/log).
+  const lastCompletedHistory = ref(null);
+  const lastCompletedReport = ref(null);
+  // Daftar history LENGKAP di memori; yang dirender hanya MAX_ACTIVITY terakhir.
+  const historyEventsFull = ref(null);
 
   // State task/workspace (diisi dari #50 + #51).
   const runtime = reactive({ phase: "", activity: "", provider: "", model: "", tool: "" });
@@ -123,6 +145,32 @@ export function useAgentActivity({
   // batas: window dibatasi, sedangkan history lengkap dibaca dari .aether/log/
   // via Activity API saat membuka task lama.
   const MAX_ACTIVITY = 500;
+
+  // FIX: hang-reset — batas MAX_ACTIVITY BERLAKU JUGA untuk historyEvents
+  // (bukan cuma live events). Log > 500 hanya merender 500 event TERAKHIR;
+  // sisanya tetap di memori (historyEventsFull) dan dapat dibuka lewat tombol
+  // "Load older" (loadOlderHistory).
+  function setHistoryEvents(list) {
+    const arr = Array.isArray(list) ? list : [];
+    historyEventsFull.value = arr.length ? arr : null;
+    historyEvents.value = arr.length ? limitEvents(arr, MAX_ACTIVITY) : null;
+  }
+
+  const historyOlderCount = computed(() => {
+    const full = historyEventsFull.value;
+    const shown = historyEvents.value;
+    if (!full || !shown) return 0;
+    return Math.max(0, full.length - shown.length);
+  });
+
+  function loadOlderHistory(step = MAX_ACTIVITY) {
+    const full = historyEventsFull.value;
+    if (!Array.isArray(full) || !full.length) return;
+    const shown = historyEvents.value ? historyEvents.value.length : 0;
+    const want = Math.min(full.length, shown + Math.max(1, step));
+    if (want <= shown) return;
+    historyEvents.value = full.slice(full.length - want);
+  }
 
   // The queue stream and task stream intentionally overlap for the viewed task.
   // SSE carries a globally stable event_id (and a store sequence fallback), so
@@ -271,6 +319,8 @@ export function useAgentActivity({
     // Event live untuk task aktif -> tampilkan alur SSE (bukan history lama).
     if (evt.task_id && task.id && evt.task_id === task.id) {
       historyEvents.value = null;
+      // FIX: hang-reset — history penuh ikut dilepas (kembali ke feed live).
+      historyEventsFull.value = null;
     }
     pushRolling(events.value, evt, MAX_ACTIVITY);
     const p = evt.payload || {};
@@ -408,6 +458,8 @@ export function useAgentActivity({
         // hilang), baru refresh antrian untuk memilih task running berikutnya.
         terminalTaskId.value = evt.task_id || task.id || "";
         releaseRunningTask(terminalTaskId.value);
+        // FIX: hang-reset — task selesai -> tutup EventSource task-scoped.
+        closeTerminalTaskStream(terminalTaskId.value);
         bumpQueueRefresh();
         playStatusSound("completed");
         refreshTaskHistory();
@@ -428,6 +480,8 @@ export function useAgentActivity({
         // Task terminal: tombol Stop langsung hilang (sinkron, tanpa race).
         terminalTaskId.value = evt.task_id || task.id || "";
         releaseRunningTask(terminalTaskId.value);
+        // FIX: hang-reset — task gagal -> tutup EventSource task-scoped.
+        closeTerminalTaskStream(terminalTaskId.value);
         bumpQueueRefresh();
         playStatusSound("failed");
         refreshTaskHistory();
@@ -448,6 +502,8 @@ export function useAgentActivity({
         // Task terminal: tombol Stop langsung hilang (sinkron, tanpa race).
         terminalTaskId.value = evt.task_id || task.id || "";
         releaseRunningTask(terminalTaskId.value);
+        // FIX: hang-reset — task dibatalkan -> tutup EventSource task-scoped.
+        closeTerminalTaskStream(terminalTaskId.value);
         bumpQueueRefresh();
         playStatusSound("cancelled");
         refreshTaskHistory();
@@ -466,15 +522,122 @@ export function useAgentActivity({
   function reloadLastTaskFromLog(taskId) {
     if (typeof reloadLastTask !== "function") return;
     if (!taskId) return;
+    // FIX: hang-reset — task yang SEDANG ditampilkan = task yang laporannya
+    // dimuat ulang; penanda tampilan harus menunjuk task ini (kalau belum).
+    if (!currentViewTaskId.value && task.id === taskId) currentViewTaskId.value = taskId;
     reloadLastTask(taskId);
   }
 
-  function resetWorkspace() {
+  // FIX: hang-reset — EventSource task-scoped milik task yang sudah TERMINAL
+  // wajib ditutup (tidak dibiarkan terbuka / auto-reconnect tanpa batas).
+  // Stream global queueSource tetap hidup (lihat useEventStream).
+  function closeTerminalTaskStream(taskId) {
+    if (typeof closeTaskStream !== "function") return;
+    closeTaskStream(taskId);
+  }
+
+  // FIX: hang-reset — penanda generasi: mulai menampilkan task lain (buka
+  // history / adopsi task). Semua hasil fetch generasi sebelumnya jadi basi.
+  function beginView(taskId) {
+    currentViewTaskId.value = taskId || "";
+    loadGeneration.value += 1;
+    return loadGeneration.value;
+  }
+
+  function bumpLoadGeneration() {
+    loadGeneration.value += 1;
+    return loadGeneration.value;
+  }
+
+  // Apakah hasil fetch (generation `gen`, milik `taskId`) MASIH relevan?
+  function isCurrentGeneration(gen, taskId = "") {
+    if (gen !== loadGeneration.value) return false;
+    const viewed = currentViewTaskId.value;
+    if (viewed && taskId && viewed !== taskId) return false;
+    return true;
+  }
+
+  function currentReportSnapshot() {
+    if (typeof getReport !== "function") return null;
+    const value = getReport();
+    return typeof value === "string" && value ? value : null;
+  }
+
+  // FIX: hang-reset — simpan SNAPSHOT TAMPILAN (taskId + history terbatas +
+  // report) ke sessionStorage. Tampilan saja; data asli tetap di backend.
+  function saveCurrentViewSnapshot(taskId = "") {
+    saveViewSnapshot({
+      taskId: taskId || currentViewTaskId.value || task.id || "",
+      historyEvents: historyEventsFull.value || historyEvents.value || events.value || [],
+      report: currentReportSnapshot(),
+    });
+  }
+
+  // FIX: hang-reset — pulihkan snapshot tampilan terakhir saat App.vue mount
+  // (hanya bila tidak ada task yang berjalan) supaya Workbench tidak kosong.
+  function restoreViewSnapshot() {
+    const snap = loadViewSnapshot();
+    if (!snap) return null;
+    const hasData = Boolean(snap.taskId) || (snap.historyEvents || []).length > 0 || Boolean(snap.report);
+    if (!hasData) return null;
+    if (snap.taskId) {
+      currentViewTaskId.value = snap.taskId;
+      // Task tampilan = task terakhir yang dilihat (status TIDAK dikarang;
+      // sumber kebenaran status tetap backend / queue).
+      if (!task.id) task.id = snap.taskId;
+    }
+    if ((snap.historyEvents || []).length) setHistoryEvents(snap.historyEvents);
+    if (snap.report && typeof setReport === "function") setReport(snap.report);
+    loadGeneration.value += 1;
+    return snap;
+  }
+
+  // `options.taskId` = task TUJUAN setelah reset (dari adoptRunningTask /
+  // submitTask / closeProject).
+  function resetWorkspace(options = {}) {
+    const nextTaskId = (options && options.taskId) || "";
+    // FIX: hang-reset — penanda tampilan; fallback ke task.id yang ditampilkan.
+    const viewedId = currentViewTaskId.value || task.id || "";
+    const loadedHistory = historyEventsFull.value || historyEvents.value || null;
+    const loadedReport = currentReportSnapshot();
+
+    // FIX: hang-reset — SEBELUM menghapus apa pun, snapshot tampilan terakhir
+    // disimpan ke sessionStorage + variabel lastCompleted*.
+    saveViewSnapshot({
+      taskId: viewedId,
+      historyEvents: loadedHistory || events.value || [],
+      report: loadedReport,
+    });
+    if (loadedHistory && loadedHistory.length) {
+      lastCompletedHistory.value = limitEvents(loadedHistory, MAX_ACTIVITY);
+    }
+    if (loadedReport) lastCompletedReport.value = loadedReport;
+
+    // FIX: hang-reset — reset untuk task yang SAMA dengan task yang datanya baru
+    // dimuat (mis. self-adopt Task A tepat setelah task_completed) TIDAK boleh
+    // menghapus historyEvents + currentReport. Hanya state live yang direset.
+    if (nextTaskId && nextTaskId === viewedId) {
+      // eslint-disable-next-line no-console
+      console.log(`[reset] keep log+report task ${nextTaskId} (task sama, tidak direset)`);
+      events.value = [];
+      validation.state = "pending";
+      runtime.phase = "";
+      runtime.activity = "";
+      runtime.provider = "";
+      runtime.model = "";
+      runtime.tool = "";
+      isReasoning.value = false;
+      liveFsChange.value = null;
+      loadGeneration.value += 1;
+      return;
+    }
+
     events.value = [];
     // changesByTask TIDAK dihapus di sini — data per-task dipertahankan.
     // Hanya historyEvents/currentReport/runtime/lifecycle yang direset.
     historyEvents.value = null;
-    clearReport();
+    historyEventsFull.value = null;
+    if (typeof clearReport === "function") clearReport();
     validation.state = "pending";
     runtime.phase = "";
     runtime.activity = "";
@@ -489,11 +652,29 @@ export function useAgentActivity({
     liveFsChange.value = null;
     // Task baru/workspace kosong -> reset timing Task Card + hentikan timer.
     timing.resetTiming();
+    // Generasi baru: hasil fetch task sebelumnya tidak boleh menimpa state ini.
+    currentViewTaskId.value = nextTaskId;
+    loadGeneration.value += 1;
   }
 
   return {
     events,
     historyEvents,
+    // FIX: hang-reset — window history (MAX_ACTIVITY) + penanda generasi
+    // tampilan + snapshot tampilan terakhir.
+    historyEventsFull,
+    setHistoryEvents,
+    historyOlderCount,
+    loadOlderHistory,
+    currentViewTaskId,
+    loadGeneration,
+    beginView,
+    bumpLoadGeneration,
+    isCurrentGeneration,
+    lastCompletedHistory,
+    lastCompletedReport,
+    saveCurrentViewSnapshot,
+    restoreViewSnapshot,
     runtime,
     validation,
     activityPhase,

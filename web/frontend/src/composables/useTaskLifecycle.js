@@ -33,7 +33,19 @@ export function useTaskLifecycle({
   const { tasks, refreshTasks, refreshTaskHistory } = taskData;
   const { queueItems, deferredTaskIds, runningTaskId, isViewingRunningTask, isRunning } = queue;
   const { resetAllChanges, loadChangesFromEvents } = changes;
-  const { resetWorkspace, historyEvents, activityPhase, lifecycleMilestones } = activity;
+  const {
+    resetWorkspace,
+    historyEvents,
+    activityPhase,
+    lifecycleMilestones,
+    // FIX: hang-reset — window history (MAX_ACTIVITY) + penanda generasi
+    // tampilan + snapshot tampilan terakhir.
+    setHistoryEvents,
+    beginView,
+    bumpLoadGeneration,
+    isCurrentGeneration,
+    saveCurrentViewSnapshot,
+  } = activity;
 
   const submitting = ref(false);
 
@@ -114,7 +126,9 @@ export function useTaskLifecycle({
         });
         if (!hasOtherActive) resetAllChanges();
         resetAudioTracker();
-        resetWorkspace();
+        // FIX: hang-reset — taskId TUJUAN diteruskan ke resetWorkspace agar
+        // reset tahu ini task BARU (bukan reset untuk task yang sama).
+        resetWorkspace({ taskId: record.task_id, reason: "submit" });
         // Bila task LANGSUNG mendapat slot eksekusi (queue_state="running"), mulai
         // timer dari sekarang. Pengaman bila event task_started terlewat sebelum
         // SSE tersambung; bila event datang, nilai ini TIDAK ditimpa (guard == null).
@@ -206,8 +220,15 @@ export function useTaskLifecycle({
   async function openHistoryTask(taskId) {
     setError("");
     const projectId = selectedProjectId.value || null;
+    // FIX: hang-reset — buka task = pindah tampilan: generation baru, hasil
+    // fetch async milik tampilan sebelumnya jadi basi.
+    const gen = beginView(taskId);
     try {
       const info = await getTaskHistory(taskId, projectId);
+      if (!isCurrentGeneration(gen, taskId)) {
+        console.log(`[history] discard stale open ${taskId} (generation berubah)`);
+        return;
+      }
       task.id = info.task_id || taskId;
       task.text = info.task || "";
       task.status = info.status || "incomplete";
@@ -216,13 +237,19 @@ export function useTaskLifecycle({
       task.executionMode = normalizeExecutionMode(info.execution_mode || info.executionMode);
       // Activity (chronological) dari persistent log.
       const activityData = await getTaskActivity(taskId, projectId);
-      historyEvents.value = activityData.events || [];
+      if (!isCurrentGeneration(gen, taskId)) {
+        console.log(`[history] discard stale activity ${taskId} (generation berubah)`);
+        return;
+      }
+      // FIX: hang-reset — lewat setHistoryEvents: dibatasi MAX_ACTIVITY (500
+      // terakhir) dan daftar penuh disimpan untuk tombol "Load older".
+      setHistoryEvents(activityData.events || []);
       // Reconstruct changes per task from history events.
-      loadChangesFromEvents(historyEvents.value, taskId);
+      loadChangesFromEvents(historyEvents.value || [], taskId);
       // Lifecycle task lama: rekonstruksi activity phase + milestone dari event
       // yang tersimpan (phase_changed/task_started). Status terminal tetap dari
       // info.status sehingga Completed/Failed/Cancelled benar.
-      const histLifecycle = lifecycleFromEvents(historyEvents.value);
+      const histLifecycle = lifecycleFromEvents(historyEvents.value || []);
       activityPhase.value = histLifecycle.currentPhase;
       lifecycleMilestones.value = histLifecycle.milestones;
       // Timing Task Card dari event lifecycle log (start eksekusi -> terminal).
@@ -231,10 +258,16 @@ export function useTaskLifecycle({
       // Report final (bila ada) dari persistent log.
       try {
         const report = await getTaskReport(taskId, projectId);
+        if (!isCurrentGeneration(gen, taskId)) {
+          console.log(`[history] discard stale report ${taskId} (generation berubah)`);
+          return;
+        }
         currentReport.value = report.report ?? null;
       } catch {
         currentReport.value = null;
       }
+      // FIX: hang-reset — snapshot tampilan terakhir (tampilan saja).
+      saveCurrentViewSnapshot(taskId);
       setActiveNav("agent");
     } catch (e) {
       setError(e.message || "Failed to load task history.");
@@ -249,25 +282,41 @@ export function useTaskLifecycle({
   async function reloadLastTaskLog(taskId) {
     if (!taskId) return;
     const projectId = selectedProjectId.value || null;
+    // FIX: hang-reset — penanda generasi: reload ini hanya boleh menulis ke
+    // state bila tampilan MASIH untuk task yang sama (belum reset / pindah
+    // task). Generation dinaikkan agar reload yang lebih baru menang.
+    const gen = bumpLoadGeneration();
     try {
       const activityData = await getTaskActivity(taskId, projectId);
       const list = activityData.events || [];
-      if (list.length) {
-        historyEvents.value = list;
+      if (!isCurrentGeneration(gen, taskId)) {
+        console.log(`[reload] discard stale log ${taskId} (generation berubah)`);
+      } else if (list.length) {
+        // FIX: hang-reset — setHistoryEvents membatasi MAX_ACTIVITY (500
+        // terakhir) + menyimpan daftar penuh untuk "Load older".
+        setHistoryEvents(list);
         const histLifecycle = lifecycleFromEvents(list);
         activityPhase.value = histLifecycle.currentPhase;
         lifecycleMilestones.value = histLifecycle.milestones;
-        loadChangesFromEvents(list, taskId);
+        loadChangesFromEvents(historyEvents.value || list, taskId);
       }
     } catch {
       // Persistent log belum tersedia -> feed live yang sudah ada dipertahankan.
     }
     try {
       const report = await getTaskReport(taskId, projectId);
+      if (!isCurrentGeneration(gen, taskId)) {
+        console.log(`[reload] discard stale report ${taskId} (generation berubah)`);
+        return;
+      }
       if (report && report.report) currentReport.value = report.report;
     } catch {
       // Task tanpa report final -> tidak ada yang perlu ditampilkan.
     }
+    if (!isCurrentGeneration(gen, taskId)) return;
+    // FIX: hang-reset — snapshot tampilan terakhir supaya Workbench tidak
+    // kosong setelah task selesai / halaman di-refresh (tampilan saja).
+    saveCurrentViewSnapshot(taskId);
   }
 
   // Buka Report viewer untuk sebuah task (Report API -> .aether/log/).
@@ -290,6 +339,12 @@ export function useTaskLifecycle({
     currentReport.value = null;
   }
 
+  // FIX: hang-reset — dipakai useAgentActivity.restoreViewSnapshot() untuk
+  // memasang kembali report dari snapshot TAMPILAN (bukan sumber kebenaran).
+  function setReport(text) {
+    currentReport.value = typeof text === "string" && text ? text : null;
+  }
+
   return {
     submitting,
     currentReport,
@@ -308,6 +363,7 @@ export function useTaskLifecycle({
     reloadLastTaskLog,
     openReport,
     clearReport,
+    setReport,
     refreshTasks,
     refreshTaskHistory,
   };

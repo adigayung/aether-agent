@@ -139,6 +139,8 @@ async function load() {
     if (currentGen !== loadGeneration) return;
     tasks.value = data.tasks || [];
     error.value = "";
+    // FIX: hang-reset — polling hanya hidup saat antrian berisi task.
+    syncPolling();
   } catch (e) {
     if (currentGen !== loadGeneration) return;
     // Endpoint queue mungkin belum tersedia; UI tetap aman.
@@ -260,13 +262,29 @@ function onTaskClick(t) {
 
 let poll = null;
 let sseUnsubscribe = null;
+const POLL_MS = 5000;
+
+// FIX: hang-reset — polling berkala HANYA hidup saat antrian berisi task
+// (pending/running). Bila antrian kosong & tidak ada task running, interval
+// dihentikan (tidak polling terus-terusan) dan dinyalakan lagi begitu ada task
+// baru (load() berikutnya / event queue / refreshKey / projectId berubah).
+function syncPolling() {
+  const hasWork = tasks.value.length > 0;
+  if (hasWork && !poll) {
+    poll = setInterval(load, POLL_MS);
+  } else if (!hasWork && poll) {
+    clearInterval(poll);
+    poll = null;
+  }
+}
+
 onMounted(() => {
   load();
   document.addEventListener("click", onDocumentClick);
   document.addEventListener("keydown", onDocumentKeydown);
-  // Refresh ringan berkala (tidak ada event queue khusus di tahap ini).
-  // Event terminal task (SSE) juga memicu refresh via prop refreshKey.
-  poll = setInterval(load, 5000);
+  // Interval tidak langsung dipasang: syncPolling() di dalam load() yang
+  // memutuskan (aktif hanya bila ada task di antrian).
+  syncPolling();
   // Listen to global queue events for reactive updates (task_queued,
   // task_started, task_completed). Event global ini tidak task-scoped,
   // jadi cocok untuk update QueuePanel tanpa polling tambahan.

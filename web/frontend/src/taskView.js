@@ -20,6 +20,17 @@ export function isViewedTaskRunning(viewedTaskId, runningTaskId) {
 }
 
 /**
+ * FIX: hang-reset — apakah status task sudah TERMINAL (tidak akan berjalan
+ * lagi)? Dipakai sebagai guard adopsi otomatis: task terminal TIDAK boleh
+ * di-adopt dan task terminal yang sedang ditampilkan TIDAK boleh ditimpa
+ * otomatis oleh task lain (tunggu aksi user).
+ */
+export function isTerminalTaskStatus(status) {
+  const s = String(status || "").trim().toLowerCase();
+  return s === "completed" || s === "failed" || s === "cancelled" || s === "canceled";
+}
+
+/**
  * Apakah task ini masih MENEMPATI slot eksekusi (belum melepasnya)?
  *
  * - `running`    : sedang dieksekusi.

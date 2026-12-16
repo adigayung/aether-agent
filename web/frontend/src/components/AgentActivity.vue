@@ -38,11 +38,29 @@ const props = defineProps({
   // existing (provider_request -> true, provider_response/terminal -> false).
   // Ini SATU elemen yang sama (bukan entri timeline/log baru).
   isReasoning: { type: Boolean, default: false },
+  // FIX: hang-reset — log > MAX_ACTIVITY (500): hanya 500 event TERAKHIR yang
+  // dirender. `hasOlder`/`olderCount` menandai masih ada event lebih lama dan
+  // tombol "Load older" meminta window lebih besar ke parent.
+  hasOlder: { type: Boolean, default: false },
+  olderCount: { type: Number, default: 0 },
 });
+const emit = defineEmits(["load-older"]);
 
 const scroller = ref(null);
+// FIX: hang-reset — auto-scroll HANYA saat user memang berada di posisi paling
+// bawah. Sebelumnya setiap event baru memaksa scroll + layout (mahal untuk log
+// panjang / task 51 round).
+const stickToBottom = ref(true);
+const BOTTOM_TOLERANCE = 48;
 
-async function scrollToLatest() {
+function onScroll() {
+  const el = scroller.value;
+  if (!el) return;
+  stickToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_TOLERANCE;
+}
+
+async function scrollToLatest(force = false) {
+  if (!force && !stickToBottom.value) return;
   await nextTick();
   const el = scroller.value;
   if (el) el.scrollTop = el.scrollHeight;
@@ -120,20 +138,47 @@ function stamp(ts) {
 
 // Konten observation bisa berupa objek (jalur tool loop) atau string JSON
 // (jalur payload tool). Parse aman, tanpa melempar error.
+//
+// FIX: hang-reset — hasil JSON.parse di-CACHE per string konten, sehingga satu
+// event observation tidak di-parse berulang kali (measure(), isRepeatContent(),
+// rawPreview(), dan repeats computed memakai hasil yang sama).
+const parsedObjectCache = new Map();
+const PARSED_OBJECT_CACHE_MAX = 1000;
+
 function asObject(content) {
   if (content && typeof content === "object") return content;
   if (typeof content === "string") {
     const text = content.trim();
     if (text.startsWith("{") || text.startsWith("[")) {
+      if (parsedObjectCache.has(text)) return parsedObjectCache.get(text);
+      let parsed = null;
       try {
-        const parsed = JSON.parse(text);
-        if (parsed && typeof parsed === "object") return parsed;
+        const value = JSON.parse(text);
+        if (value && typeof value === "object") parsed = value;
       } catch (e) {
-        return null;
+        parsed = null;
       }
+      if (parsedObjectCache.size >= PARSED_OBJECT_CACHE_MAX) parsedObjectCache.clear();
+      parsedObjectCache.set(text, parsed);
+      return parsed;
     }
   }
   return null;
+}
+
+// FIX: hang-reset — renderMarkdown report final di-CACHE per teks report:
+// dirender SEKALI, dipakai ulang setiap `timeline` computed dihitung lagi
+// (sebelumnya report penuh dirender ulang tiap ada event baru).
+const reportHtmlCache = new Map();
+const REPORT_HTML_CACHE_MAX = 8;
+
+function reportHtmlFor(text) {
+  if (!text) return "";
+  if (reportHtmlCache.has(text)) return reportHtmlCache.get(text);
+  const html = renderMarkdown(text);
+  if (reportHtmlCache.size >= REPORT_HTML_CACHE_MAX) reportHtmlCache.clear();
+  reportHtmlCache.set(text, html);
+  return html;
 }
 
 // Ukur hasil observation: jumlah file/dir (list_files) atau match (search_code).
@@ -388,7 +433,9 @@ function describeEvent(e, index) {
         icon: "✓",
         title: "Task completed",
         reportText: report,
-        reportHtml: report ? renderMarkdown(report) : "",
+        // FIX: hang-reset — report penuh tidak dirender ulang di dalam
+        // `timeline` computed; hasil render di-cache per teks report.
+        reportHtml: report ? reportHtmlFor(report) : "",
       };
     }
     case "task_failed":
@@ -598,7 +645,16 @@ async function copyReport(item) {
   }, 1400);
 }
 
-watch(timeline, scrollToLatest, { flush: "post" });
+// FIX: hang-reset — jangan paksa scroll tiap event baru: handler dibungkus agar
+// argumen watch (newValue) tidak terbaca sebagai `force`, dan scroll hanya
+// terjadi bila user memang berada di posisi paling bawah.
+watch(
+  timeline,
+  () => {
+    scrollToLatest();
+  },
+  { flush: "post" }
+);
 
 // Saat reasoning status MUNCUL, pastikan barisnya terlihat (scroll ke bawah)
 // tanpa mengubah mekanisme scroll yang sudah ada.
@@ -612,12 +668,20 @@ watch(
 </script>
 
 <template>
-  <div ref="scroller" class="term-body act-body">
+  <div ref="scroller" class="term-body act-body" @scroll.passive="onScroll">
     <div v-if="empty" class="log-line info">
       <span class="msg">
         <template v-if="status === 'running'">AETHER is working…</template>
         <template v-else>Give AETHER a task to begin. Its activity will appear here.</template>
       </span>
+    </div>
+
+    <!-- FIX: hang-reset — log > MAX_ACTIVITY (500): hanya 500 event terakhir
+         yang dirender; tombol ini memuat window yang lebih lama. -->
+    <div v-if="hasOlder" class="log-line info act-older">
+      <button type="button" class="act-older-btn" @click="emit('load-older')">
+        Load older{{ olderCount ? ` (${olderCount})` : "" }}
+      </button>
     </div>
 
     <template v-for="item in timeline" :key="item.key">

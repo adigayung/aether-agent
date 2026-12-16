@@ -3178,6 +3178,25 @@ tr:hover .q-copy-btn.hist-copy {
 .act-text.err {
   color: var(--err);
 }
+/* FIX: hang-reset — tombol "Load older" untuk log > MAX_ACTIVITY (500). */
+.act-older {
+  display: flex;
+  justify-content: center;
+  padding: 4px 0;
+}
+.act-older-btn {
+  background: transparent;
+  border: 1px solid var(--border, #30363d);
+  border-radius: 4px;
+  color: var(--text-dim);
+  font-size: 11px;
+  padding: 2px 10px;
+  cursor: pointer;
+}
+.act-older-btn:hover {
+  color: var(--text, #e6edf3);
+  border-color: var(--text-dim);
+}
 /* Pesan AGENT (commentary) -> light cyan/soft blue; OBSERVATION -> orange
    muda. Dipisah per baris (.act-row.agent / .act-row.observation) agar hanya
    konten activity yang terdampak, bukan label/status lain. */

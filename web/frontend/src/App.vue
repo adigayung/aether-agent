@@ -149,7 +149,9 @@ const approvalsState = useApprovals();
 const queue = useTaskQueue({
   task,
   selectedProjectId,
-  resetWorkspace: () => activity && activity.resetWorkspace(),
+  // FIX: hang-reset — options.taskId (task TUJUAN) diteruskan ke resetWorkspace
+  // agar reset untuk task yang SAMA tidak menghapus log + laporan.
+  resetWorkspace: (options) => activity && activity.resetWorkspace(options),
   ensureStream: () => stream && stream.ensureStream(),
   markStartedIfUnset: timing.markStartedIfUnset,
   bumpQueueRefresh,
@@ -174,6 +176,11 @@ activity = useAgentActivity({
   bumpQueueRefresh,
   refreshTaskHistory: () => taskData.refreshTaskHistory(),
   clearReport: () => taskLifecycle && taskLifecycle.clearReport(),
+  // FIX: hang-reset — DI tambahan (opsional) untuk snapshot tampilan terakhir
+  // + menutup EventSource task-scoped setelah task terminal.
+  getReport: () => (taskLifecycle ? taskLifecycle.currentReport.value : null),
+  setReport: (text) => taskLifecycle && taskLifecycle.setReport(text),
+  closeTaskStream: (taskId) => stream && stream.closeTaskStream(taskId),
   // Activity + Report task terakhir dimuat ulang dari persistent log saat task
   // terminal -> Workbench TIDAK kosong setelah task selesai.
   reloadLastTask: (taskId) => taskLifecycle && taskLifecycle.reloadLastTaskLog(taskId),
@@ -315,7 +322,18 @@ onMounted(async () => {
   consultant.setActiveProject(selectedProjectId.value);
   // Sinkronkan "task running" saat ini dari Global Task Queue (mis. task yang
   // sudah berjalan sebelum halaman dimuat/di-refresh).
-  queue.refreshRunningTask();
+  await queue.refreshRunningTask();
+  // FIX: hang-reset — bila TIDAK ada task yang berjalan dan belum ada task yang
+  // ditampilkan, pulihkan SNAPSHOT TAMPILAN terakhir (taskId + history +
+  // report) supaya Workbench tidak kosong setelah refresh. Ini tampilan saja;
+  // sumber kebenaran data tetap backend (Activity/Report API).
+  if (!queue.isRunning.value && !task.id) {
+    const restored = activity.restoreViewSnapshot();
+    if (restored) {
+      // eslint-disable-next-line no-console
+      console.log(`[snapshot] tampilkan snapshot terakhir ${restored.taskId || "(tanpa task)"}`);
+    }
+  }
 });
 
 onBeforeUnmount(() => {
@@ -385,6 +403,9 @@ const {
   activityPhase,
   explorerRefresh,
   liveFsChange,
+  // FIX: hang-reset — tombol "Load older" untuk log > MAX_ACTIVITY (500).
+  historyOlderCount,
+  loadOlderHistory,
 } = activity;
 
 // Global Task Queue.
@@ -789,7 +810,14 @@ const { editorOpen, editorFile, openFileInEditor, closeCodeEditor, onEditorError
                     <span class="act-copy-label">{{ activityCopied ? "Copied" : "Copy" }}</span>
                   </button>
                 </div>
-                <AgentActivity :events="activityEvents" :status="task.status" :is-reasoning="showReasoning" />
+                <AgentActivity
+                  :events="activityEvents"
+                  :status="task.status"
+                  :is-reasoning="showReasoning"
+                  :has-older="historyOlderCount > 0"
+                  :older-count="historyOlderCount"
+                  @load-older="loadOlderHistory"
+                />
               </div>
             </section>
           </div>
