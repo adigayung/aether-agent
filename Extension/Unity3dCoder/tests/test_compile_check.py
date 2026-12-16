@@ -239,7 +239,8 @@ def test_tool_layer_passes_editor_path_and_keeps_approval(
 ):
     fake = _FakeSubprocess(log_text=CLEAN_LOG, exit_code=0)
     monkeypatch.setattr(service_module, "subprocess", fake)
-    monkeypatch.setattr(tools_module, "_DEFAULT_ROOT", workspace.parent)
+    # Root validasi di-INJECT ke tool (bukan _DEFAULT_ROOT / install dir).
+    monkeypatch.setattr(tools_module, "_INJECTED_ROOT", workspace.parent)
 
     service = service_module.Unity3dCoderService(editor_path=str(editor_exe))
     tools = {tool.name: tool for tool in tools_module.build_unity_tools(service)}

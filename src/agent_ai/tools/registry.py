@@ -353,7 +353,19 @@ def build_registry(
             if reg.has(_name):
                 continue
             try:
-                reg.register(ext_registry.get(_name))
+                _ext_tool = ext_registry.get(_name)
+                # Tool Extension yang bisa di-rebind ke workspace root (mis.
+                # unity3d.coder.*) dibuat instance BARU per-task lewat
+                # `with_root(resolved)` agar guard-nya memakai root project
+                # aktif, bukan install dir. Registry Extension tetap proses-wide;
+                # instance per-task tidak disimpan global sehingga tidak bocor
+                # antar workspace. Tool Extension lain (tanpa `with_root`)
+                # didaftarkan persis seperti sebelumnya.
+                if resolved is not None:
+                    _with_root = getattr(_ext_tool, "with_root", None)
+                    if callable(_with_root):
+                        _ext_tool = _with_root(resolved)
+                reg.register(_ext_tool)
             except Exception:
                 # Satu Extension bermasalah tidak boleh menggagalkan registry Agent.
                 continue

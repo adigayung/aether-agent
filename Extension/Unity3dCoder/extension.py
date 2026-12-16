@@ -212,13 +212,19 @@ class Unity3dCoderExtension(Extension):
         except Exception:
             return None
 
-    def _register_tools(self, context) -> None:
-        """Register the Unity tool layer via the Extension API (once)."""
+    def _register_tools(self, context, root=None) -> None:
+        """Register the Unity tool layer via the Extension API (once).
+
+        ``root`` is the workspace root the Unity path guards must stay inside
+        of (di-inject dari registry lewat ``build_registry(root=...)``). Bila
+        ``None``, tool memakai fallback default root AETHER (perilaku lama);
+        root per-task tetap bisa di-inject lewat ``tool.with_root(root)``.
+        """
         if self._tools_registered:
             return
         try:
             module = _load_local("tools/unity_tools.py", "tools.unity_tools")
-            tools = module.build_unity_tools(self.get_service(context))
+            tools = module.build_unity_tools(self.get_service(context), root=root)
         except Exception:
             return
         registered: List[Any] = []
@@ -231,7 +237,7 @@ class Unity3dCoderExtension(Extension):
         self._tools = registered
         self._tools_registered = True
 
-    def enable(self, context):
+    def enable(self, context, root=None):
         self._context = context
         # Build the service (still nothing launched) and expose the live
         # instance through the service capability metadata.
@@ -243,8 +249,8 @@ class Unity3dCoderExtension(Extension):
         except Exception:
             pass
         # Wire the LLM-facing tool layer (7 skeleton tools, prefixed
-        # "unity3d.coder.").
-        self._register_tools(context)
+        # "unity3d.coder."); root di-inject bila pemanggil menyediakannya.
+        self._register_tools(context, root=root)
 
     def disable(self, context):
         # Shut the skeleton service down; no Unity process / file is involved.

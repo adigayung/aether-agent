@@ -14,6 +14,11 @@ is written, Unity is never launched). Still skeleton (answer
 ``{"status": "not_implemented", ...}``): ``safe_edit``, ``compile_check``,
 ``editor_dump``.
 
+Workspace root: the root every path guard validates against is the one INJECTED
+by the caller (``build_unity_tools(service, root=...)`` / ``tool.with_root(root)``
+from ``agent_ai.tools.registry.build_registry(root=...)``). Only when nothing is
+injected the tools fall back to the AETHER default root (backward compatible).
+
 Hard guarantees:
 
 * nothing here launches the Unity Editor, writes a file or creates a C# editor
@@ -38,9 +43,8 @@ from agent_ai.permission.models import ActionClass, PolicyMode
 from agent_ai.tools.base import BaseTool, ToolValidationError
 
 try:  # workspace boundary helper yang sudah ada di AETHER core
-    from agent_ai.tools.filesystem import _DEFAULT_ROOT, _resolve_within_root
+    from agent_ai.tools.filesystem import _resolve_within_root
 except Exception:  # pragma: no cover - boundary helper tidak tersedia
-    _DEFAULT_ROOT = None  # type: ignore[assignment]
 
     def _resolve_within_root(path: str, root: Path) -> Path:  # type: ignore[misc]
         raise ToolValidationError(
@@ -62,11 +66,36 @@ _FORBIDDEN_REL_PATHS = frozenset({"projectsettings/projectversion.txt"})
 
 
 # ---------------------------------------------------------------------------
-# Workspace boundary (reuses the existing AETHER helper)
+# Workspace boundary (root di-INJECT pemanggil + helper AETHER core)
 # ---------------------------------------------------------------------------
+#: Root yang di-inject pemanggil (registry / extension) sebagai batas validasi.
+#: ``None`` = belum ada injeksi -> fallback ke default root AETHER (perilaku
+#: lama). Tidak pernah dipakai sebagai nilai tetap install dir bila root sudah
+#: di-inject.
+_INJECTED_ROOT: "Path | None" = None
+
+
+def set_injected_root(root: "Path | str | None") -> None:
+    """Inject the workspace root every Unity path guard must stay inside of."""
+    global _INJECTED_ROOT
+    _INJECTED_ROOT = Path(root) if root is not None else None
+
+
+def _default_root() -> "Path | None":
+    """Lazy fallback: default root AETHER — hanya dipakai bila belum ada inject."""
+    try:
+        from agent_ai.tools.filesystem import _DEFAULT_ROOT as _root
+    except Exception:  # pragma: no cover - boundary helper tidak tersedia
+        return None
+    return Path(_root) if _root is not None else None
+
+
 def _workspace_root() -> Path:
-    """The workspace root the built-in AETHER tools are bounded to."""
-    return Path(_DEFAULT_ROOT) if _DEFAULT_ROOT is not None else Path.cwd()
+    """Root validasi: root hasil inject, atau default AETHER bila belum ada."""
+    if _INJECTED_ROOT is not None:
+        return Path(_INJECTED_ROOT)
+    default = _default_root()
+    return default if default is not None else Path.cwd()
 
 
 def _require_path_argument(value: Any, *, tool: str, argument: str) -> str:
@@ -77,15 +106,23 @@ def _require_path_argument(value: Any, *, tool: str, argument: str) -> str:
     return value.strip()
 
 
-def _resolve_in_workspace(value: Any, *, tool: str, argument: str) -> Path:
+def _resolve_in_workspace(
+    value: Any,
+    *,
+    tool: str,
+    argument: str,
+    root: "Path | str | None" = None,
+) -> Path:
     """Resolve ``value`` inside the workspace boundary.
 
     Delegates to the existing AETHER helper, which rejects path traversal and
     symlink/junction escapes (``Path.resolve()`` follows links before the
-    containment check).
+    containment check). ``root`` (root yang di-inject) mengalahkan fallback
+    default root.
     """
     raw = _require_path_argument(value, tool=tool, argument=argument)
-    return _resolve_within_root(raw, _workspace_root())
+    base = Path(root) if root is not None else _workspace_root()
+    return _resolve_within_root(raw, base)
 
 
 # ---------------------------------------------------------------------------
@@ -105,12 +142,30 @@ class _UnityTool(BaseTool):
     #: Declarative approval requirement (write / Unity-launching tools ask).
     approval_mode: PolicyMode = PolicyMode.ALLOW
 
-    def __init__(self, service: "Unity3dCoderService") -> None:
+    def __init__(
+        self, service: "Unity3dCoderService", root: "Path | str | None" = None
+    ) -> None:
         self._service = service
+        #: Workspace root yang di-inject (None -> fallback default root AETHER).
+        self._root: "Path | None" = Path(root) if root is not None else None
 
     @property
     def service(self) -> "Unity3dCoderService":
         return self._service
+
+    @property
+    def bound_root(self) -> Path:
+        """Root yang benar-benar dipakai guard tool ini."""
+        return Path(self._root) if self._root is not None else _workspace_root()
+
+    def _resolve(self, value: Any, *, argument: str) -> Path:
+        return _resolve_in_workspace(
+            value, tool=self.name, argument=argument, root=self._root
+        )
+
+    def with_root(self, root: "Path | str | None") -> "_UnityTool":
+        """Return a copy of this tool bound to ``root`` (per-task workspace)."""
+        return type(self)(self._service, root)
 
     @property
     def requires_approval(self) -> bool:
@@ -141,9 +196,7 @@ class ProjectScanTool(_UnityTool):
     }
 
     def execute(self, **arguments: Any) -> Any:
-        root = _resolve_in_workspace(
-            arguments.get("project_root"), tool=self.name, argument="project_root"
-        )
+        root = self._resolve(arguments.get("project_root"), argument="project_root")
         return self._service.project_scan(str(root))
 
 
@@ -171,9 +224,7 @@ class SceneParseTool(_UnityTool):
     }
 
     def execute(self, **arguments: Any) -> Any:
-        scene = _resolve_in_workspace(
-            arguments.get("scene_path"), tool=self.name, argument="scene_path"
-        )
+        scene = self._resolve(arguments.get("scene_path"), argument="scene_path")
         # Suffix / existence is validated by the service so the Agent receives a
         # JSON ``{"status": "error", "reason": ...}`` payload instead of an exception.
         return self._service.scene_parse(str(scene))
@@ -204,9 +255,7 @@ class ScriptScanTool(_UnityTool):
     }
 
     def execute(self, **arguments: Any) -> Any:
-        target = _resolve_in_workspace(
-            arguments.get("path"), tool=self.name, argument="path"
-        )
+        target = self._resolve(arguments.get("path"), argument="path")
         # Suffix / existence is validated by the service (JSON error payload,
         # never an exception), so a folder input still works.
         return self._service.script_scan(str(target))
@@ -236,9 +285,7 @@ class MetaCheckTool(_UnityTool):
     }
 
     def execute(self, **arguments: Any) -> Any:
-        root = _resolve_in_workspace(
-            arguments.get("project_root"), tool=self.name, argument="project_root"
-        )
+        root = self._resolve(arguments.get("project_root"), argument="project_root")
         return self._service.meta_check(str(root))
 
 
@@ -279,10 +326,9 @@ class SafeEditTool(_UnityTool):
         "required": ["file_path", "edit_instruction", "old_text", "new_text"],
     }
 
-    @staticmethod
-    def _forbidden_reason(target: Path) -> str:
+    def _forbidden_reason(self, target: Path) -> str:
         """Return the deny reason for ``target`` or '' when the edit is allowed."""
-        root = _workspace_root()
+        root = self.bound_root
         try:
             rel = target.resolve().relative_to(root.resolve())
         except Exception:
@@ -318,9 +364,7 @@ class SafeEditTool(_UnityTool):
         return ""
 
     def execute(self, **arguments: Any) -> Any:
-        target = _resolve_in_workspace(
-            arguments.get("file_path"), tool=self.name, argument="file_path"
-        )
+        target = self._resolve(arguments.get("file_path"), argument="file_path")
         instruction = arguments.get("edit_instruction")
         old_text = arguments.get("old_text")
         new_text = arguments.get("new_text")
@@ -368,9 +412,7 @@ class CompileCheckTool(_UnityTool):
     }
 
     def execute(self, **arguments: Any) -> Any:
-        root = _resolve_in_workspace(
-            arguments.get("project_root"), tool=self.name, argument="project_root"
-        )
+        root = self._resolve(arguments.get("project_root"), argument="project_root")
         editor_path = arguments.get("editor_path")
         if editor_path is not None and str(editor_path).strip():
             # Editor path is outside the workspace: only string validation here,
@@ -420,9 +462,7 @@ class EditorDumpTool(_UnityTool):
     }
 
     def execute(self, **arguments: Any) -> Any:
-        root = _resolve_in_workspace(
-            arguments.get("project_root"), tool=self.name, argument="project_root"
-        )
+        root = self._resolve(arguments.get("project_root"), argument="project_root")
         dump_type = arguments.get("dump_type")
         if not isinstance(dump_type, str) or not dump_type.strip():
             raise ToolValidationError(
@@ -457,13 +497,25 @@ TOOL_CLASSES: List[type] = [
 ]
 
 
-def build_unity_tools(service: "Unity3dCoderService") -> List[BaseTool]:
-    """Instantiate every Unity tool bound to ``service``."""
-    return [cls(service) for cls in TOOL_CLASSES]
+def build_unity_tools(
+    service: "Unity3dCoderService", root: "Path | str | None" = None
+) -> List[BaseTool]:
+    """Instantiate every Unity tool bound to ``service``.
+
+    Args:
+        service: the Unity3dCoderService instance.
+        root: workspace root the path guards must stay inside of (di-inject dari
+            registry / extension). ``None`` -> fallback ke default root AETHER
+            (perilaku lama, backward compatible).
+    """
+    if root is not None:
+        set_injected_root(root)
+    return [cls(service, root=root) for cls in TOOL_CLASSES]
 
 
 __all__ = [
     "build_unity_tools",
+    "set_injected_root",
     "TOOL_CLASSES",
     "NAMESPACE",
     "ProjectScanTool",

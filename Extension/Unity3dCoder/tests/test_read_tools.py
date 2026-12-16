@@ -202,7 +202,9 @@ def tools(tools_module, service):
 @pytest.fixture
 def workspace(tmp_path, tools_module, monkeypatch):
     """A fake Unity project inside ``tmp_path`` used as the workspace root."""
-    monkeypatch.setattr(tools_module, "_DEFAULT_ROOT", tmp_path)
+    # Root validasi di-INJECT (bukan lagi install dir lewat _DEFAULT_ROOT):
+    # pemanggil (registry) menyuntikkan workspace root aktif ke tool Unity.
+    monkeypatch.setattr(tools_module, "_INJECTED_ROOT", tmp_path)
     project = tmp_path / "FakeUnity"
 
     _write(
