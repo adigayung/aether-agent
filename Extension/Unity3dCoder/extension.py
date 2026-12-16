@@ -323,12 +323,31 @@ class Unity3dCoderExtension(Extension):
             "build_animator_assign_tool",
             "build_navmesh_bake_tool",
             "build_particle_set_tool",
+            "build_terrain_create_tool",
+            "build_terrain_set_height_tool",
+            "build_terrain_paint_tool",
+            "build_terrain_place_tree_tool",
         ):
             try:
                 extra_builder = getattr(module, builder_name, None)
                 if callable(extra_builder):
                     tools = list(tools) + [
                         extra_builder(self.get_service(context), root=root)
+                    ]
+            except Exception:
+                pass
+        # Tool ke-29..ke-31 (write): ``import_set``, ``animator_set``, ``physics_set``
+        # — loop TERPISAH, additive; loop tool ke-17..ke-28 di atas tidak diubah.
+        for setting_builder_name in (
+            "build_import_set_tool",
+            "build_animator_set_tool",
+            "build_physics_set_tool",
+        ):
+            try:
+                setting_builder = getattr(module, setting_builder_name, None)
+                if callable(setting_builder):
+                    tools = list(tools) + [
+                        setting_builder(self.get_service(context), root=root)
                     ]
             except Exception:
                 pass
