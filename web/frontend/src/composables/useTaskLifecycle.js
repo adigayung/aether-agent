@@ -120,7 +120,15 @@ export function useTaskLifecycle({
         }
         // Reset seluruh changes HANYA ketika tidak ada task aktif/pending lain
         // (bukan saat pindah tampilan atau saat task lain masih berjalan).
-        const hasOtherActive = [...queueItems.value, ...tasks.value].some((item) => {
+        // FIX: sse-close-reset-bug — spread WAJIB punya default array: saat
+        // state queue/task list belum terisi (undefined/null, mis. tepat
+        // setelah task-scoped stream ditutup + queue di-refresh) ekspresi lama
+        // `[...queueItems.value, ...tasks.value]` melempar
+        // "TypeError: undefined is not iterable".
+        const hasOtherActive = [
+          ...(Array.isArray(queueItems.value) ? queueItems.value : []),
+          ...(Array.isArray(tasks.value) ? tasks.value : []),
+        ].some((item) => {
           const id = item.task_id || item.id || "";
           const st = String(item.queue_state || item.status || "").toLowerCase();
           return id !== record.task_id &&
@@ -249,7 +257,7 @@ export function useTaskLifecycle({
       }
       // FIX: hang-reset — lewat setHistoryEvents: dibatasi MAX_ACTIVITY (500
       // terakhir) dan daftar penuh disimpan untuk tombol "Load older".
-      setHistoryEvents(activityData.events || []);
+      setHistoryEvents(Array.isArray(activityData?.events) ? activityData.events : []);
       // Reconstruct changes per task from history events.
       loadChangesFromEvents(historyEvents.value || [], taskId);
       // Lifecycle task lama: rekonstruksi activity phase + milestone dari event
@@ -299,7 +307,9 @@ export function useTaskLifecycle({
     if (typeof restoreCachedView === "function") restoreCachedView(taskId);
     try {
       const activityData = await getTaskActivity(taskId, projectId);
-      const list = activityData.events || [];
+      // FIX: sse-close-reset-bug — API bisa mengembalikan undefined (log belum
+      // ada tepat setelah stream ditutup) -> jangan iterasi undefined.
+      const list = Array.isArray(activityData?.events) ? activityData.events : [];
       if (!isCurrentGeneration(gen, taskId)) {
         console.log(`[reload] discard stale log ${taskId} (generation berubah)`);
       } else if (list.length) {

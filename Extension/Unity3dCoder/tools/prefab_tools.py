@@ -29,6 +29,7 @@ _SCENE_SHARED_NAMES = (
     '_scene_transform_ref',
     '_UnityCliWriteTool',
     'SceneMoveTool',
+    '_require_path_argument',
 )
 
 try:  # jalur normal: direktori tools/ ada di sys.path
@@ -41,6 +42,7 @@ try:  # jalur normal: direktori tools/ ada di sys.path
         _scene_transform_ref,
         _UnityCliWriteTool,
         SceneMoveTool,
+        _require_path_argument,
     )
 except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
     import importlib.util as _ilu
@@ -65,6 +67,26 @@ NAMESPACE = "unity3d.coder."
 
 # --- disalin dari unity_tools.py baris 5464-5464 ---
 MODEL_SUFFIXES = (".fbx", ".obj", ".gltf", ".glb", ".dae")
+
+
+# --- disalin dari ui_build_save_tools.py baris 55-55 ---
+DEFAULT_SCENE_REL = "Assets/Scenes/SampleScene.unity"
+
+
+# --- disalin dari unity_tools.py baris 125-137 ---
+def _scene_name_candidates(root: Path, scene_name: str) -> List[Path]:
+    """Semua ``<scene_name>.unity`` di bawah ``Assets/`` (sorted, dedup)."""
+    assets = root / "Assets"
+    if not assets.is_dir():
+        return []
+    wanted = scene_name.lower()
+    try:
+        found = sorted(
+            path for path in assets.rglob("*.unity") if path.stem.lower() == wanted
+        )
+    except Exception:  # noqa: BLE001 - best effort
+        return []
+    return found
 
 
 # --- disalin dari unity_tools.py baris 5039-5232 ---

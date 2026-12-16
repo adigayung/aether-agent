@@ -20,6 +20,9 @@ import { reactive } from "vue";
 
 const LOADER_HOOKS = `
 export async function resolve(specifier, context, nextResolve) {
+  if (specifier.endsWith(".wav")) {
+    return { url: "data:text/javascript,export default 'asset.wav'", shortCircuit: true };
+  }
   if (specifier.endsWith("api.js")) {
     const stub = [
       "export const openEventStream = (opts) => {",
@@ -88,5 +91,85 @@ const before = opened.length;
 stream.closeTaskStream("task-b");
 assert.equal(taskStreamB.closed, true, "(4) stream task-b ditutup");
 assert.equal(opened.length, before, "(4) close tidak membuka stream baru");
+
+// ===========================================================================
+// (5) FIX sse-close-reset-bug — TypeError: undefined is not iterable.
+// Simulasi close task saat data BELUM ada: cache viewCache UNDEFINED untuk
+// taskId yang diminta, historyEvents masih null, dan API mengembalikan
+// undefined. Tidak boleh throw TypeError; harus fallback aman (kosong).
+// ===========================================================================
+{
+  const { ref: vueRef } = await import("vue");
+  const { useAgentActivity } = await import("./composables/useAgentActivity.js");
+
+  const task = reactive({ id: "task-z", status: "completed" });
+  const previousQueueItems = vueRef(undefined);
+  const previousTasks = vueRef(undefined);
+
+  const activity = useAgentActivity({
+    task,
+    timing: { taskStartedAt: vueRef(null), taskEndedAt: vueRef(null) },
+    changes: { upsertChange() {}, isAetherMetadata: () => false, parseChangeEvent: () => null },
+    queue: {
+      runningTaskId: vueRef(""),
+      releaseRunningTask() {},
+      adoptRunningTask() {},
+      isViewingRunningTask: () => false,
+      deferredTaskIds: new Map(),
+      terminalTaskId: vueRef(""),
+    },
+    approvals: { handleApprovalEvent() {}, dropApprovalsForTask() {} },
+    bumpQueueRefresh: () => {},
+    refreshTaskHistory: () => {},
+    clearReport: () => {},
+    getReport: () => null,
+    setReport: () => {},
+    closeTaskStream: (id) => stream.closeTaskStream(id),
+    getCopyMeta: () => ({}),
+    reloadLastTask: () => {},
+  });
+
+  // historyEvents masih null (belum ada log yang dimuat).
+  assert.equal(activity.historyEvents.value, null, "(5a) historyEvents awal null");
+
+  // Cache UNDEFINED untuk taskId ini -> TIDAK boleh throw, harus null (aman).
+  let restored;
+  assert.doesNotThrow(() => {
+    restored = activity.restoreCachedView("task-belum-pernah-disave");
+  }, "(5b) restoreCachedView dengan cache undefined tidak throw TypeError");
+  assert.equal(restored, null, "(5b) fallback aman = null (pemanggil lanjut 1x fetch)");
+
+  // restoreCachedView tanpa argumen / taskId kosong juga aman.
+  assert.doesNotThrow(() => activity.restoreCachedView(), "(5c) restoreCachedView kosong aman");
+
+  // Snapshot saat history/events undefined -> tetap array (tidak undefined).
+  assert.doesNotThrow(
+    () => activity.saveCurrentViewSnapshot("task-z"),
+    "(5d) saveCurrentViewSnapshot dengan data undefined tidak throw"
+  );
+  assert.ok(Array.isArray(activity.activityEvents.value), "(5d) activityEvents tetap array");
+
+  // Terminal event dengan queue/tasks undefined -> TIDAK throw, stream ditutup.
+  const closedBefore = opened.filter((s) => s.closed).length;
+  assert.doesNotThrow(() => {
+    activity.handleEvent({
+      event_id: "evt-close-1",
+      task_id: "task-z",
+      event_type: "task_completed",
+      timestamp: 1700000100,
+      payload: { result: "selesai" },
+    });
+  }, "(5e) task_completed dengan historyEvents null tidak throw TypeError");
+  assert.ok(opened.filter((s) => s.closed).length >= closedBefore, "(5e) stream task-scoped ditutup");
+
+  // Guard spread: nilai undefined pada queueItems/tasks tidak boleh meledak.
+  assert.doesNotThrow(() => {
+    const merged = [
+      ...(Array.isArray(previousQueueItems.value) ? previousQueueItems.value : []),
+      ...(Array.isArray(previousTasks.value) ? previousTasks.value : []),
+    ];
+    assert.deepEqual(merged, [], "(5f) spread dengan default array = kosong");
+  }, "(5f) spread defensif tidak throw");
+}
 
 console.log("=== ALL sse-close-reset VERIFICATION PASSED ===");

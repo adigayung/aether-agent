@@ -573,24 +573,37 @@ export function useAgentActivity({
   function saveCurrentViewSnapshot(taskId = "") {
     const snap = {
       taskId: taskId || currentViewTaskId.value || task.id || "",
-      historyEvents: historyEventsFull.value || historyEvents.value || events.value || [],
+      historyEvents: asEventList(historyEventsFull.value) || asEventList(historyEvents.value) || asEventList(events.value) || [],
       report: currentReportSnapshot(),
     };
     // FIX: sse-close-reset — simpan juga ke cache per taskId.
-    if (snap.taskId && ((snap.historyEvents || []).length || snap.report)) {
+    if (snap.taskId && (snap.historyEvents.length || snap.report)) {
       viewCache.set(snap.taskId, snap);
     }
     saveViewSnapshot(snap);
   }
 
+  // FIX: sse-close-reset-bug — data iterable WAJIB array (bukan undefined/null).
+  // Sebelum ini nilai undefined dari cache / API langsung di-spread/for-of
+  // sehingga melempar "TypeError: undefined is not iterable" tepat setelah
+  // `[sse] close task-scoped stream` (restoreCachedView dipanggil dengan
+  // taskId yang belum pernah disimpan ke viewCache).
+  function asEventList(value) {
+    if (Array.isArray(value)) return value;
+    return null;
+  }
+
   // FIX: sse-close-reset — pulihkan log + laporan sebuah task dari cache
   // per taskId (fallback instan saat pindah task / setelah stream ditutup).
   // Tidak menaikkan generation: fetch backend sesudahnya tetap boleh menimpa.
+  // FIX: sse-close-reset-bug — cache tidak ada / isinya undefined TIDAK boleh
+  // meledak: kembalikan null (aman), pemanggil lalu fallback ke fetch 1x.
   function restoreCachedView(taskId = "") {
     if (!taskId) return null;
     const cached = viewCache.get(taskId);
-    if (!cached) return null;
-    if ((cached.historyEvents || []).length) setHistoryEvents(cached.historyEvents);
+    if (!cached || typeof cached !== "object") return null;
+    const cachedEvents = asEventList(cached.historyEvents) || [];
+    if (cachedEvents.length) setHistoryEvents(cachedEvents);
     if (cached.report && typeof setReport === "function") setReport(cached.report);
     return cached;
   }
