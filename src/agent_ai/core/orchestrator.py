@@ -251,6 +251,8 @@ class AgentOrchestrator:
         working_state_provider: Optional[Callable[[], str]] = None,
         provider_fallback_resolver: Optional[Callable[[BaseException], Any]] = None,
         change_evidence: Optional[Any] = None,
+        task_id: Optional[str] = None,
+        project_root: Optional[str] = None,
     ) -> None:
         self.provider = provider
         self.executor = executor or ToolExecutor()
@@ -258,6 +260,13 @@ class AgentOrchestrator:
         self.options = options
         self.system_prompt = system_prompt
         self.brain = brain
+        # task_id / project_root opsional (dari pemanggil, mis. AgentRuntime).
+        # Dipakai HANYA sebagai nama + lokasi artefak per-task di `.aether/`
+        # (cache Tool Output Gate dan checkpoint history). None = artefak
+        # dilewati (tidak menulis ke directory instalasi AETHER). Tidak
+        # memengaruhi reasoning/loop/provider.
+        self.task_id = task_id
+        self.project_root = project_root
         # Environment Context (project-local, opsional). Bila diisi (teks
         # markdown dari `.aether/ENVIRONMENT.md`), disisipkan sebagai system
         # message pada awal session continuous loop. Disiapkan oleh pemanggil
@@ -3035,6 +3044,7 @@ class AgentOrchestrator:
         options: Optional[GenerateOptions] = None,
         user_parts: Optional[List[Dict[str, Any]]] = None,
         verification_task: Optional[str] = None,
+        resume: bool = False,
     ) -> OrchestratorResult:
         """Jalankan SATU percakapan kontinu sampai LLM memberi jawaban final.
 
@@ -3075,6 +3085,14 @@ class AgentOrchestrator:
                 pakai `task`. Caller (mis. AgentRuntime) mengisinya dengan task
                 asli agar plan/advisory tidak ikut menentukan kebutuhan
                 verifikasi.
+            resume: lanjutkan percakapan dari checkpoint history di disk
+                (`<root>/.aether/log/<task_id>_history.jsonl`) BILA ada.
+                Default False -> perilaku lama: selalu mulai dari history baru
+                (checkpoint diabaikan). True + checkpoint ada -> history awal
+                diambil dari checkpoint (system/user/task messages TIDAK
+                ditambahkan ulang). True + checkpoint tidak ada/korup -> mulai
+                baru seperti biasa. Parameter ini TIDAK mengubah keputusan
+                selesai/berhenti Agent maupun compaction `core/history.py`.
 
         Returns:
             OrchestratorResult (status DONE/FAILED, result, steps).
@@ -3091,18 +3109,43 @@ class AgentOrchestrator:
         loop.verification_task = verification_task if verification_task else task
 
         # Satu percakapan kontinu untuk seluruh task.
-        history = ConversationHistory()
-        if prompt:
-            history.append_system_message(prompt)
-        environment_context = self._environment_context_message()
-        if environment_context is not None:
-            history.append_system_message(environment_context.content)
-        # Task isolation: state lifecycle Bible di-reset untuk task ini.
-        self.begin_bible_context_scope()
-        brain_context = self._bible_context_message_for_task(task)
-        if brain_context is not None:
-            history.append_system_message(brain_context.content)
-        history.append_user_message(task, parts=user_parts)
+        #
+        # Checkpoint history (Tahap 1 penghematan token): BILA pemanggil
+        # meminta `resume=True` DAN file checkpoint untuk task ini ada, riwayat
+        # percakapan sebelumnya dilanjutkan (tidak mulai dari nol). Default
+        # `resume=False` -> perilaku PERSIS seperti sebelumnya: checkpoint
+        # diabaikan dan history baru dibuat.
+        checkpoint_task_id = self._aether_task_id()
+        resumed_history = None
+        if resume and checkpoint_task_id:
+            try:
+                from agent_ai.core.history_checkpoint import load_checkpoint
+
+                resumed_history = load_checkpoint(
+                    checkpoint_task_id, root=self._aether_root()
+                )
+            except Exception:  # noqa: BLE001 - checkpoint tidak boleh crash
+                resumed_history = None
+
+        if resumed_history is not None:
+            # History dilanjutkan dari checkpoint: system/task message sudah
+            # ada di dalamnya sehingga TIDAK ditambahkan ulang.
+            history = resumed_history
+            # Task isolation: state lifecycle Bible di-reset untuk task ini.
+            self.begin_bible_context_scope()
+        else:
+            history = ConversationHistory()
+            if prompt:
+                history.append_system_message(prompt)
+            environment_context = self._environment_context_message()
+            if environment_context is not None:
+                history.append_system_message(environment_context.content)
+            # Task isolation: state lifecycle Bible di-reset untuk task ini.
+            self.begin_bible_context_scope()
+            brain_context = self._bible_context_message_for_task(task)
+            if brain_context is not None:
+                history.append_system_message(brain_context.content)
+            history.append_user_message(task, parts=user_parts)
 
         tools = self._tool_definitions()
         provider_error = False
@@ -3655,6 +3698,13 @@ class AgentOrchestrator:
                     continue
                 # Hasil tool SELALU dikirim sebagai pesan role "tool".
                 self._record_tool_result(history, payload)
+                # Checkpoint history (Tahap 1 penghematan token): snapshot
+                # riwayat ke disk SETELAH tool call selesai (bukan tiap LLM
+                # call) agar task yang dihentikan di tengah dapat dilanjutkan
+                # tanpa mengulang inspeksi dari nol. Best-effort: kegagalan
+                # menulis checkpoint tidak pernah menggagalkan task dan tidak
+                # mengubah keputusan selesai/berhenti Agent.
+                self._save_history_checkpoint(checkpoint_task_id, history)
                 # Catat step untuk observability/penghitungan max_steps.
                 # Ini bukan keputusan completion: agent tidak pernah dianggap
                 # selesai berdasarkan jumlah step. Satu-satunya guard jumlah
@@ -3807,8 +3857,17 @@ class AgentOrchestrator:
             cleaned_output, parts = payload.output, None
 
         if not parts:
+            # Tool Output Gate (Tahap 1 penghematan token): output tool BESAR
+            # dipangkas di PINTU MASUK history. Output mentah disimpan ke file
+            # cache dan history hanya menerima ringkasan + locator file. Output
+            # kecil dan bukti kegagalan (`FAILED`/`Error`/`Traceback` dari
+            # `run_command`) tetap mentah. Ini murni penyaringan teks SEBELUM
+            # masuk history: tidak mengubah compaction di `core/history.py` dan
+            # tidak mengubah keputusan selesai/berhenti Agent.
             history.append_tool_result(
-                payload.tool_call_id, payload.tool_name, payload.to_content()
+                payload.tool_call_id,
+                payload.tool_name,
+                self._gate_tool_output_text(payload.tool_name, payload.to_content()),
             )
             return
 
@@ -3828,6 +3887,100 @@ class AgentOrchestrator:
                 "parts": len(parts),
             },
         )
+
+    # ------------------------------------------------------------------ #
+    # Artefak per-task (`.aether/`) — helper best-effort
+    # ------------------------------------------------------------------ #
+    def _aether_task_id(self) -> Optional[str]:
+        """task_id untuk artefak per-task (`.aether/...`) — best-effort.
+
+        Sumber: atribut `task_id` (bila pemanggil menyuntikkannya) atau
+        `response_log.task_id` (logger response project-local). Bila tidak ada
+        sama sekali, kembalikan None (pemakai memakai fallback internal).
+        TIDAK pernah melempar.
+        """
+        try:
+            value = getattr(self, "task_id", None)
+            if not value:
+                value = getattr(self.response_log, "task_id", None)
+            return str(value) if value else None
+        except Exception:  # noqa: BLE001 - helper tidak boleh crash
+            return None
+
+    def _aether_root(self) -> Optional[Any]:
+        """Root project target untuk artefak `.aether/` — best-effort.
+
+        Urutan: `project_root` (disuntikkan pemanggil, mis. AgentRuntime) ->
+        atribut root Project Brain. None = root TIDAK diketahui; pemakai
+        (Tool Output Gate / checkpoint history) lalu JATUH ke `Path.cwd()`
+        sebagai root (fail-safe, bukan fail-open) — lihat `_fallback_root` di
+        `tool_output_gate` / `history_checkpoint`.
+        """
+        try:
+            explicit = getattr(self, "project_root", None)
+            if explicit:
+                return explicit
+            return resolve_bible_root(getattr(self, "brain", None))
+        except Exception:  # noqa: BLE001 - helper tidak boleh crash
+            return None
+
+    @staticmethod
+    def _log_gate_failure(tool_name: str, reason: Any, root: Any) -> None:
+        """Fail-LOUD: catat kegagalan Tool Output Gate / checkpoint ke stderr.
+
+        Dulu kegagalan ditelan diam-diam (fail-open tanpa jejak) sehingga
+        penyebab gate tidak aktif sulit dilacak. Satu baris log ini membuat
+        penyebabnya langsung terbaca. TIDAK pernah melempar.
+        """
+        try:
+            import sys
+
+            sys.stderr.write(
+                f"[GATE FAIL] tool={tool_name} reason={reason} root={root}\n"
+            )
+            sys.stderr.flush()
+        except Exception:  # noqa: BLE001 - logging tidak boleh menggagalkan task
+            pass
+
+    def _gate_tool_output_text(self, tool_name: str, content: str) -> str:
+        """Lewatkan hasil tool ke Tool Output Gate (penyaring pintu masuk).
+
+        Output kecil dikembalikan apa adanya; output besar disimpan ke file
+        cache dan diganti ringkasan + locator. Kegagalan apa pun di gate ->
+        `content` mentah DIKEMBALIKAN tetapi TIDAK lagi diam-diam: satu baris
+        `[GATE FAIL]` ditulis ke stderr (fail-loud). TIDAK mengubah keputusan
+        selesai/berhenti Agent.
+        """
+        try:
+            from agent_ai.core.tool_output_gate import gate_tool_output
+
+            gated, _locator = gate_tool_output(
+                tool_name,
+                content,
+                task_id=self._aether_task_id(),
+                root=self._aether_root(),
+            )
+            return gated if isinstance(gated, str) else content
+        except Exception as exc:  # noqa: BLE001 - gate tidak boleh menggagalkan task
+            self._log_gate_failure(tool_name, exc, self._aether_root())
+            return content
+
+    def _save_history_checkpoint(self, task_id: Optional[str], history: Any) -> None:
+        """Simpan snapshot history ke disk setelah tool call selesai.
+
+        Best-effort: kegagalan menulis checkpoint TIDAK boleh menggagalkan
+        task, tetapi TIDAK diam-diam: satu baris `[GATE FAIL]` ditulis ke
+        stderr. Hanya dipanggil setelah tool call selesai (bukan tiap LLM call).
+        """
+        if not task_id:
+            return
+        try:
+            from agent_ai.core.history_checkpoint import save_checkpoint
+
+            save_checkpoint(task_id, history, root=self._aether_root())
+        except Exception as exc:  # noqa: BLE001 - checkpoint tidak boleh crash
+            self._log_gate_failure("history_checkpoint", exc, self._aether_root())
+            return
 
     @staticmethod
     def _vision_content_message(output: Any) -> str:

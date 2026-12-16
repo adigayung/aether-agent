@@ -1099,6 +1099,13 @@ class AgentRuntime:
             # evidence untuk verification nudge existing. Tidak ada evaluator
             # completion baru: nudge tetap memutuskan lewat aturan existing.
             change_evidence=self.change_evidence,
+            # task_id (informasi): HANYA untuk nama artefak per-task di
+            # `.aether/` (cache Tool Output Gate + checkpoint history). Tidak
+            # memengaruhi reasoning/loop/provider.
+            task_id=getattr(self, "_current_task_id", None),
+            # project_root (informasi): HANYA lokasi artefak per-task
+            # (`<project_root>/.aether/...`). Tidak memengaruhi reasoning.
+            project_root=self.project_root,
         )
 
     def _session_environment_context(self) -> Optional[str]:

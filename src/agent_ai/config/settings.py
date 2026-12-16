@@ -172,6 +172,78 @@ def api_retry_failed_sleep() -> float:
 
 
 # ---------------------------------------------------------------------------
+# Tool Output Gate (Tahap 1 penghematan token) — `data/settings.json`
+# ---------------------------------------------------------------------------
+#: Default konfigurasi Tool Output Gate: tool output di atas ambang ini
+#: dipangkas di pintu masuk history (output mentah disimpan ke file cache).
+DEFAULT_TOOL_OUTPUT_GATE_MAX_CHARS = 4000
+DEFAULT_TOOL_OUTPUT_GATE_CACHE_DIR = ".aether/cache/tool_output"
+
+
+@dataclass(frozen=True)
+class ToolOutputGateConfig:
+    """Konfigurasi Tool Output Gate (`data/settings.json` -> `tool_output_gate`).
+
+    Attributes:
+        enabled: ON/OFF gate. Default True (backward compatible: perilaku
+            hemat token aktif; hanya nilai eksplisit `false` yang mematikan).
+        max_chars: ambang panjang output. Output <= max_chars masuk history
+            apa adanya; output > max_chars dipangkas + disimpan ke file cache.
+        cache_dir: directory cache (relatif terhadap root project target).
+    """
+
+    enabled: bool = True
+    max_chars: int = DEFAULT_TOOL_OUTPUT_GATE_MAX_CHARS
+    cache_dir: str = DEFAULT_TOOL_OUTPUT_GATE_CACHE_DIR
+
+
+def tool_output_gate_config() -> ToolOutputGateConfig:
+    """Baca objek `tool_output_gate` dari `data/settings.json` (default AMAN).
+
+    Membaca field `enabled` (bool), `max_chars` (int > 0) dan `cache_dir`
+    (str tidak kosong). Bila file tidak ada / field tidak ada / nilainya tidak
+    valid, field tersebut jatuh ke default aman. Fungsi ini TIDAK pernah
+    melempar: selalu mengembalikan `ToolOutputGateConfig` valid.
+    """
+    default = ToolOutputGateConfig()
+    try:
+        text = SETTINGS_PATH.read_text(encoding="utf-8")
+        raw = json.loads(text).get("tool_output_gate", {})
+    except Exception:  # noqa: BLE001 - default aman bila file korup/absent
+        return default
+    if not isinstance(raw, dict):
+        return default
+
+    enabled = default.enabled
+    max_chars = default.max_chars
+    cache_dir = default.cache_dir
+
+    if "enabled" in raw:
+        value_b = raw["enabled"]
+        if isinstance(value_b, bool):
+            enabled = value_b
+        elif isinstance(value_b, int) and value_b in (0, 1):
+            enabled = bool(value_b)
+        elif isinstance(value_b, str) and value_b.strip():
+            enabled = value_b.strip().lower() not in {"false", "0", "no", "off"}
+
+    if "max_chars" in raw:
+        try:
+            value = int(raw["max_chars"])
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            max_chars = value
+
+    if "cache_dir" in raw:
+        value_s = raw["cache_dir"]
+        if isinstance(value_s, str) and value_s.strip():
+            cache_dir = value_s.strip()
+
+    return ToolOutputGateConfig(enabled=enabled, max_chars=max_chars, cache_dir=cache_dir)
+
+
+# ---------------------------------------------------------------------------
 # Sumber konfigurasi GLOBAL AETHER (`data/settings.json`)
 #
 # `data/settings.json` adalah SATU-SATUNYA sumber konfigurasi global AETHER.

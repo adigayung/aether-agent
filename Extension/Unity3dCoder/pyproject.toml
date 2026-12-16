@@ -1,0 +1,6 @@
+[project]
+name = "unity3d-coder"
+version = "0.1.0"
+description = "Unity project intelligence and safe editing extension for AETHER"
+requires-python = ">=3.10"
+dependencies = []

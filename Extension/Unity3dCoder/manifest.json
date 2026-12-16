@@ -1,0 +1,7 @@
+{
+  "id": "unity3d.coder",
+  "name": "Unity3dCoder",
+  "version": "0.1.0",
+  "description": "Unity project intelligence and safe editing extension for AETHER",
+  "api_version": "1"
+}
