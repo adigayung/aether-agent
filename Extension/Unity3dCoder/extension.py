@@ -276,6 +276,62 @@ class Unity3dCoderExtension(Extension):
                 ]
         except Exception:
             pass
+        # Tool ke-13 (write): ``scene_set_parent`` — additive, 12 tool lama utuh.
+        try:
+            set_parent_builder = getattr(module, "build_scene_set_parent_tool", None)
+            if callable(set_parent_builder):
+                tools = list(tools) + [
+                    set_parent_builder(self.get_service(context), root=root)
+                ]
+        except Exception:
+            pass
+        # Tool ke-14 (write): ``scene_set_tag`` — additive.
+        try:
+            set_tag_builder = getattr(module, "build_scene_set_tag_tool", None)
+            if callable(set_tag_builder):
+                tools = list(tools) + [
+                    set_tag_builder(self.get_service(context), root=root)
+                ]
+        except Exception:
+            pass
+        # Tool ke-15 (write): ``scene_add_component`` — additive.
+        try:
+            add_component_builder = getattr(module, "build_scene_add_component_tool", None)
+            if callable(add_component_builder):
+                tools = list(tools) + [
+                    add_component_builder(self.get_service(context), root=root)
+                ]
+        except Exception:
+            pass
+        # Tool ke-16 (write): ``prefab_set_field`` — additive.
+        try:
+            prefab_field_builder = getattr(module, "build_prefab_set_field_tool", None)
+            if callable(prefab_field_builder):
+                tools = list(tools) + [
+                    prefab_field_builder(self.get_service(context), root=root)
+                ]
+        except Exception:
+            pass
+        # Tool ke-17..ke-24 (write) — additive, satu builder per tool; 16 tool
+        # lama tetap utuh karena tiap builder didaftarkan terpisah.
+        for builder_name in (
+            "build_asset_import_tool",
+            "build_prefab_create_from_fbx_tool",
+            "build_prefab_instantiate_tool",
+            "build_material_assign_tool",
+            "build_audio_set_clip_tool",
+            "build_animator_assign_tool",
+            "build_navmesh_bake_tool",
+            "build_particle_set_tool",
+        ):
+            try:
+                extra_builder = getattr(module, builder_name, None)
+                if callable(extra_builder):
+                    tools = list(tools) + [
+                        extra_builder(self.get_service(context), root=root)
+                    ]
+            except Exception:
+                pass
         registered: List[Any] = []
         for tool in tools:
             try:
