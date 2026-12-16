@@ -174,6 +174,9 @@ activity = useAgentActivity({
   bumpQueueRefresh,
   refreshTaskHistory: () => taskData.refreshTaskHistory(),
   clearReport: () => taskLifecycle && taskLifecycle.clearReport(),
+  // Activity + Report task terakhir dimuat ulang dari persistent log saat task
+  // terminal -> Workbench TIDAK kosong setelah task selesai.
+  reloadLastTask: (taskId) => taskLifecycle && taskLifecycle.reloadLastTaskLog(taskId),
   getCopyMeta: () => ({
     taskId: task.id,
     status: task.status,
@@ -844,6 +847,11 @@ const { editorOpen, editorFile, openFileInEditor, closeCodeEditor, onEditorError
           <QueuePanel
             class="wb-queue"
             :project-id="selectedProjectId || null"
+            :last-task="
+              task.id && ['completed', 'failed', 'cancelled'].includes(task.status)
+                ? { task_id: task.id, task: task.text, status: task.status, execution_mode: task.executionMode }
+                : null
+            "
             :default-collapsed="true"
             :refresh-key="queueRefresh"
             @stop-task="stopQueueTask"

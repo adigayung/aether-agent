@@ -54,7 +54,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, avoids runtime import
 NAMESPACE = "unity3d.coder."
 
 #: Directory names a Unity project must never be edited in (cache / temp / output).
-_FORBIDDEN_DIR_PARTS = frozenset({"library", "temp", "build"})
+_FORBIDDEN_DIR_PARTS = frozenset({"library", "temp", "build", "obj"})
 #: Generated solution/project files — never edited by the extension.
 _FORBIDDEN_SUFFIXES = (".csproj", ".sln")
 #: Editor version stamp — only touched when the USER explicitly asks for it.
@@ -248,9 +248,11 @@ class MetaCheckTool(_UnityTool):
 class SafeEditTool(_UnityTool):
     name = NAMESPACE + "safe_edit"
     description = (
-        "Guarded edit of a Unity project file. REFUSES Library/, Temp/, Build/, *.csproj, "
-        "*.sln and ProjectSettings/ProjectVersion.txt. Skeleton: does not write anything and "
-        "returns not_implemented for allowed targets."
+        "Guarded literal edit of a Unity .cs file inside Assets/. Replaces old_text "
+        "(must occur exactly once) with new_text. REFUSES Library/, Temp/, Build/, Obj/, "
+        "*.csproj, *.sln, ProjectSettings/ProjectVersion.txt, non-.cs files and anything "
+        "outside Assets/. Dangerous APIs (System.IO, Process, Application.Quit, "
+        "EditorApplication) are rejected. Never creates or deletes a file."
     )
     action_class = ActionClass.WORKSPACE_WRITE
     approval_mode = PolicyMode.REQUIRE_APPROVAL
@@ -259,14 +261,22 @@ class SafeEditTool(_UnityTool):
         "properties": {
             "file_path": {
                 "type": "string",
-                "description": "Path of the file the edit should be applied to (inside Assets/ normally).",
+                "description": "Path of the .cs file to edit (must live inside Assets/).",
             },
             "edit_instruction": {
                 "type": "string",
                 "description": "What the edit should do (natural-language instruction).",
             },
+            "old_text": {
+                "type": "string",
+                "description": "Exact text to replace; must occur exactly once in the file.",
+            },
+            "new_text": {
+                "type": "string",
+                "description": "Replacement text.",
+            },
         },
-        "required": ["file_path", "edit_instruction"],
+        "required": ["file_path", "edit_instruction", "old_text", "new_text"],
     }
 
     @staticmethod
@@ -296,6 +306,15 @@ class SafeEditTool(_UnityTool):
                 "ProjectSettings/ProjectVersion.txt tidak boleh diedit "
                 "kecuali user meminta secara eksplisit."
             )
+        if not name_lower.endswith(".cs"):
+            return (
+                f"'{target.name}' bukan file .cs — safe_edit hanya mengedit file .cs."
+            )
+        if "assets" not in parts:
+            return (
+                "Hanya file .cs di dalam Assets/ yang boleh diedit; "
+                f"'{target.name}' berada di luar Assets/."
+            )
         return ""
 
     def execute(self, **arguments: Any) -> Any:
@@ -303,6 +322,8 @@ class SafeEditTool(_UnityTool):
             arguments.get("file_path"), tool=self.name, argument="file_path"
         )
         instruction = arguments.get("edit_instruction")
+        old_text = arguments.get("old_text")
+        new_text = arguments.get("new_text")
         reason = self._forbidden_reason(target)
         if reason:
             return {
@@ -311,7 +332,12 @@ class SafeEditTool(_UnityTool):
                 "file_path": str(target),
                 "reason": reason,
             }
-        return self._service.safe_edit(str(target), str(instruction or ""))
+        return self._service.safe_edit(
+            str(target),
+            str(instruction or ""),
+            old_text if isinstance(old_text, str) else "",
+            new_text if isinstance(new_text, str) else "",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -320,8 +346,9 @@ class SafeEditTool(_UnityTool):
 class CompileCheckTool(_UnityTool):
     name = NAMESPACE + "compile_check"
     description = (
-        "Run a Unity compile check for a project. Requires approval (it launches the Unity "
-        "Editor). Skeleton: does NOT start Unity and returns not_implemented."
+        "Run a guarded Unity compile check (batchmode + quit + nologo, log only in a temp "
+        "folder, never writes into the project). Requires approval because it launches the "
+        "Unity Editor. Returns compiled/errors/log_path."
     )
     action_class = ActionClass.COMMAND_EXECUTION
     approval_mode = PolicyMode.REQUIRE_APPROVAL
@@ -360,9 +387,12 @@ class CompileCheckTool(_UnityTool):
 class EditorDumpTool(_UnityTool):
     name = NAMESPACE + "editor_dump"
     description = (
-        "Dump structured data from the Unity Editor for a project. Requires approval (creates "
-        "an editor script and runs Unity). Skeleton: writes no C# file, does NOT start Unity "
-        "and returns not_implemented."
+        "Dump structured data from the Unity Editor: 'scene' / 'hierarchy' return the "
+        "GameObjects of a scene with their components, 'log' returns the tail of the last "
+        "Editor.log. Requires approval because scene/hierarchy drops a temporary "
+        "Assets/Editor/AetherTools.cs script, runs Unity with -batchmode -quit -nologo "
+        "-logFile and removes the script again afterwards. Output is truncated (max 50 "
+        "GameObjects, 100 log lines, 20 errors)."
     )
     action_class = ActionClass.COMMAND_EXECUTION
     approval_mode = PolicyMode.REQUIRE_APPROVAL
@@ -375,7 +405,15 @@ class EditorDumpTool(_UnityTool):
             },
             "dump_type": {
                 "type": "string",
-                "description": "What to dump (e.g. scene, prefab, assets, settings).",
+                "description": "What to dump: 'scene', 'hierarchy' or 'log'.",
+            },
+            "editor_path": {
+                "type": "string",
+                "description": "Optional Unity Editor executable path (defaults to the extension config).",
+            },
+            "scene_path": {
+                "type": "string",
+                "description": "Optional .unity scene (scene/hierarchy dumps only; defaults to the active scene).",
             },
         },
         "required": ["project_root", "dump_type"],
@@ -390,7 +428,20 @@ class EditorDumpTool(_UnityTool):
             raise ToolValidationError(
                 f"Tool '{self.name}' membutuhkan argumen 'dump_type' berupa string yang tidak kosong."
             )
-        return self._service.editor_dump(str(root), dump_type.strip())
+        editor_path = arguments.get("editor_path")
+        if editor_path is not None and str(editor_path).strip():
+            # Editor path is outside the workspace: string validation only.
+            editor_path = str(editor_path).strip()
+        else:
+            editor_path = None
+        scene_path = arguments.get("scene_path")
+        if scene_path is not None and str(scene_path).strip():
+            scene_path = str(scene_path).strip()
+        else:
+            scene_path = None
+        return self._service.editor_dump(
+            str(root), dump_type.strip(), editor_path, scene_path
+        )
 
 
 #: Ordered list of tool classes exposed by this extension (4 read tools

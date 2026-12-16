@@ -37,6 +37,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -113,12 +115,113 @@ _NON_METHOD_WORDS = frozenset(
     }
 )
 
+#: ``safe_edit`` — patterns that must never be introduced by an edit.
+EDIT_DANGEROUS_PATTERNS: Tuple[str, ...] = (
+    "using System.IO",
+    "File.",
+    "Directory.",
+    "Process.",
+    "Application.Quit",
+    "EditorApplication",
+)
+#: ``safe_edit`` — how many lines of context the preview returns.
+EDIT_PREVIEW_LINES = 20
+
 #: ``guid: <hex>`` line of a Unity ``.meta`` file.
 _META_GUID_RE = re.compile(r"^\s*guid:\s*([0-9a-fA-F]*)\s*$", re.MULTILINE)
 #: ``m_EditorVersion: 6000.0.23f1`` line of ProjectSettings/ProjectVersion.txt.
 _EDITOR_VERSION_RE = re.compile(
     r"^\s*m_EditorVersion:\s*(\S+)\s*$", re.MULTILINE
 )
+
+
+#: Temporary C# editor script dropped into ``Assets/Editor/`` by ``editor_dump``
+#: (it is deleted again once Unity exits).
+_EDITOR_DUMP_SCRIPT = r"""using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+public static class AetherTools
+{
+    private const string OutputPath = @"__AETHER_OUTPUT__";
+    private const string ScenePath = @"__AETHER_SCENE__";
+    private const string DumpKind = "__AETHER_KIND__";
+    private const int MaxItems = 500;
+
+    public static void Dump()
+    {
+        try
+        {
+            Scene scene = LoadScene();
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"scene\":\"").Append(Escape(scene.name)).Append("\",\"kind\":\"")
+              .Append(Escape(DumpKind)).Append("\",\"items\":[");
+            int count = 0;
+            bool maxReached = false;
+            foreach (GameObject rootObject in scene.GetRootGameObjects())
+            {
+                if (maxReached) break;
+                foreach (Transform t in rootObject.GetComponentsInChildren<Transform>(true))
+                {
+                    if (count >= MaxItems) { maxReached = true; break; }
+                    if (count > 0) sb.Append(',');
+                    sb.Append("{\"name\":\"").Append(Escape(t.gameObject.name))
+                      .Append("\",\"path\":\"").Append(Escape(TransformPath(t)))
+                      .Append("\",\"components\":[");
+                    Component[] comps = t.gameObject.GetComponents<Component>();
+                    for (int i = 0; i < comps.Length; i++)
+                    {
+                        if (i > 0) sb.Append(',');
+                        string cname = comps[i] == null ? "MissingScript" : comps[i].GetType().Name;
+                        sb.Append('"').Append(Escape(cname)).Append('"');
+                    }
+                    sb.Append("]}");
+                    count++;
+                }
+            }
+            sb.Append("]}");
+            File.WriteAllText(OutputPath, sb.ToString(), new UTF8Encoding(false));
+        }
+        catch (System.Exception ex)
+        {
+            File.WriteAllText(OutputPath, "{\"error\":\"" + Escape(ex.Message) + "\"}");
+        }
+        Debug.Log("AetherTools.Dump finished.");
+    }
+
+    private static Scene LoadScene()
+    {
+        if (!string.IsNullOrEmpty(ScenePath))
+        {
+            return EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+        }
+        return SceneManager.GetActiveScene();
+    }
+
+    private static string TransformPath(Transform t)
+    {
+        string path = t.gameObject.name;
+        Transform parent = t.parent;
+        while (parent != null)
+        {
+            path = parent.gameObject.name + "/" + path;
+            parent = parent.parent;
+        }
+        return path;
+    }
+
+    private static string Escape(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return "";
+        return value.Replace("\\", "\\\\").Replace("\"", "\\\"")
+                    .Replace("\n", "\\n").Replace("\r", "\\r");
+    }
+}
+"""
 
 
 class _UnityScanError(Exception):
@@ -181,6 +284,17 @@ def _read_text(path: Path, limit: int = 8_000_000) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def _edit_preview(text: str, needle: str, limit: int = EDIT_PREVIEW_LINES) -> str:
+    """Return at most ``limit`` lines of ``text`` around the first ``needle``."""
+    index = text.find(needle) if needle else -1
+    lines = text.splitlines()
+    if index < 0:
+        return "\n".join(lines[:limit])
+    line_no = text.count("\n", 0, index)
+    start = max(0, line_no - limit // 2)
+    return "\n".join(lines[start:start + limit])
+
+
 def _script_base(target: Path) -> Path:
     """Base folder used to render ``script_scan`` paths.
 
@@ -237,19 +351,37 @@ class Unity3dCoderService:
         compile_timeout: compile-check timeout in seconds (config).
     """
 
-    #: Operations implemented in this version (READ ONLY).
+    #: Operations implemented in this version (all 7 tools).
     IMPLEMENTED_METHODS: Tuple[str, ...] = (
         "project_scan",
         "scene_parse",
         "script_scan",
         "meta_check",
-    )
-    #: Operations that are still skeleton placeholders.
-    SKELETON_METHODS: Tuple[str, ...] = (
         "safe_edit",
         "compile_check",
         "editor_dump",
     )
+    #: Operations that are still skeleton placeholders (none left).
+    SKELETON_METHODS: Tuple[str, ...] = ()
+
+    #: ``editor_dump`` — accepted ``dump_type`` values.
+    EDITOR_DUMP_TYPES: Tuple[str, ...] = ("scene", "hierarchy", "log")
+    #: ``editor_dump`` — truncation limits (a full dump is never returned).
+    EDITOR_DUMP_MAX_ITEMS = 50
+    EDITOR_DUMP_MAX_LOG_LINES = 100
+    EDITOR_DUMP_MAX_ERRORS = 20
+    #: Unity ``-executeMethod`` entry point of the temporary editor script.
+    EDITOR_DUMP_EXECUTE_METHOD = "AetherTools.Dump"
+    #: Temporary C# editor script dropped into the project (deleted afterwards).
+    EDITOR_DUMP_SCRIPT_PARTS: Tuple[str, ...] = ("Assets", "Editor", "AetherTools.cs")
+
+    #: Unity ``-executeMethod`` used by the compile check (read-only request,
+    #: it never writes a file into the Unity project).
+    COMPILE_EXECUTE_METHOD = (
+        "UnityEditor.Compilation.CompilationPipeline.RequestScriptCompilation"
+    )
+    #: Maximum number of compile errors returned to the Agent.
+    COMPILE_MAX_ERRORS = 20
 
     def __init__(
         self,
@@ -258,12 +390,14 @@ class Unity3dCoderService:
         editor_path: str = "",
         compile_check_enabled: bool = True,
         compile_timeout: int = 300,
+        editor_dump_enabled: bool = True,
         **kwargs: Any,
     ) -> None:
         self._storage = storage
         self._extension_id = extension_id or "unity3d.coder"
         self._editor_path = str(editor_path or "")
         self._compile_check_enabled = bool(compile_check_enabled)
+        self._editor_dump_enabled = bool(editor_dump_enabled)
         try:
             self._compile_timeout = int(compile_timeout)
         except (TypeError, ValueError):
@@ -291,6 +425,10 @@ class Unity3dCoderService:
         return self._compile_timeout
 
     @property
+    def editor_dump_enabled(self) -> bool:
+        return self._editor_dump_enabled
+
+    @property
     def is_shutdown(self) -> bool:
         return self._shutdown
 
@@ -301,7 +439,8 @@ class Unity3dCoderService:
             "editor_path": self._editor_path,
             "compile_check_enabled": self._compile_check_enabled,
             "compile_timeout": self._compile_timeout,
-            "status": "partial",
+            "editor_dump_enabled": self._editor_dump_enabled,
+            "status": "complete",
             "implemented_tools": list(self.IMPLEMENTED_METHODS),
             "skeleton_tools": list(self.SKELETON_METHODS),
             "shutdown": self._shutdown,
@@ -948,29 +1087,625 @@ class Unity3dCoderService:
         payload.update(context)
         return payload
 
-    def safe_edit(self, file_path: str, edit_instruction: str) -> Dict[str, Any]:
-        """[placeholder] guarded edit. The skeleton edits nothing."""
-        return self._not_implemented(
-            "safe_edit",
-            file_path=file_path,
-            edit_instruction=edit_instruction,
-        )
+    def safe_edit(
+        self,
+        file_path: str,
+        edit_instruction: str = "",
+        old_text: str = "",
+        new_text: str = "",
+    ) -> Dict[str, Any]:
+        """Guarded literal text replacement in a ``.cs`` file under ``Assets/``.
+
+        The edit is a single exact replacement: ``old_text`` must occur exactly
+        once. Nothing is created, nothing is deleted, and the old content is
+        kept in memory so a failed write / failed verification restores it.
+        """
+        try:
+            return self._safe_edit(file_path, old_text, new_text)
+        except _UnityScanError as exc:
+            return self._error("safe_edit", str(exc))
+        except Exception as exc:  # pragma: no cover - defensive
+            return self._error("safe_edit", f"safe_edit gagal: {exc}")
+
+    def _safe_edit(self, file_path: Any, old_text: Any, new_text: Any) -> Dict[str, Any]:
+        raw_path = "" if file_path is None else str(file_path).strip()
+        if not raw_path:
+            raise _UnityScanError("Path 'file_path' wajib diisi dan tidak boleh kosong.")
+        target = Path(raw_path)
+        if target.suffix.lower() != ".cs":
+            raise _UnityScanError(
+                f"File '{target.name}' bukan file .cs — safe_edit hanya mengedit .cs."
+            )
+        if target.is_symlink():
+            raise _UnityScanError("Target adalah symlink — symlink escape ditolak.")
+        try:
+            resolved = target.resolve()
+        except Exception as exc:
+            raise _UnityScanError(f"Path tidak bisa di-resolve: {exc}")
+        if target.is_absolute() and os.path.normcase(str(resolved)) != os.path.normcase(str(target)):
+            raise _UnityScanError("Path melewati symlink/junction — ditolak.")
+
+        assets_dir: Optional[Path] = None
+        for candidate in resolved.parents:
+            if candidate.name.lower() == "assets":
+                assets_dir = candidate
+                break
+        if assets_dir is None:
+            raise _UnityScanError(
+                f"'{resolved.name}' berada di luar Assets/ — hanya file .cs di dalam "
+                "Assets/ yang boleh diedit."
+            )
+        inner_parts = [part.lower() for part in resolved.relative_to(assets_dir).parts[:-1]]
+        for part in inner_parts:
+            if part in SKIP_DIR_NAMES:
+                raise _UnityScanError(
+                    f"'{part}/' adalah cache/temp/output Unity — tidak boleh diedit."
+                )
+        if not resolved.is_file():
+            raise _UnityScanError(
+                f"File 'file_path' tidak ditemukan: {raw_path} "
+                "(safe_edit tidak membuat file baru)."
+            )
+
+        old = "" if old_text is None else str(old_text)
+        new = "" if new_text is None else str(new_text)
+        if not old:
+            raise _UnityScanError("old_text wajib diisi (teks persis yang mau diganti).")
+        for pattern in EDIT_DANGEROUS_PATTERNS:
+            if pattern in old or pattern in new:
+                raise _UnityScanError(
+                    f"Edit ditolak: pola berbahaya '{pattern}' tidak boleh ada di "
+                    "old_text / new_text."
+                )
+
+        try:
+            original = resolved.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _UnityScanError(f"File bukan teks UTF-8 yang valid: {exc}")
+        except OSError as exc:
+            raise _UnityScanError(f"File tidak bisa dibaca: {exc}")
+
+        occurrences = original.count(old)
+        if occurrences == 0:
+            raise _UnityScanError("old_text tidak ditemukan di file (harus persis sama).")
+        if occurrences > 1:
+            raise _UnityScanError(
+                f"old_text tidak unik: ditemukan {occurrences}x di file."
+            )
+
+        updated = original.replace(old, new, 1)
+        try:
+            resolved.write_bytes(updated.encode("utf-8"))
+        except Exception as exc:
+            try:
+                resolved.write_bytes(original.encode("utf-8"))
+            except Exception:  # pragma: no cover - restore best effort
+                pass
+            raise _UnityScanError(f"Gagal menulis file: {exc} (isi lama dikembalikan).")
+
+        try:
+            fresh = resolved.read_bytes().decode("utf-8")
+        except Exception as exc:
+            try:
+                resolved.write_bytes(original.encode("utf-8"))
+            except Exception:  # pragma: no cover - restore best effort
+                pass
+            raise _UnityScanError(
+                f"Verifikasi gagal membaca ulang file: {exc} (isi lama dikembalikan)."
+            )
+        if new not in fresh or old in fresh:
+            try:
+                resolved.write_bytes(original.encode("utf-8"))
+            except Exception:  # pragma: no cover - restore best effort
+                pass
+            raise _UnityScanError(
+                "Verifikasi gagal: setelah ditulis, new_text tidak ada atau old_text "
+                "masih ada (isi lama dikembalikan)."
+            )
+
+        return {
+            "status": "ok",
+            "tool": NAMESPACE + "safe_edit",
+            "path": _rel_posix(resolved, assets_dir.parent),
+            "replaced": 1,
+            "preview": _edit_preview(fresh, new),
+        }
 
     def compile_check(self, project_root: str, editor_path: Optional[str] = None) -> Dict[str, Any]:
-        """[placeholder] Unity compile check. Never starts the Unity Editor here."""
-        return self._not_implemented(
-            "compile_check",
-            project_root=project_root,
-            editor_path=editor_path or self._editor_path,
+        """Run a guarded, batch-mode Unity compile check (never raises)."""
+        try:
+            return self._compile_check(project_root, editor_path)
+        except _UnityScanError as exc:
+            return self._error("compile_check", str(exc), project_root=str(project_root))
+        except Exception as exc:  # noqa: BLE001 - never crash the Agent
+            return self._error(
+                "compile_check",
+                f"Gagal menjalankan compile check: {type(exc).__name__}: {exc}",
+                project_root=str(project_root),
+            )
+
+    # -----------------------------------------------------------------
+    # compile_check helpers
+    # -----------------------------------------------------------------
+    @staticmethod
+    def _kill_process(process: Any) -> None:
+        """Kill a Unity process that overran the timeout (best effort)."""
+        try:
+            process.kill()
+        except Exception:  # pragma: no cover - best effort
+            pass
+        try:
+            process.wait(timeout=10)
+        except Exception:  # pragma: no cover - best effort
+            pass
+
+    @staticmethod
+    def _error_location(line: str) -> Tuple[str, str]:
+        """Extract ``(source_file, line_number)`` from a Unity log line."""
+        match = re.match(
+            r"^\s*(?P<file>(?:[A-Za-z]:)?[^:(]+?\.\w+)\((?P<num>\d+)(?:,\s*\d+)?\)\s*:", line
+        )
+        if not match:
+            return ("", "")
+        return (match.group("file").strip(), match.group("num"))
+
+    @classmethod
+    def _parse_compile_errors(cls, log_path: Path) -> List[Dict[str, str]]:
+        """Collect up to ``COMPILE_MAX_ERRORS`` error lines from the tmp log."""
+        errors: List[Dict[str, str]] = []
+        try:
+            raw = log_path.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            return errors
+        seen = set()
+        for line in raw.splitlines():
+            text = line.strip()
+            if not text:
+                continue
+            lowered = text.lower()
+            if "error" not in lowered and "failed" not in lowered:
+                continue
+            # Benign lines of a successful compile (Unity prints "0 errors").
+            if "no error" in lowered or "0 error" in lowered or "errors: 0" in lowered:
+                continue
+            if text in seen:
+                continue
+            seen.add(text)
+            source_file, line_no = cls._error_location(text)
+            errors.append(
+                {
+                    "line": text[:200],
+                    "file": source_file,
+                    "line_number": line_no,
+                }
+            )
+            if len(errors) >= cls.COMPILE_MAX_ERRORS:
+                break
+        return errors
+
+    def _compile_check(
+        self, project_root: Any, editor_path: Optional[str]
+    ) -> Dict[str, Any]:
+        tool = NAMESPACE + "compile_check"
+        if not self._compile_check_enabled:
+            return {
+                "status": "skipped",
+                "tool": tool,
+                "reason": (
+                    "compile_check dinonaktifkan lewat config "
+                    "(compile_check_enabled = False); Unity tidak dijalankan."
+                ),
+                "compiled": False,
+                "errors": [],
+            }
+
+        root = self._require_dir(project_root, "project_root")
+
+        raw_editor = editor_path if (editor_path or "").strip() else self._editor_path
+        editor = str(raw_editor or "").strip()
+        if not editor:
+            raise _UnityScanError(
+                "editor_path belum di-set: isi argumen editor_path atau config "
+                "editor_path; Unity tidak dijalankan."
+            )
+        editor_file = Path(editor)
+        if not editor_file.is_file():
+            raise _UnityScanError(f"editor_path tidak ditemukan: {editor}")
+
+        # Log file lives in a private temp folder — NEVER inside the Unity
+        # project (no Assets/, no ProjectSettings/, no Library/).
+        log_dir = Path(tempfile.mkdtemp(prefix="unity3d_coder_compile_"))
+        log_path = log_dir / "compile_check.log"
+
+        command = [
+            str(editor_file),
+            "-batchmode",
+            "-quit",
+            "-nologo",
+            "-projectPath",
+            str(root),
+            "-executeMethod",
+            self.COMPILE_EXECUTE_METHOD,
+            "-logFile",
+            str(log_path),
+        ]
+
+        timeout = self._compile_timeout if self._compile_timeout > 0 else 300
+        try:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+            )
+        except Exception as exc:  # noqa: BLE001 - reported, never raised
+            raise _UnityScanError(
+                f"Gagal menjalankan Unity Editor: {type(exc).__name__}: {exc}"
+            )
+
+        exit_code: Optional[int] = None
+        try:
+            exit_code = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._kill_process(process)
+            return {
+                "status": "timeout",
+                "tool": tool,
+                "reason": (
+                    f"Compile check timeout setelah {timeout} detik; proses Unity "
+                    "di-kill. Log: " + str(log_path)
+                ),
+                "compiled": False,
+                "errors": [],
+                "timeout": timeout,
+                "log_path": str(log_path),
+            }
+
+        errors = self._parse_compile_errors(log_path)
+        return {
+            "status": "ok",
+            "tool": tool,
+            "compiled": not errors,
+            "errors": errors,
+            "error_count": len(errors),
+            "exit_code": exit_code,
+            "log_path": str(log_path),
+        }
+
+    # =================================================================
+    # 7. editor_dump
+    # =================================================================
+    def editor_dump(
+        self,
+        project_root: str,
+        dump_type: str = "",
+        editor_path: Optional[str] = None,
+        scene_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Dump structured data from the Unity Editor (scene / hierarchy / log).
+
+        ``log`` only reads the last ``Editor.log`` (Unity is never launched).
+        ``scene`` / ``hierarchy`` drop a temporary ``Assets/Editor/AetherTools.cs``
+        script, run Unity with ``-batchmode -quit -nologo -logFile`` and remove
+        the script (and the ``Assets/Editor`` folder if it was created here)
+        again once Unity exits. Never raises.
+        """
+        try:
+            return self._editor_dump(project_root, dump_type, editor_path, scene_path)
+        except _UnityScanError as exc:
+            return self._error(
+                "editor_dump",
+                str(exc),
+                project_root=str(project_root),
+                dump_type="" if dump_type is None else str(dump_type),
+            )
+        except Exception as exc:  # noqa: BLE001 - never crash the Agent
+            return self._error(
+                "editor_dump",
+                f"Gagal menjalankan editor dump: {type(exc).__name__}: {exc}",
+                project_root=str(project_root),
+            )
+
+    # -----------------------------------------------------------------
+    # editor_dump helpers
+    # -----------------------------------------------------------------
+    def _editor_dump(
+        self,
+        project_root: Any,
+        dump_type: Any,
+        editor_path: Optional[str],
+        scene_path: Optional[str],
+    ) -> Dict[str, Any]:
+        tool = NAMESPACE + "editor_dump"
+        kind = "" if dump_type is None else str(dump_type).strip().lower()
+
+        if not self._editor_dump_enabled:
+            return {
+                "status": "skipped",
+                "tool": tool,
+                "dump_type": kind,
+                "reason": (
+                    "editor_dump dinonaktifkan lewat config "
+                    "(editor_dump_enabled = False); Unity tidak dijalankan."
+                ),
+                "items": [],
+            }
+
+        if kind not in self.EDITOR_DUMP_TYPES:
+            raise _UnityScanError(
+                f"dump_type tidak dikenal: {kind!r}. Pilihan yang didukung: "
+                + ", ".join(self.EDITOR_DUMP_TYPES)
+                + "."
+            )
+
+        root = self._require_dir(project_root, "project_root")
+        if kind == "log":
+            return self._editor_dump_log(tool, root)
+        return self._editor_dump_scene(tool, root, kind, editor_path, scene_path)
+
+    @staticmethod
+    def _editor_log_candidates(root: Path) -> List[Path]:
+        """Locations the last ``Editor.log`` may live in (project first)."""
+        candidates: List[Path] = [root / "Logs" / "Editor.log"]
+        local_appdata = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_appdata:
+            candidates.append(Path(local_appdata) / "Unity" / "Editor" / "Editor.log")
+        return candidates
+
+    @classmethod
+    def _editor_log_errors(cls, lines: List[str]) -> List[str]:
+        """Up to ``EDITOR_DUMP_MAX_ERRORS`` error / exception lines."""
+        found: List[str] = []
+        for line in lines:
+            text = line.strip()
+            if not text:
+                continue
+            lowered = text.lower()
+            if "error" not in lowered and "exception" not in lowered:
+                continue
+            if "no error" in lowered or "0 error" in lowered or "errors: 0" in lowered:
+                continue
+            found.append(text[:200])
+            if len(found) >= cls.EDITOR_DUMP_MAX_ERRORS:
+                break
+        return found
+
+    def _editor_dump_log(self, tool: str, root: Path) -> Dict[str, Any]:
+        candidates = self._editor_log_candidates(root)
+        log_path: Optional[Path] = None
+        for candidate in candidates:
+            if candidate.is_file():
+                log_path = candidate
+                break
+        if log_path is None:
+            raise _UnityScanError(
+                "Editor.log tidak ditemukan; dicari di: "
+                + ", ".join(str(path) for path in candidates)
+                + "."
+            )
+        try:
+            raw = log_path.read_text(encoding="utf-8", errors="replace")
+        except Exception as exc:  # noqa: BLE001 - reported, never raised
+            raise _UnityScanError(
+                f"Editor.log tidak bisa dibaca: {type(exc).__name__}: {exc}"
+            )
+        lines = raw.splitlines()
+        tail = lines[-self.EDITOR_DUMP_MAX_LOG_LINES :]
+        errors = self._editor_log_errors(lines)
+        return {
+            "status": "ok",
+            "tool": tool,
+            "dump_type": "log",
+            "lines": tail,
+            "line_count": len(lines),
+            "truncated": len(tail) < len(lines),
+            "errors": errors,
+            "error_count": len(errors),
+            "log_path": str(log_path),
+            "unity_launched": False,
+        }
+
+    def _editor_dump_script(self, dump_path: Path, scene_file: str, kind: str) -> str:
+        """The temporary ``AetherTools.cs`` content for this dump request."""
+        output = str(dump_path).replace('"', '""')
+        scene = scene_file.replace('"', '""')
+        return (
+            _EDITOR_DUMP_SCRIPT.replace("__AETHER_OUTPUT__", output)
+            .replace("__AETHER_SCENE__", scene)
+            .replace("__AETHER_KIND__", kind)
         )
 
-    def editor_dump(self, project_root: str, dump_type: str) -> Dict[str, Any]:
-        """[placeholder] Editor dump. Never writes an editor script / runs Unity here."""
-        return self._not_implemented(
-            "editor_dump",
-            project_root=project_root,
-            dump_type=dump_type,
-        )
+    @staticmethod
+    def _cleanup_editor_script(
+        script_path: Path, meta_path: Path, editor_dir: Path, created_dir: bool
+    ) -> None:
+        """Remove ``AetherTools.cs`` (+ ``.meta``) and a folder created by us."""
+        for path in (script_path, meta_path):
+            try:
+                if path.is_file():
+                    path.unlink()
+            except Exception:  # pragma: no cover - best effort
+                pass
+        if not created_dir:
+            return
+        dir_meta = editor_dir.with_name(editor_dir.name + ".meta")
+        try:
+            if dir_meta.is_file():
+                dir_meta.unlink()
+        except Exception:  # pragma: no cover - best effort
+            pass
+        try:
+            if editor_dir.is_dir() and not any(editor_dir.iterdir()):
+                editor_dir.rmdir()
+        except Exception:  # pragma: no cover - best effort
+            pass
+
+    def _editor_dump_scene(
+        self,
+        tool: str,
+        root: Path,
+        kind: str,
+        editor_path: Optional[str],
+        scene_path: Optional[str],
+    ) -> Dict[str, Any]:
+        raw_editor = editor_path if (editor_path or "").strip() else self._editor_path
+        editor = str(raw_editor or "").strip()
+        if not editor:
+            raise _UnityScanError(
+                "editor_path belum di-set: isi argumen editor_path atau config "
+                "editor_path; Unity tidak dijalankan."
+            )
+        editor_file = Path(editor)
+        if not editor_file.is_file():
+            raise _UnityScanError(f"editor_path tidak ditemukan: {editor}")
+
+        scene_file = ""
+        raw_scene = "" if scene_path is None else str(scene_path).strip()
+        if raw_scene:
+            candidate = Path(raw_scene)
+            if not candidate.is_absolute():
+                candidate = root / candidate
+            if not candidate.is_file():
+                raise _UnityScanError(f"scene_path tidak ditemukan: {raw_scene}")
+            scene_file = str(candidate)
+
+        editor_dir = root.joinpath(*self.EDITOR_DUMP_SCRIPT_PARTS[:-1])
+        script_path = root.joinpath(*self.EDITOR_DUMP_SCRIPT_PARTS)
+        meta_path = script_path.with_name(script_path.name + ".meta")
+        created_dir = not editor_dir.exists()
+
+        # Dump JSON + Unity log live in a private temp folder — never inside
+        # the Unity project (the only project write is the temporary script).
+        dump_dir = Path(tempfile.mkdtemp(prefix="unity3d_coder_dump_"))
+        dump_path = dump_dir / "editor_dump.json"
+        log_path = dump_dir / "editor_dump.log"
+
+        command = [
+            str(editor_file),
+            "-batchmode",
+            "-quit",
+            "-nologo",
+            "-projectPath",
+            str(root),
+            "-executeMethod",
+            self.EDITOR_DUMP_EXECUTE_METHOD,
+            "-logFile",
+            str(log_path),
+        ]
+
+        timeout = self._compile_timeout if self._compile_timeout > 0 else 300
+
+        wrote_script = False
+        try:
+            try:
+                editor_dir.mkdir(parents=True, exist_ok=True)
+                script_path.write_text(
+                    self._editor_dump_script(dump_path, scene_file, kind),
+                    encoding="utf-8",
+                )
+                wrote_script = True
+            except Exception as exc:  # noqa: BLE001 - reported, never raised
+                raise _UnityScanError(
+                    f"Gagal menulis editor script sementara: {type(exc).__name__}: {exc}"
+                )
+
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                )
+            except Exception as exc:  # noqa: BLE001 - reported, never raised
+                raise _UnityScanError(
+                    f"Gagal menjalankan Unity Editor: {type(exc).__name__}: {exc}"
+                )
+
+            try:
+                exit_code: Optional[int] = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self._kill_process(process)
+                return {
+                    "status": "timeout",
+                    "tool": tool,
+                    "dump_type": kind,
+                    "reason": (
+                        f"editor_dump timeout setelah {timeout} detik; proses Unity "
+                        "di-kill. Log: " + str(log_path)
+                    ),
+                    "items": [],
+                    "timeout": timeout,
+                    "log_path": str(log_path),
+                }
+        finally:
+            if wrote_script:
+                self._cleanup_editor_script(
+                    script_path, meta_path, editor_dir, created_dir
+                )
+
+        errors = self._parse_compile_errors(log_path)
+        if not dump_path.is_file():
+            return {
+                "status": "error",
+                "tool": tool,
+                "dump_type": kind,
+                "reason": (
+                    "Unity tidak menghasilkan dump JSON (exit code "
+                    f"{exit_code}); tidak ada data Editor yang bisa dibaca."
+                ),
+                "items": [],
+                "errors": errors,
+                "error_count": len(errors),
+                "exit_code": exit_code,
+                "log_path": str(log_path),
+            }
+
+        try:
+            data = json.loads(dump_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception as exc:  # noqa: BLE001 - reported, never raised
+            raise _UnityScanError(
+                f"Dump JSON tidak bisa di-parse: {type(exc).__name__}: {exc}"
+            )
+        if not isinstance(data, dict):
+            raise _UnityScanError("Dump JSON tidak berisi object JSON.")
+
+        raw_items = data.get("items")
+        items: List[Dict[str, Any]] = []
+        if isinstance(raw_items, list):
+            for entry in raw_items[: self.EDITOR_DUMP_MAX_ITEMS]:
+                if not isinstance(entry, dict):
+                    continue
+                comps = entry.get("components")
+                items.append(
+                    {
+                        "name": str(entry.get("name", "")),
+                        "path": str(entry.get("path", "")),
+                        "components": (
+                            [str(name) for name in comps]
+                            if isinstance(comps, list)
+                            else []
+                        ),
+                    }
+                )
+
+        payload: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "dump_type": kind,
+            "scene": str(data.get("scene", "")),
+            "items": items,
+            "item_count": len(items),
+            "truncated": isinstance(raw_items, list) and len(raw_items) > len(items),
+            "errors": errors,
+            "error_count": len(errors),
+            "exit_code": exit_code,
+            "log_path": str(log_path),
+        }
+        dump_error = data.get("error")
+        if dump_error:
+            payload["status"] = "error"
+            payload["reason"] = str(dump_error)
+        return payload
 
     # -----------------------------------------------------------------
     # Introspection helpers (tests / docs)

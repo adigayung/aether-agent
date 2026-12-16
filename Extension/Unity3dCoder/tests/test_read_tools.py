@@ -582,43 +582,47 @@ def test_read_tools_write_nothing_to_disk(tools, workspace):
 
 
 def test_skeleton_tools_still_answer_not_implemented(tools, workspace):
-    assert (
-        tools["unity3d.coder.safe_edit"].execute(
-            file_path=str(workspace / "Assets" / "Scripts" / "PlayerController.cs"),
-            edit_instruction="rename speed",
-        )["status"]
-        == "not_implemented"
+    # compile_check is implemented now: without an editor_path it refuses to run
+    compile_result = tools["unity3d.coder.compile_check"].execute(
+        project_root=str(workspace)
     )
-    assert (
-        tools["unity3d.coder.compile_check"].execute(project_root=str(workspace))["status"]
-        == "not_implemented"
+    assert compile_result["status"] in {"error", "skipped"}
+    assert compile_result["reason"]
+    # editor_dump is implemented too: without an editor_path it refuses to run
+    # (Unity is never launched here) and an unknown dump_type is an error.
+    dump_result = tools["unity3d.coder.editor_dump"].execute(
+        project_root=str(workspace), dump_type="scene"
     )
+    assert dump_result["status"] in {"error", "skipped"}
+    assert dump_result["reason"]
     assert (
         tools["unity3d.coder.editor_dump"].execute(
-            project_root=str(workspace), dump_type="scene"
+            project_root=str(workspace), dump_type="not-a-dump-type"
         )["status"]
-        == "not_implemented"
+        == "error"
     )
 
 
 def test_service_reports_partial_implementation_state(service):
     info = service.info()
-    assert info["status"] == "partial"
+    assert info["status"] == "complete"
     assert sorted(info["implemented_tools"]) == [
-        "meta_check",
-        "project_scan",
-        "scene_parse",
-        "script_scan",
-    ]
-    assert sorted(info["skeleton_tools"]) == ["compile_check", "editor_dump", "safe_edit"]
-    assert sorted(service.implemented_methods()) == [
-        "meta_check",
-        "project_scan",
-        "scene_parse",
-        "script_scan",
-    ]
-    assert sorted(service.placeholder_methods()) == [
         "compile_check",
         "editor_dump",
+        "meta_check",
+        "project_scan",
         "safe_edit",
+        "scene_parse",
+        "script_scan",
     ]
+    assert info["skeleton_tools"] == []
+    assert sorted(service.implemented_methods()) == [
+        "compile_check",
+        "editor_dump",
+        "meta_check",
+        "project_scan",
+        "safe_edit",
+        "scene_parse",
+        "script_scan",
+    ]
+    assert service.placeholder_methods() == []

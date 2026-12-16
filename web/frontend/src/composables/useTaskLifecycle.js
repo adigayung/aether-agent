@@ -241,6 +241,35 @@ export function useTaskLifecycle({
     }
   }
 
+  // Muat ulang Activity + Report task TERAKHIR dari persistent log setelah task
+  // terminal (completed/failed/cancelled). Tujuan: Agent Activity TIDAK kosong
+  // setelah task selesai dan tombol Report tetap berisi log — tanpa harus
+  // menjalankan task baru. Guard: hanya menimpa feed bila log berisi event, dan
+  // TIDAK mengubah nav / status task (bukan alur buka-task-lama).
+  async function reloadLastTaskLog(taskId) {
+    if (!taskId) return;
+    const projectId = selectedProjectId.value || null;
+    try {
+      const activityData = await getTaskActivity(taskId, projectId);
+      const list = activityData.events || [];
+      if (list.length) {
+        historyEvents.value = list;
+        const histLifecycle = lifecycleFromEvents(list);
+        activityPhase.value = histLifecycle.currentPhase;
+        lifecycleMilestones.value = histLifecycle.milestones;
+        loadChangesFromEvents(list, taskId);
+      }
+    } catch {
+      // Persistent log belum tersedia -> feed live yang sudah ada dipertahankan.
+    }
+    try {
+      const report = await getTaskReport(taskId, projectId);
+      if (report && report.report) currentReport.value = report.report;
+    } catch {
+      // Task tanpa report final -> tidak ada yang perlu ditampilkan.
+    }
+  }
+
   // Buka Report viewer untuk sebuah task (Report API -> .aether/log/).
   async function openReport(taskId) {
     setError("");
@@ -276,6 +305,7 @@ export function useTaskLifecycle({
     confirmStop,
     onStopConfirmKeydown,
     openHistoryTask,
+    reloadLastTaskLog,
     openReport,
     clearReport,
     refreshTasks,

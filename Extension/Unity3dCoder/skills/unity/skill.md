@@ -49,7 +49,34 @@ Notes on the order:
 
 ## Status of this extension
 
-`v0.1.0` is a **skeleton**: tools exist and are registered, paths are checked
-against the AETHER workspace boundary, `safe_edit` refuses the forbidden
-locations — but every operation still answers `not_implemented`. Nothing here
-starts the Unity Editor or writes to a Unity project.
+`v0.2.0` — **complete, no skeleton left.** All 7 tools are implemented:
+
+| Tool | State |
+|---|---|
+| `project_scan` | implemented (read-only) |
+| `scene_parse` | implemented (read-only) |
+| `script_scan` | implemented (read-only) |
+| `meta_check` | implemented (read-only) |
+| `safe_edit` | implemented (guarded write inside `Assets/`, requires approval) |
+| `compile_check` | implemented (launches Unity in batchmode, requires approval) |
+| `editor_dump` | implemented (launches Unity in batchmode, requires approval) |
+
+- `Unity3dCoderService.SKELETON_METHODS == ()` and
+  `service.info()["status"] == "complete"`.
+- Nothing here answers `not_implemented` any more; the only terminal statuses
+  are `ok`, `error`, `skipped`, `timeout` (and `denied` from the `safe_edit`
+  tool guard).
+- `compile_check` and `editor_dump` really start the Unity Editor
+  (`-batchmode -quit -nologo -logFile <temp>`); the log lives in a private temp
+  folder, never inside the Unity project. `editor_dump` with
+  `dump_type="log"` only reads the last `Editor.log` and never launches Unity.
+- `editor_dump` with `scene` / `hierarchy` drops a temporary
+  `Assets/Editor/AetherTools.cs`, runs Unity with
+  `-executeMethod AetherTools.Dump`, then removes the script (and the
+  `Assets/Editor` folder when this call created it).
+- The Unity Editor is only launched when `editor_path` is filled (argument or
+  extension config); otherwise the tool answers `{"status": "error", ...}`
+  with "editor_path belum di-set" and nothing runs.
+- Errors coming back from Unity are reported as-is (`compiled: false` +
+  `errors: [...]`, or `status: "timeout"`). Never "fix" the user's project
+  because of an error you did not ask about.

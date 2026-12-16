@@ -30,6 +30,12 @@ const props = defineProps({
   // SSE event source: bila disediakan, panel bereaksi terhadap queue events
   // (task_queued, task_started, task_completed) secara reactive tanpa polling.
   eventSource: { type: Object, default: null },
+  // Task TERAKHIR yang sudah selesai (completed/failed/cancelled) yang masih
+  // dipantau Workbench. Endpoint queue hanya mengembalikan task AKTIF
+  // (pending/running/disabled), sehingga tanpa prop ini panel TASKS langsung
+  // tampak kosong ("[0] 0 task(s)") begitu task selesai. Baris ini read-only:
+  // BUKAN item antrian (tidak bisa di-stop/remove/digeser).
+  lastTask: { type: Object, default: null },
 });
 
 const emit = defineEmits(["stop-task", "view-task"]);
@@ -50,6 +56,26 @@ const ctxTask = ref(null);
 const runningCount = computed(
   () => tasks.value.filter((t) => isQueueSlotOccupied(t.queue_state)).length
 );
+
+// Baris "task terakhir selesai": hanya ditampilkan bila task itu TIDAK ada di
+// antrian aktif (task terminal memang tidak pernah masuk GET /tasks/queue).
+const lastFinished = computed(() => {
+  const t = props.lastTask;
+  if (!t || !t.task_id) return null;
+  if (tasks.value.some((x) => x.task_id === t.task_id)) return null;
+  return t;
+});
+
+// Jumlah baris yang terlihat = item antrian + baris task terakhir (bila ada).
+const displayCount = computed(() => tasks.value.length + (lastFinished.value ? 1 : 0));
+
+function lastLabel(t) {
+  const s = String((t && t.status) || "").toLowerCase();
+  if (s === "completed") return "COMPLETED";
+  if (s === "failed") return "FAILED";
+  if (s === "cancelled") return "STOPPED";
+  return "DONE";
+}
 
 function runLabel(t) {
   if (t.queue_state === "running") return "RUNNING";
@@ -271,15 +297,15 @@ watch(
     <div class="q-head" @click="toggleCollapse">
       <span class="q-caret">{{ collapsed ? "▸" : "▾" }}</span>
       <span class="q-title">TASKS</span>
-      <span class="q-badge">[{{ tasks.length }}]</span>
+      <span class="q-badge">[{{ displayCount }}]</span>
       <span v-if="runningCount" class="q-running-dot" title="Task running">●</span>
       <span v-if="runningCount > 1" class="q-running-count">RUNNING x{{ runningCount }}</span>
       <span v-else-if="runningCount === 1" class="q-running-count">RUNNING</span>
-      <span class="q-count">{{ tasks.length }} task(s)</span>
+      <span class="q-count">{{ displayCount }} task(s)</span>
     </div>
 
     <div v-show="!collapsed" class="q-body">
-      <div v-if="!tasks.length" class="q-empty">No tasks in queue.</div>
+      <div v-if="!displayCount" class="q-empty">No tasks in queue.</div>
       <ul v-else class="q-list">
         <li
           v-for="t in tasks"
@@ -313,6 +339,22 @@ watch(
           </button>
         </li>
       </ul>
+      <!-- Task terakhir yang sudah selesai (read-only, bukan item antrian).
+           Panel TASKS tidak lagi tampak kosong setelah task selesai. -->
+      <div
+        v-if="lastFinished"
+        class="q-item q-last-finished"
+        :class="lastFinished.status"
+        :title="lastFinished.task || ''"
+      >
+        <span class="q-ico" aria-hidden="true">✓</span>
+        <div class="q-text-wrap">
+          <span class="q-text">{{ shortText(lastFinished) }}</span>
+          <span class="q-meta-line">
+            <span class="q-state-sm">{{ lastLabel(lastFinished) }}</span>
+          </span>
+        </div>
+      </div>
       <div v-if="error" class="q-err">{{ error }}</div>
     </div>
 

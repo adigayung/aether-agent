@@ -226,6 +226,8 @@ def test_expected_inputs_are_declared(tools):
     assert tools["unity3d.coder.safe_edit"].input_schema["required"] == [
         "file_path",
         "edit_instruction",
+        "old_text",
+        "new_text",
     ]
     assert tools["unity3d.coder.compile_check"].input_schema["required"] == ["project_root"]
     assert tools["unity3d.coder.editor_dump"].input_schema["required"] == [
@@ -274,39 +276,51 @@ def test_safe_edit_denies_forbidden_locations(tools):
         assert result["reason"], f"{path} tanpa alasan penolakan"
 
 
-def test_safe_edit_allows_assets_but_writes_nothing(tools):
+def test_safe_edit_never_creates_a_missing_file(tools):
     result = tools["unity3d.coder.safe_edit"].execute(
-        file_path="Assets/Scripts/Player.cs", edit_instruction="rename field"
+        file_path="Assets/Scripts/Player.cs",
+        edit_instruction="rename field",
+        old_text="speed",
+        new_text="moveSpeed",
     )
-    assert result["status"] == "not_implemented"
+    assert result["status"] == "error"
     assert result["tool"] == "unity3d.coder.safe_edit"
+    assert result["reason"]
 
 
 def test_unity_launching_tools_are_placeholders(tools):
-    # compile_check / editor_dump must answer not_implemented, never launch Unity
+    # both Unity-launching tools refuse to run without an editor_path
+    # (never launches Unity here).
     result = tools["unity3d.coder.compile_check"].execute(project_root="Assets")
-    assert result["status"] == "not_implemented"
+    assert result["status"] in {"error", "skipped"}
+    assert result["reason"]
     result = tools["unity3d.coder.editor_dump"].execute(
         project_root="Assets", dump_type="scene"
     )
-    assert result["status"] == "not_implemented"
+    assert result["status"] in {"error", "skipped"}
+    assert result["reason"]
 
 
 def test_skeleton_never_spawns_processes():
-    # The skeleton must not shell out to Unity / any process: no subprocess,
-    # no os.system, no Popen in the service or the tool layer.
-    banned = ("import subprocess", "os.system", "Popen", "os.startfile")
+    # The tool / extension layers must never shell out: only the service layer
+    # may use ``subprocess`` (compile_check, batchmode only).
+    banned_everywhere = ("os.system", "os.startfile")
+    banned_outside_service = ("import subprocess", "Popen")
     for path in (SERVICE_PATH, TOOLS_PATH, EXTENSION_PATH):
         source = path.read_text(encoding="utf-8")
-        for token in banned:
+        for token in banned_everywhere:
+            assert token not in source, f"{path.name} tidak boleh memakai '{token}'"
+    for path in (TOOLS_PATH, EXTENSION_PATH):
+        source = path.read_text(encoding="utf-8")
+        for token in banned_outside_service:
             assert token not in source, f"{path.name} tidak boleh memakai '{token}'"
 
 
 def test_service_skeleton_is_inert(service):
     info = service.info()
     assert info["extension_id"] == MANIFEST_ID
-    # v0.2.0: the 4 read tools are implemented, the 3 others are still skeleton.
-    assert info["status"] == "partial"
+    # all 7 tools are implemented now: nothing is left as a skeleton.
+    assert info["status"] == "complete"
     assert info["shutdown"] is False
     # every placeholder operation still answers not_implemented
     for name in service.placeholder_methods():

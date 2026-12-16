@@ -74,6 +74,7 @@ class Unity3dCoderExtension(Extension):
         "editor_path": "",
         "compile_check_enabled": True,
         "compile_timeout": 300,
+        "editor_dump_enabled": True,
     }
 
     def __init__(self, *args, **kwargs):
@@ -170,6 +171,15 @@ class Unity3dCoderExtension(Extension):
                 type="integer",
                 default=300,
                 description="Timeout for a Unity compile check (seconds)",
+            )
+        except Exception:
+            pass
+        try:
+            context.config.register(
+                key="editor_dump_enabled",
+                type="boolean",
+                default=True,
+                description="Allow editor dumps (temporary editor script + Unity batchmode run) for this extension",
             )
         except Exception:
             pass

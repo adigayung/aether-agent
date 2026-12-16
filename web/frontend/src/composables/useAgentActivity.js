@@ -62,6 +62,7 @@ export function useAgentActivity({
   refreshTaskHistory,
   clearReport,
   getCopyMeta,
+  reloadLastTask,
 }) {
   const { taskStartedAt, taskEndedAt } = timing;
   // Kontrak DI dengan useChanges(): SEMUA helper di bawah WAJIB ada di objek
@@ -411,6 +412,10 @@ export function useAgentActivity({
         playStatusSound("completed");
         refreshTaskHistory();
         dropApprovalsForTask(evt.task_id || task.id || "");
+        // Task selesai: JANGAN biarkan Agent Activity jatuh ke placeholder kosong.
+        // Muat ulang activity + report task terakhir dari persistent log
+        // (backend tetap sumber kebenaran; frontend hanya proyeksi).
+        reloadLastTaskFromLog(evt.task_id || task.id || "");
         break;
       case "task_failed":
         task.status = "failed";
@@ -427,6 +432,7 @@ export function useAgentActivity({
         playStatusSound("failed");
         refreshTaskHistory();
         dropApprovalsForTask(evt.task_id || task.id || "");
+        reloadLastTaskFromLog(evt.task_id || task.id || "");
         break;
       case "task_cancelled":
         task.status = "cancelled";
@@ -446,10 +452,21 @@ export function useAgentActivity({
         playStatusSound("cancelled");
         refreshTaskHistory();
         dropApprovalsForTask(evt.task_id || task.id || "");
+        reloadLastTaskFromLog(evt.task_id || task.id || "");
         break;
       default:
         break;
     }
+  }
+
+  // Task terminal (completed/failed/cancelled): Agent Activity TIDAK boleh jatuh
+  // ke placeholder kosong hanya karena feed live berhenti. Panggil loader
+  // persistent log (DI dari useTaskLifecycle) untuk memuat ulang activity +
+  // report task terakhir. Guard typeof: kontrak DI lama (tanpa loader) tetap aman.
+  function reloadLastTaskFromLog(taskId) {
+    if (typeof reloadLastTask !== "function") return;
+    if (!taskId) return;
+    reloadLastTask(taskId);
   }
 
   function resetWorkspace() {
