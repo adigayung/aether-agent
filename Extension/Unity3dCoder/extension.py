@@ -351,6 +351,18 @@ class Unity3dCoderExtension(Extension):
                     ]
             except Exception:
                 pass
+        # FIX: ui-build-save — tool ke-32..ke-44 (UI, Build, Save/Load) additive.
+        try:
+            extra_module = _load_local(
+                "tools/ui_build_save_tools.py", "tools.ui_build_save_tools"
+            )
+            extra_builder = getattr(extra_module, "build_ui_build_save_tools", None)
+            if callable(extra_builder):
+                tools = list(tools) + list(
+                    extra_builder(self.get_service(context), root=root, base_module=module)
+                )
+        except Exception:
+            pass
         registered: List[Any] = []
         for tool in tools:
             try:
