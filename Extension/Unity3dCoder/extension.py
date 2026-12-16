@@ -257,6 +257,25 @@ class Unity3dCoderExtension(Extension):
                 ]
         except Exception:
             pass
+        # Tool ke-11 (write): ``scene_move`` — pola sama, tetap terpisah supaya
+        # kontrak ``build_unity_tools`` + tool ke-8/9/10 tidak berubah.
+        try:
+            move_builder = getattr(module, "build_scene_move_tool", None)
+            if callable(move_builder):
+                tools = list(tools) + [
+                    move_builder(self.get_service(context), root=root)
+                ]
+        except Exception:
+            pass
+        # Tool ke-12 (write): ``scene_delete`` — pola sama.
+        try:
+            delete_builder = getattr(module, "build_scene_delete_tool", None)
+            if callable(delete_builder):
+                tools = list(tools) + [
+                    delete_builder(self.get_service(context), root=root)
+                ]
+        except Exception:
+            pass
         registered: List[Any] = []
         for tool in tools:
             try:
