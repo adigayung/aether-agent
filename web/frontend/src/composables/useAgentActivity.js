@@ -5,7 +5,7 @@ import {
   activityPhaseIndex,
   addMilestone,
 } from "../lifecycle.js";
-import { shouldFollowStartedTask } from "../taskView.js";
+import { isTerminalTaskStatus, shouldFollowStartedTask } from "../taskView.js";
 import { playStatusSound } from "../audioRegistry.js";
 import { buildAgentActivityCopy } from "../activityCopy.js";
 // FIX: hang-reset — batas event (MAX_ACTIVITY) + snapshot tampilan terakhir.
@@ -332,7 +332,20 @@ export function useAgentActivity({
     // di-null-kan di sini, Agent Activity + Final Report task ini hilang sesaat
     // (placeholder kosong) sebelum reload datang. Pelepasan ditangani
     // reloadLastTaskFromLog setelah reload sukses (atau rollback bila gagal).
-    if (evt.task_id && task.id && evt.task_id === task.id && !TERMINAL_EVENT_TYPES.has(evt.event_type)) {
+    if (
+      evt.task_id &&
+      task.id &&
+      evt.task_id === task.id &&
+      !TERMINAL_EVENT_TYPES.has(evt.event_type) &&
+      // FIX: log-hilang-2 — task yang SUDAH terminal masih bisa menerima event
+      // non-terminal SETELAH task_completed: backend menjalankan consistency
+      // scan ChangeTracker di execution.py:648-669 dan memancarkan ratusan
+      // `change_detected` seusai event terminal. Event itu membawa task_id yang
+      // sama, sehingga tanpa guard ini blok di bawah me-null-kan historyEvents +
+      // historyEventsFull yang baru saja dimuat reloadLastTaskLog -> Agent
+      // Activity + Final Report kosong tepat setelah task selesai.
+      !isTerminalTaskStatus(task.status)
+    ) {
       historyEvents.value = null;
       // FIX: hang-reset — history penuh ikut dilepas (kembali ke feed live).
       historyEventsFull.value = null;
