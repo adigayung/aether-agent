@@ -255,3 +255,124 @@ def test_assistant_tool_calls_untouched_and_ids_intact(monkeypatch) -> None:
     assert [a["tool_calls"][0]["id"] for a in assistants] == ["c1", "c2", "c3"]
     assert json.loads(_tool_messages(compiled)[2]["content"])["content"] == body
     assert stats["context_read_duplicates_shrunk"] == 2
+
+
+# --------------------------------------------------------------------------- #
+# G. bacaan UTUH: identitas (path) saja -> 1-766 lama menyusut oleh 1-780 baru.
+# --------------------------------------------------------------------------- #
+def _read_payload_total(path: str, start: int, end: int, total: int, content: str) -> str:
+    return json.dumps(
+        {
+            "path": path,
+            "start_line": start,
+            "end_line": end,
+            "total_lines": total,
+            "content": content,
+        }
+    )
+
+
+def test_full_read_identity_ignores_line_count_change(monkeypatch) -> None:
+    _enable_compression(monkeypatch)
+    old_body = "\n".join(f"old {i}" for i in range(1, 767))
+    new_body = "\n".join(f"new {i}" for i in range(1, 781))
+    history = _history_with_reads(
+        [
+            {"id": "c1", "path": "a.py", "content": _read_payload_total("a.py", 1, 766, 766, old_body)},
+            {"id": "c2", "path": "a.py", "content": _read_payload_total("a.py", 1, 780, 780, new_body)},
+        ]
+    )
+    compiled, stats = _compile(_orch(), history)
+    tools = _tool_messages(compiled)
+    # Bacaan utuh lama (1-766) disusutkan sebagai BASI oleh bacaan utuh baru.
+    assert "read_file duplikat" in tools[0]["content"].lower()
+    assert "basi" in tools[0]["content"].lower()
+    assert "berubah" in tools[0]["content"].lower()
+    assert "a.py" in tools[0]["content"]
+    assert len(tools[0]["content"]) < len(tools[1]["content"])
+    # Bacaan utuh terbaru (1-780) tetap utuh.
+    assert json.loads(tools[1]["content"])["content"] == new_body
+    assert stats["context_read_duplicates_shrunk"] == 1
+    # history asli tidak disentuh.
+    assert history.messages[-1].content == _read_payload_total(
+        "a.py", 1, 780, 780, new_body
+    )
+
+
+def test_full_read_without_explicit_bounds_is_full(monkeypatch) -> None:
+    _enable_compression(monkeypatch)
+    # Payload tanpa start_line/end_line sama sekali -> dianggap bacaan utuh.
+    old_body = "\n".join(f"old {i}" for i in range(1, 21))
+    new_body = "\n".join(f"new {i}" for i in range(1, 31))
+    history = _history_with_reads(
+        [
+            {"id": "c1", "path": "a.py", "content": json.dumps({"path": "a.py", "total_lines": 20, "content": old_body})},
+            {"id": "c2", "path": "a.py", "content": json.dumps({"path": "a.py", "total_lines": 30, "content": new_body})},
+        ]
+    )
+    compiled, stats = _compile(_orch(), history)
+    tools = _tool_messages(compiled)
+    assert "basi" in tools[0]["content"].lower()
+    assert json.loads(tools[1]["content"])["content"] == new_body
+    assert stats["context_read_duplicates_shrunk"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# H. outline: identitas (path) saja -> outline hash lama menyusut oleh hash baru.
+# --------------------------------------------------------------------------- #
+def test_outline_identity_ignores_content_hash(monkeypatch) -> None:
+    _enable_compression(monkeypatch)
+    old_outline = "class A line 1\n  run line 10"
+    new_outline = "class A line 1\n  run line 10\nclass B line 40"
+    old_payload = json.dumps(
+        {
+            "path": "src/orchestrator.py",
+            "total_lines": 400,
+            "content_stub": True,
+            "content_hash": "a" * 40,
+            "outline": old_outline,
+        }
+    )
+    new_payload = json.dumps(
+        {
+            "path": "src/orchestrator.py",
+            "total_lines": 460,
+            "content_stub": True,
+            "content_hash": "b" * 40,
+            "outline": new_outline,
+        }
+    )
+    history = _history_with_reads(
+        [
+            {"id": "o1", "path": "src/orchestrator.py", "content": old_payload},
+            {"id": "o2", "path": "src/orchestrator.py", "content": new_payload},
+        ]
+    )
+    compiled, stats = _compile(_orch(), history)
+    tools = _tool_messages(compiled)
+    assert "read_file duplikat" in tools[0]["content"].lower()
+    assert "basi" in tools[0]["content"].lower()
+    assert "outline" in tools[0]["content"].lower()
+    assert "src/orchestrator.py" in tools[0]["content"]
+    assert json.loads(tools[1]["content"])["outline"] == new_outline
+    assert stats["context_read_duplicates_shrunk"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# I. bacaan utuh + bacaan rentang sebagian file sama -> dua-duanya utuh.
+# --------------------------------------------------------------------------- #
+def test_full_read_and_partial_range_coexist(monkeypatch) -> None:
+    _enable_compression(monkeypatch)
+    body = "\n".join(f"line {i}" for i in range(1, 51))
+    history = _history_with_reads(
+        [
+            {"id": "c1", "path": "a.py", "content": _read_payload_total("a.py", 1, 50, 50, body)},
+            {"id": "c2", "path": "a.py", "content": _read_payload_total("a.py", 10, 20, 50, "B" * 120)},
+        ]
+    )
+    compiled, stats = _compile(_orch(), history)
+    tools = _tool_messages(compiled)
+    assert json.loads(tools[0]["content"])["content"] == body
+    assert json.loads(tools[1]["content"])["content"] == "B" * 120
+    assert stats["context_read_duplicates_shrunk"] == 0
+

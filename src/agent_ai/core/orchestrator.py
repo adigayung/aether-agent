@@ -1032,10 +1032,20 @@ class AgentOrchestrator:
             bacaan berisi. Stub `already_available` (tanpa `content`) dan
             payload error/listing TIDAK dianggap bacaan isi.
 
-            - kind "span": identitas (path, start_line, end_line) dari hasil
-              read berisi (`content` ada).
-            - kind "outline": identitas (path, content_hash) untuk outline
-              hasil gate (content_stub + outline) atau mode='structure'.
+            - kind "full": identitas (path) saja -> ("full", path) untuk
+              bacaan UTUH (start_line 1/kosong DAN end_line == total_lines
+              atau kosong). Rentang TIDAK ikut kunci, sehingga bacaan utuh
+              lama 1-766 tetap satu identitas dengan bacaan utuh baru 1-780
+              sesudah file berubah jumlah barisnya (yang lama disusutkan
+              sebagai basi).
+            - kind "span": identitas (path, start_line, end_line) untuk
+              bacaan rentang SEBAGIAN (`content` ada). Rentang beririsan
+              sebagian tetap tidak pernah menyusutkan satu sama lain.
+            - kind "outline": identitas (path) saja -> ("outline", path) untuk
+              outline hasil gate (content_stub + outline) atau
+              mode='structure'. `content_hash` hanya menjadi DIGEST pembanding
+              (bukan bagian kunci), sehingga outline file yang berubah tetap
+              menyusutkan outline lama.
 
             digest = `content_hash` bila ada, kalau tidak sha1 dari isi.
         """
@@ -1081,6 +1091,18 @@ class AgentOrchestrator:
             digest = explicit_hash or hashlib.sha1(
                 raw_content.encode("utf-8", errors="replace")
             ).hexdigest()
+            # Bacaan UTUH: start 1 (atau kosong) dan end == total_lines (atau
+            # kosong). Rentang TIDAK ikut kunci agar bacaan utuh lama (mis.
+            # 1-766) tetap satu identitas dengan bacaan utuh baru (1-780)
+            # setelah file berubah jumlah barisnya.
+            raw_start = data.get("start_line")
+            raw_end = data.get("end_line")
+            full_start = raw_start is None or start_i == 1
+            full_end = raw_end is None or (
+                isinstance(total, int) and total > 0 and end_i == total
+            )
+            if full_start and full_end:
+                return (("full", path), digest, f"baris {start_i}-{end_i}")
             label = f"baris {start_i}-{end_i}"
             return (("span", path, start_i, end_i), digest, label)
 
@@ -1092,7 +1114,9 @@ class AgentOrchestrator:
             digest = explicit_hash or hashlib.sha1(
                 outline.encode("utf-8", errors="replace")
             ).hexdigest()
-            return (("outline", path, digest), digest, "outline")
+            # content_hash hanya DIGEST pembanding, bukan bagian kunci: outline
+            # file yang berubah tetap menyusutkan outline lama (basi).
+            return (("outline", path), digest, "outline")
 
         return None
 
@@ -1107,7 +1131,9 @@ class AgentOrchestrator:
         PERSIS: yang PALING BARU dipertahankan utuh, yang lama diganti stub
         pendek (menyebut path, rentang, dan bahwa isinya digantikan bacaan
         terbaru — basi bila digest berbeda, duplikat bila sama). Rentang yang
-        hanya beririsan sebagian TIDAK disentuh. Pesan TIDAK dihapus; role,
+        hanya beririsan sebagian TIDAK disentuh. Bacaan UTUH memakai identitas
+        (path) saja dan outline memakai (path) saja (lihat
+        `_read_content_identity`). Pesan TIDAK dihapus; role,
         name, dan tool_call_id tidak diubah; pesan assistant tool_calls
         pasangannya tidak disentuh.
         """

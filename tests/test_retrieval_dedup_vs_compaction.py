@@ -364,3 +364,46 @@ def test_no_cache_no_listing_dedup(tmp_path: Path) -> None:
     lister = ListFilesTool(root=tmp_path)  # read_cache=None
     assert "entries" in lister.execute(path=".")
     assert "already_listed" not in lister.execute(path=".")
+
+
+# --------------------------------------------------------------------------- #
+# G. Bacaan UTUH lama disusutkan sebagai basi setelah file diedit (jumlah baris
+#    berubah) — identitas bacaan utuh tidak memuat rentang baris.
+# --------------------------------------------------------------------------- #
+def test_full_read_stale_shrunk_after_edit_changes_line_count(tmp_path: Path) -> None:
+    target = tmp_path / "big.py"
+    _write_big(target, lines=766)
+    reader = ReadFileTool(root=target.parent, read_cache=ToolReadCache())
+
+    old_result = reader.execute(path="big.py")
+    assert "content" in old_result and old_result["total_lines"] == 766
+
+    # Edit menambah baris -> total_lines berubah (1-766 -> 1-780).
+    _write_big(target, lines=780)
+    new_result = reader.execute(path="big.py")
+    assert "content" in new_result and new_result["total_lines"] == 780
+
+    orchestrator = AgentOrchestrator(
+        provider=ScriptedProvider([]),
+        executor=ToolExecutor(registry=ToolRegistry()),
+        options=GenerateOptions(model="scripted-model"),
+        system_prompt="agent",
+        use_continuous_loop=True,
+    )
+    compiled = [
+        ChatMessage(role="tool", name="read_file", tool_call_id="r1",
+                    content=json.dumps(old_result)),
+        ChatMessage(role="tool", name="read_file", tool_call_id="r2",
+                    content=json.dumps(new_result)),
+    ]
+    stats: Dict[str, int] = {}
+    shrunk = orchestrator._shrink_duplicate_read_file_spans(compiled, stats)  # noqa: SLF001
+
+    assert stats["context_read_duplicates_shrunk"] == 1
+    # Yang lama (1-766) jadi stub basi; yang baru (1-780) tetap utuh.
+    assert "read_file duplikat" in shrunk[0].content.lower()
+    assert "basi" in shrunk[0].content.lower()
+    assert json.loads(shrunk[1].content)["content"] == new_result["content"]
+    # history/compiled asli tidak diubah (hanya salinan).
+    assert json.loads(compiled[0].content)["content"] == old_result["content"]
+
