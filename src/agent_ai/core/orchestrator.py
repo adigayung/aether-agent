@@ -1751,6 +1751,26 @@ class AgentOrchestrator:
     # kegagalan sampingan (mis. read_file gagal pada task yang tetap berhasil).
     # Sejalan dengan `_MUTATION_MARKERS` (tools/workspace.py).
     _MUTATING_TOOL_NAMES = ("write_file", "edit_file", "delete_file", "move_file")
+    # Judul section ADVISORY/NON-BINDING yang disisipkan ke teks task gabungan
+    # (Living Plan / saran pendekatan / strategi verifikasi / working state /
+    # context). Teks setelah judul ini TIDAK boleh menentukan kewajiban
+    # validasi: hanya task ASLI user yang mengikat completion gate.
+    _ADVISORY_SECTION_MARKERS = (
+        "saran pendekatan",
+        "strategi verifikasi",
+        "living plan",
+        "working state",
+        "rencana berikut hanya saran",
+        "percakapan konsultasi sebelumnya",
+        "context",
+    )
+    # Perintah PENCARIAN yang exit code 1 berarti "tidak ada hasil cocok"
+    # (bukan kegagalan operasi). Hanya command pencarian murni yang dianggap
+    # benign; perintah test/runner lain tetap kegagalan.
+    _SEARCH_COMMAND_TOKENS = (
+        "findstr", "findstr.exe", "grep", "grep.exe", "egrep", "fgrep",
+        "rg", "rg.exe", "select-string",
+    )
     # Token file/path eksplisit pada teks task (artifact yang diminta task).
     # Token wajib dibatasi (tidak didahului/diikuti karakter kata) supaya tidak
     # menyerap bagian lain. Ekstraksi diklasifikasi confident vs ambigu oleh
@@ -1882,15 +1902,88 @@ class AgentOrchestrator:
         Token nama file DIHAPUS lebih dulu (`_normalized_task_text`), sehingga
         "test" pada "tests/test_x.py", "latest.md", atau "test.bat" TIDAK
         otomatis berarti user meminta test dijalankan. BUKAN semantic evaluator.
+
+        Teks ADVISORY (Living Plan, "Saran pendekatan", "Strategi verifikasi",
+        Working State, Context) DIBUANG lebih dulu (`_strip_advisory_sections`):
+        advisory bersifat TIDAK MENGIKAT, jadi kata "test"/"validate" di sana
+        TIDAK boleh membuat gate mengikat task yang aslinya read-only.
         """
-        text = cls._normalized_task_text(task)
-        if cls._task_waives_validation(task):
+        text = cls._normalized_task_text(cls._strip_advisory_sections(task))
+        if cls._task_waives_validation(text):
             return False
         if not cls._has_validation_keyword(text):
             return False
         if cls._is_documentation_context(text):
             return False
         return True
+
+    @classmethod
+    def _strip_advisory_sections(cls, task: str) -> str:
+        """Buang section ADVISORY/non-binding dari teks task gabungan.
+
+        Teks task yang dikirim ke LLM adalah gabungan: task asli user + Context
+        + "Saran pendekatan (advisory, tidak mengikat)" + Working State +
+        "Strategi verifikasi (advisory, tidak mengikat)". Bagian advisory itu
+        TIDAK MENGIKAT dan TIDAK boleh menentukan kewajiban validasi maupun
+        penilaian kegagalan operasi.
+
+        Section dikenali dari JUDUL (`# ...`) yang memuat salah satu penanda
+        advisory; section berjalan sampai judul `# ` berikutnya. Bila teks
+        TIDAK memuat judul advisory, teks dikembalikan apa adanya (perilaku
+        lama, tanpa pemotongan).
+        """
+        if not task:
+            return ""
+        lines = str(task).splitlines()
+        kept: List[str] = []
+        skipping = False
+        for line in lines:
+            stripped = line.strip()
+            is_heading = stripped.startswith("#")
+            if is_heading:
+                lowered = stripped.lower()
+                skipping = any(
+                    marker in lowered for marker in cls._ADVISORY_SECTION_MARKERS
+                )
+            if not skipping:
+                kept.append(line)
+        return "\n".join(kept)
+
+    @classmethod
+    def _search_command_benign_failure(cls, step: Any) -> bool:
+        """True bila step adalah run_command PENCARIAN yang exit 1 = no match.
+
+        `findstr`/`grep` (dan sejenisnya) mengembalikan exit code 1 ketika
+        TIDAK ADA hasil cocok. Itu BUKAN kegagalan operasi. Hanya exit code 1
+        yang dianggap benign, dan hanya bila command-nya memang command
+        pencarian (bukan perintah test/runner). Exit code lain (2 = error
+        sintaks, dsb.) tetap kegagalan.
+        """
+        if cls._step_tool_name(step) != "run_command":
+            return False
+        arguments = getattr(getattr(step, "action", None), "arguments", None) or {}
+        command = str(arguments.get("command") or "").strip()
+        if not command:
+            return False
+        lowered = command.lower()
+        # Pecah command atas rangkaian shell; SEMUA segmen harus command
+        # pencarian murni. `findstr x && pytest` -> BUKAN pencarian murni.
+        segments = re.split(r"&&|\|\||[;|]", lowered)
+        clean = [seg.strip() for seg in segments if seg.strip()]
+        if not clean:
+            return False
+        for seg in clean:
+            head = seg.split()[0].replace("\\", "/").split("/")[-1]
+            if head not in cls._SEARCH_COMMAND_TOKENS:
+                return False
+        observation = getattr(step, "observation", None)
+        content = getattr(observation, "content", None)
+        if not isinstance(content, dict):
+            return False
+        exit_code = content.get("exit_code")
+        if exit_code is None:
+            exit_code = (getattr(observation, "metadata", None) or {}).get("exit_code")
+        return exit_code == 1
 
 
     @classmethod
@@ -2195,6 +2288,12 @@ class AgentOrchestrator:
             # `last_observation_failed` + butuh bukti validasi setelahnya.
             return not evidence["change_applied"]
         if tool == "run_command":
+            # Task TANPA perubahan (read-only/audit) yang hanya menjalankan
+            # command pencarian (findstr/grep exit 1 = tidak ada hasil cocok)
+            # BUKAN kegagalan operasi: `no_change_applied` harus menang atas
+            # `requested_operation_failed`.
+            if cls._search_command_benign_failure(failure_step):
+                return False
             task = getattr(loop, "verification_task", None) or loop.state.task or ""
             if cls._task_waives_validation(task):
                 return False

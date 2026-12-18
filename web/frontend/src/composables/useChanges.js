@@ -1,11 +1,23 @@
 import { computed, ref } from "vue";
 
 // Filter tampilan Changes: file di dalam `.aether/**` adalah metadata internal
-// AETHER (Bible, log, dsb.), BUKAN perubahan project. Ini murni layer
-// presentasi UI; ChangeTracker/ProjectBrain/logging backend tidak diubah.
+// AETHER (Bible, log, map, settings, dsb.), BUKAN perubahan project. Ini murni
+// layer presentasi UI; ChangeTracker/ProjectBrain/logging backend tidak diubah.
+//
+// PENGECUALIAN: `.aether/tmp/**` BUKAN metadata internal — itu file kerja
+// (scratch) yang memang ditulis/diedit Agent sebagai bagian task. Sebelumnya
+// seluruh `.aether/**` dibuang sehingga edit Agent ke `.aether/tmp/*.py` tidak
+// pernah muncul di panel Changes (panel tetap "0 files" walau activity
+// menunjukkan "Editing files ... completed").
+const AETHER_TMP_PREFIXES = [".aether/tmp/", "/.aether/tmp/"];
+
 export function isAetherMetadata(path) {
   if (!path) return false;
   const normalized = String(path).replace(/\\/g, "/").replace(/^\.\//, "");
+  // File kerja Agent di `.aether/tmp/**` adalah perubahan task -> TAMPILKAN.
+  if (AETHER_TMP_PREFIXES.some((prefix) => normalized.startsWith(prefix) || normalized.includes(prefix))) {
+    return false;
+  }
   return (
     normalized === ".aether" ||
     normalized.startsWith(".aether/") ||
@@ -61,10 +73,11 @@ export function useChanges({ task, isViewingRunningTask, getActiveTaskIds }) {
   // Changes yang sedang ditampilkan mengikuti task yang sedang dibuka.
   const changes = computed(() => changesByTask.value[task.id || ""] || []);
 
-  // Header: gabungan file unik dari seluruh task aktif/pending.
+  // Header: gabungan file unik dari seluruh task aktif/pending + task yang
+  // sedang dibuka (agar jumlah di header atas SELALU >= isi daftar panel).
   const aggregateChanges = computed(() => {
     const ids = new Set(getActiveTaskIds());
-    if (task.id && isViewingRunningTask()) ids.add(task.id);
+    if (task.id) ids.add(task.id);
     const paths = new Set();
     for (const id of ids) for (const change of changesByTask.value[id] || []) {
       if (change.path) paths.add(change.path);

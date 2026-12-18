@@ -151,6 +151,30 @@ function sseEvent(overrides = {}) {
   console.log("PASS: filter .aether/** + tolak path kosong/undefined");
 }
 
+// ---- 5b) `.aether/tmp/**` (file kerja Agent) TETAP masuk Changes -----------
+{
+  const { changes, activity } = makeHarness();
+  activity.handleEvent(
+    sseEvent({
+      event_id: "tmp-1",
+      payload: { path: ".aether/tmp/audit_order.py", kind: "created", additions: 4 },
+    })
+  );
+  activity.handleEvent(
+    sseEvent({
+      event_id: "tmp-2",
+      payload: { path: ".aether/tmp/audit_task.py", kind: "created", additions: 4 },
+    })
+  );
+  assert.equal(
+    changes.changesByTask.value["task-1"].length,
+    2,
+    "edit Agent ke .aether/tmp/** harus muncul di panel Changes (bukan 0 files)"
+  );
+  assert.equal(changes.changes.value.length, 2, "panel menampilkan 2 file");
+  console.log("PASS: .aether/tmp/** (file kerja Agent) tampil di Changes");
+}
+
 // ---- 6) Bentuk log PERSISTEN (`event`/`data`) -> rekonstruksi history --------
 // (membuka task completed dari History tetap menampilkan file yang berubah)
 {

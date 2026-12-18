@@ -956,6 +956,78 @@ def test_bug2_batch_budget_and_bug3_truncation_still_hold() -> None:
     assert provider2.calls == _MAX_TRUNCATION_RECOVERIES
 
 
+def test_read_only_task_with_findstr_exit_one_completes() -> None:
+    """Audit read-only: findstr exit 1 (no match) bukan kegagalan operasi."""
+    command = FakeCommandTool()
+    command.exit_code = 1
+    provider = ScriptedProvider(
+        [
+            _tool_turn(
+                "cari",
+                [_run_ok("c1", 'findstr /s /n "TODO" src\\*.py')],
+            ),
+            _final_turn("laporan audit lengkap"),
+        ]
+    )
+    orchestrator = _make_orchestrator(provider, command=command)
+
+    result = orchestrator.run_continuous_loop("audit read-only cari TODO di src")
+
+    assert result.status == AgentStatus.DONE, (result.status, result.error)
+    assert result.evidence.get("change_applied") is False
+    assert result.evidence.get("verification_gate_blocked") is not True
+
+
+def test_read_only_task_with_advisory_test_words_completes() -> None:
+    """Teks advisory (tidak mengikat) berisi test/validate TIDAK mengikat gate."""
+    provider = ScriptedProvider([_final_turn("laporan audit selesai")])
+    orchestrator = _make_orchestrator(provider)
+
+    task = (
+        "audit read-only struktur project, laporkan temuan"
+        "\n# Saran pendekatan (advisory, tidak mengikat)\n"
+        "- jalankan test untuk memastikan\n- validate hasil sebelum final"
+        "\n# Strategi verifikasi (advisory, tidak mengikat)\n"
+        "Mode: Balanced\n- related tests\n- existing checker\n"
+        "jalankan pytest dan validate semuanya"
+    )
+    result = orchestrator.run_continuous_loop(task)
+
+    assert result.status == AgentStatus.DONE, (result.status, result.error)
+    assert result.evidence.get("task_requires_validation") is False
+    assert result.evidence.get("validation_required") is False
+    # Helper gate juga menilai advisory sebagai TIDAK MENGIKAT.
+    assert AgentOrchestrator._task_requires_validation(task) is False
+    assert AgentOrchestrator._task_requires_validation(
+        "audit read-only struktur project"
+    ) is False
+    # Tanpa judul advisory, kata kunci user tetap dihormati.
+    assert AgentOrchestrator._task_requires_validation(
+        "audit lalu jalankan test"
+    ) is True
+
+
+def test_change_with_failing_test_still_rejected() -> None:
+    """Perubahan kode + test GAGAL tetap ditolak gate (perilaku tidak berubah)."""
+    mutation = FakeMutationTool()
+    command = FakeCommandTool()
+    command.exit_code = 1
+    provider = ScriptedProvider(
+        [
+            _tool_turn("edit", [_edit("src/app.py")]),
+            _tool_turn("test", [_run_ok("t1", "python -m pytest -q")]),
+            _final_turn("selesai"),
+        ]
+    )
+    orchestrator = _make_orchestrator(provider, mutation=mutation, command=command)
+
+    result = orchestrator.run_continuous_loop("perbaiki bug lalu jalankan test")
+
+    assert result.status == AgentStatus.FAILED, (result.status, result.error)
+    assert result.status != AgentStatus.DONE
+    assert result.evidence.get("verification_gate_blocked") is True
+
+
 if __name__ == "__main__":  # pragma: no cover - entry manual
     import traceback
 
@@ -991,6 +1063,9 @@ if __name__ == "__main__":  # pragma: no cover - entry manual
         test_ambiguous_target_alone_does_not_reject_completion,
         test_legacy_completion_detected_ignores_ambiguous_target_only,
         test_bug2_batch_budget_and_bug3_truncation_still_hold,
+        test_read_only_task_with_findstr_exit_one_completes,
+        test_read_only_task_with_advisory_test_words_completes,
+        test_change_with_failing_test_still_rejected,
     ]
     failed = 0
     for test in tests:

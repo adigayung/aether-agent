@@ -23,6 +23,14 @@ import { groupTaskHistory, statusTagClass, taskTimeGroup } from "./taskHistory.j
   assert.equal(isAetherMetadata(".aether/log/task.log"), true);
   assert.equal(isAetherMetadata(".aether"), true);
   assert.equal(isAetherMetadata("sub/.aether/permissions.json"), true);
+  // File kerja Agent di `.aether/tmp/**` adalah perubahan TASK -> TAMPILKAN
+  // (regression: edit Agent ke `.aether/tmp/*.py` tidak pernah muncul di panel
+  // Changes karena seluruh `.aether/**` dibuang -> panel "0 files").
+  assert.equal(isAetherMetadata(".aether/tmp/audit_order.py"), false);
+  assert.equal(isAetherMetadata("./.aether/tmp/audit_task.py"), false);
+  assert.equal(isAetherMetadata(".aether\\tmp\\audit_task.py"), false);
+  assert.equal(isAetherMetadata("sub/.aether/tmp/x.txt"), false);
+  assert.equal(isAetherMetadata(".aether/map/atlas.json"), true);
   assert.equal(isAetherMetadata("src/index.js"), false);
   assert.equal(isAetherMetadata("my.aether/x"), false);
   assert.equal(isAetherMetadata(""), false);
