@@ -237,6 +237,7 @@ function buildUnits(events) {
         ts: e.ts,
         events: [],
         targets: [],
+        labels: [],
         called: 0,
         done: 0,
         success: true,
@@ -270,6 +271,11 @@ function buildUnits(events) {
     if (d.success === false) unit.success = false;
     const measured = measure(tool, d.content);
     if (measured) unit.measures.push(measured);
+    if (tool === "read_file" || tool === "edit_file") {
+      const obj = asObject(d.content);
+      const label = targetLabel(obj, d.target || "");
+      if (label) unit.labels.push(label);
+    }
     if (isRepeatContent(d.content)) unit.repeated = true;
     openByTool.delete(tool);
   });
@@ -290,6 +296,7 @@ function mergeUnits(units, nonToolIdx) {
     if (adjacent) {
       last.events = last.events.concat(u.events);
       last.targets = last.targets.concat(u.targets);
+      last.labels = last.labels.concat(u.labels);
       last.measures = last.measures.concat(u.measures);
       last.called += u.called;
       last.done += u.done;
@@ -309,6 +316,7 @@ function mergeUnits(units, nonToolIdx) {
       ts: u.ts,
       events: u.events.slice(),
       targets: u.targets.slice(),
+      labels: u.labels.slice(),
       measures: u.measures.slice(),
       called: u.called,
       done: u.done,
@@ -347,7 +355,14 @@ function countLabel(group) {
 }
 
 // Scope ringkas (direktori bersama, file tunggal, query, atau command).
-function scopeLabel(tool, targets) {
+// Untuk read_file/edit_file: bila group hanya menyentuh SATU target+rentang
+// yang sama, tampilkan label berentang (`path:1200-1450`) — kalau tidak
+// (banyak rentang/file), jatuh ke perilaku lama (path/direktori bersama).
+function scopeLabel(tool, targets, labels) {
+  if (tool === "read_file" || tool === "edit_file") {
+    const unique = uniqueList(labels);
+    if (unique.length === 1) return unique[0];
+  }
   if (!targets.length) return "";
   if (tool === "search_code" || tool === "run_command") return targets[0];
   if (targets.length === 1) return targets[0];
@@ -391,7 +406,7 @@ function describeTool(group, status) {
     kind: "tool",
     icon: meta.icon,
     title: meta.verb,
-    scope: scopeLabel(group.tool, targets),
+    scope: scopeLabel(group.tool, targets, group.labels),
     count: countLabel(group),
     state,
     stateText,
@@ -536,6 +551,8 @@ const timeline = computed(() => {
 const empty = computed(() => !timeline.value.length);
 
 // Aktivitas berulang: target yang dibaca lebih dari sekali.
+// Kunci = path + RENTANG baris: baca file sama dengan rentang BERBEDA bukan
+// repeated; hanya rentang yang sama persis yang dihitung berulang.
 const repeats = computed(() => {
   const counts = new Map();
   (props.events || []).forEach((raw) => {
@@ -544,14 +561,28 @@ const repeats = computed(() => {
     const d = e.data || {};
     if (String(d.tool || "") !== "read_file") return;
     const obj = asObject(d.content);
-    const path = (obj && obj.path) || d.target || "";
+    const path = String((obj && obj.path) || d.target || "");
     if (!path) return;
-    const key = String(path);
-    counts.set(key, (counts.get(key) || 0) + 1);
+    const range = lineRange(obj);
+    const label = obj ? targetLabel(obj, path) : path;
+    const entry = counts.get(label) || { path, range, label, count: 0 };
+    entry.count += 1;
+    counts.set(label, entry);
   });
   const out = [];
-  counts.forEach((count, path) => {
-    if (count > 1) out.push({ name: shortName(path), path, count });
+  counts.forEach((entry) => {
+    if (entry.count <= 1) return;
+    // Nama ringkas: basename + sufiks rentang (`orchestrator.py:1200-1450`).
+    const suffix = entry.label.startsWith(entry.path)
+      ? entry.label.slice(entry.path.length)
+      : "";
+    out.push({
+      name: `${shortName(entry.path)}${suffix}`,
+      path: entry.path,
+      range: entry.range,
+      label: entry.label,
+      count: entry.count,
+    });
   });
   return out.sort((a, b) => b.count - a.count);
 });
@@ -589,6 +620,34 @@ function safeJson(value) {
   }
 }
 
+// Rentang baris (1-based, inklusif) dari hasil tool `read_file`/`edit_file`.
+// Return '' bila payload TIDAK membawa rentang (baca file utuh, outline, atau
+// tool lain) -> pemanggil menampilkan path apa adanya (tidak memaksa).
+// Data sudah ada di payload observation (`start_line`/`end_line`): read_file
+// (src/agent_ai/tools/filesystem.py:702-708, :660-666) dan edit_file
+// (src/agent_ai/tools/workspace.py:507-509) — tidak perlu ubah tool/backend.
+function lineRange(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  const start = Number(obj.start_line);
+  const end = Number(obj.end_line);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return "";
+  if (start < 1 || end < start) return "";
+  return `${start}-${end}`;
+}
+
+// Label target: `path:1200-1450` (baca rentang), `path (outline)` (mode
+// structure), `path:1-4495` (baca file utuh), atau `path` saja.
+function targetLabel(obj, fallbackPath) {
+  const path = String((obj && obj.path) || fallbackPath || "");
+  if (!path) return "";
+  const range = lineRange(obj);
+  if (range) return `${path}:${range}`;
+  if (obj && typeof obj.outline === "string") return `${path} (outline)`;
+  const total = obj ? Number(obj.total_lines) : NaN;
+  if (Number.isFinite(total) && total > 0) return `${path}:1-${total}`;
+  return path;
+}
+
 // Ringkasan isi observation (angka/field kunci) — BUKAN dump isi file.
 function rawPreview(content) {
   if (content == null) return "";
@@ -601,7 +660,8 @@ function rawPreview(content) {
   if (typeof obj.total_lines === "number") parts.push(`${obj.total_lines} lines`);
   if (Array.isArray(obj.entries)) parts.push(`${obj.entries.length} entries`);
   if (Array.isArray(obj.matches)) parts.push(`${obj.matches.length} matches`);
-  if (obj.path) parts.push(String(obj.path));
+  const label = targetLabel(obj, "");
+  if (label) parts.push(label);
   if (obj.exit_code !== undefined && obj.exit_code !== null) parts.push(`exit ${obj.exit_code}`);
   if (obj.already_available || obj.already_searched) parts.push("already available");
   return parts.length ? oneLine(parts.join(" · "), 300) : oneLine(safeJson(obj), 300);

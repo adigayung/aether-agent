@@ -88,6 +88,35 @@ function safeJson(value) {
   }
 }
 
+// Rentang baris (1-based, inklusif) dari hasil tool `read_file`/`edit_file`.
+// Return '' bila payload TIDAK membawa rentang (baca file utuh, outline, atau
+// tool lain) -> pemanggil menampilkan path apa adanya (tidak memaksa).
+// Sumber data: payload observation sudah membawa `start_line`/`end_line`
+// (read_file: filesystem.py ReadFileTool.execute; edit_file: workspace.py
+// EditFileTool.execute -> result["start_line"/"end_line"]).
+function lineRange(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  const start = Number(obj.start_line);
+  const end = Number(obj.end_line);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return "";
+  if (start < 1 || end < start) return "";
+  return `${start}-${end}`;
+}
+
+// Label target activity: `path:start-end` (baca rentang), `path (outline)`
+// (mode structure), `path:1-total` (baca file utuh), atau `path` saja bila
+// data rentang tidak tersedia.
+function targetLabel(obj, fallbackPath) {
+  const path = String((obj && obj.path) || fallbackPath || "");
+  if (!path) return "";
+  const range = lineRange(obj);
+  if (range) return `${path}:${range}`;
+  if (obj && typeof obj.outline === "string") return `${path} (outline)`;
+  const total = obj ? Number(obj.total_lines) : NaN;
+  if (Number.isFinite(total) && total > 0) return `${path}:1-${total}`;
+  return path;
+}
+
 // Ringkasan isi observation (field kunci) — konsisten dengan preview UI.
 function rawPreview(content) {
   if (content == null) return "";
@@ -98,7 +127,8 @@ function rawPreview(content) {
   if (typeof obj.total_lines === "number") parts.push(`${obj.total_lines} lines`);
   if (Array.isArray(obj.entries)) parts.push(`${obj.entries.length} entries`);
   if (Array.isArray(obj.matches)) parts.push(`${obj.matches.length} matches`);
-  if (obj.path) parts.push(String(obj.path));
+  const label = targetLabel(obj, "");
+  if (label) parts.push(label);
   if (obj.exit_code !== undefined && obj.exit_code !== null) parts.push(`exit ${obj.exit_code}`);
   if (obj.already_available || obj.already_searched) parts.push("already available");
   return parts.length ? oneLine(parts.join(" · "), 300) : oneLine(safeJson(obj), 300);
@@ -182,7 +212,9 @@ export function formatActivityLines(events) {
   return out;
 }
 
-// Repeated activity: file yang dibaca (read_file) lebih dari sekali.
+// Repeated activity: pembacaan (read_file) yang benar-benar diulang.
+// Kunci hitungan = path + RENTANG baris: membaca file yang sama dengan rentang
+// BERBEDA bukan repeated; hanya rentang yang sama persis yang dihitung ulang.
 // Logika SAMA dengan perhitungan baris "Repeated activity" di Activity UI
 // (counting dilakukan frontend atas events yang sama; tanpa backend baru).
 export function countRepeatedActivity(events) {
@@ -193,14 +225,17 @@ export function countRepeatedActivity(events) {
     const d = e.data || {};
     if (String(d.tool || "") !== "read_file") continue;
     const obj = asObject(d.content);
-    const path = (obj && obj.path) || d.target || "";
+    const path = String((obj && obj.path) || d.target || "");
     if (!path) continue;
-    const key = String(path);
-    counts.set(key, (counts.get(key) || 0) + 1);
+    const range = lineRange(obj);
+    const label = obj ? targetLabel(obj, path) : path;
+    const entry = counts.get(label) || { path, range, label, count: 0 };
+    entry.count += 1;
+    counts.set(label, entry);
   }
   const items = [];
-  counts.forEach((count, path) => {
-    if (count > 1) items.push({ path, count });
+  counts.forEach((entry) => {
+    if (entry.count > 1) items.push({ ...entry });
   });
   items.sort((a, b) => b.count - a.count);
   const total = items.reduce((acc, item) => acc + item.count, 0);
@@ -210,7 +245,7 @@ export function countRepeatedActivity(events) {
 function buildRepeatedSection(events) {
   const { items, total } = countRepeatedActivity(events);
   const body = items.length
-    ? `${items.map((i) => `- ${i.path} × ${i.count}`).join("\n")}\n\nTotal repeated activity: ${total}`
+    ? `${items.map((i) => `- ${i.label || i.path} × ${i.count}`).join("\n")}\n\nTotal repeated activity: ${total}`
     : "No repeated activity.";
   return `[REPEATED ACTIVITY]\n\n${body}`;
 }
