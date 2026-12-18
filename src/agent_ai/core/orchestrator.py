@@ -821,6 +821,63 @@ class AgentOrchestrator:
             total += max(1, len(payload) // _KNOWLEDGE_CHARS_PER_TOKEN)
         return total
 
+    def _context_token_composition(
+        self,
+        messages: List[Any],
+        tools: List[ToolDefinition],
+    ) -> Dict[str, Any]:
+        """Komposisi PERKIRAAN token pesan yang AKAN dikirim ke provider.
+
+        MURNI OBSERVABILITY: hanya membaca daftar pesan, tidak mengubah urutan,
+        isi, atau objek pesan apa pun. Estimator memakai penghitung yang SUDAH
+        ada di project (`ConversationHistory._estimate_tokens` = len/4 + 4 per
+        pesan; `_tool_definitions_tokens` untuk skema tool), jadi konsisten
+        dengan keputusan anggaran yang ada.
+
+        Nama key SENGAJA tidak memuat substring "token" agar tidak terkena
+        redaksi `sanitize_payload` (pola yang sama dengan key context lain),
+        sehingga angkanya tetap terbaca di activity/report.
+        """
+        system = 0
+        user = 0
+        assistant = 0
+        tool_results = 0
+        by_tool: Dict[str, int] = {}
+        message_count = 0
+        tool_result_count = 0
+        for message in messages or []:
+            tokens = ConversationHistory._estimate_tokens(message)
+            role = getattr(message, "role", "") or ""
+            message_count += 1
+            if role == "system":
+                system += tokens
+            elif role == "assistant":
+                assistant += tokens
+            elif role == "tool":
+                tool_results += tokens
+                tool_result_count += 1
+                tool_name = getattr(message, "name", None) or "unknown"
+                by_tool[tool_name] = by_tool.get(tool_name, 0) + tokens
+            else:
+                # "user" (dan role tak dikenal) dihitung sebagai pesan user/task.
+                user += tokens
+        tool_schemas = int(self._tool_definitions_tokens(tools))
+        return {
+            "context_composition": {
+                "system": int(system),
+                "tool_schemas": int(tool_schemas),
+                "user": int(user),
+                "assistant": int(assistant),
+                "tool_results": int(tool_results),
+                "tool_results_by_tool": {
+                    str(name): int(val) for name, val in sorted(by_tool.items())
+                },
+            },
+            "context_composition_estimator": "heuristic_chars_div_4",
+            "context_message_count": int(message_count),
+            "context_tool_result_count": int(tool_result_count),
+        }
+
     def _compile_context_messages(
         self,
         history: ConversationHistory,
@@ -845,11 +902,13 @@ class AgentOrchestrator:
         # conversation di-bypass. Ini konsisten dengan jalur budget=None.
         from agent_ai.config.settings import compression_enabled
         if not compression_enabled():
-            return history.to_provider_format(), {}
+            composition = self._context_token_composition(history.messages, tools)
+            return history.to_provider_format(), composition
 
         budget, budget_source = self._context_budget_decision()
         if budget is None:
-            return history.to_provider_format(), {}
+            composition = self._context_token_composition(history.messages, tools)
+            return history.to_provider_format(), composition
 
         overhead = self._tool_definitions_tokens(tools)
         before = history.estimate_tokens()
@@ -899,6 +958,11 @@ class AgentOrchestrator:
         stats.update({key: int(val) for key, val in comp_stats.items()})
         stats.update({key: int(val) for key, val in span_stats.items()})
         stats.update({key: int(val) for key, val in dup_stats.items()})
+        # Komposisi PERKIRAAN token pesan yang benar-benar dikirim round ini
+        # (observability murni; tidak mengubah pesan/urutan). Mencakup jumlah
+        # pesan, jumlah tool result, dan berapa yang disusutkan dedup read_file
+        # (key `context_read_duplicates_shrunk` sudah ada di dup_stats).
+        stats.update(self._context_token_composition(compiled, tools))
         return [message.to_provider_dict() for message in compiled], stats
 
     # ------------------------------------------------------------------ #

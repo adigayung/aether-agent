@@ -83,6 +83,13 @@ _NON_SECRET_KEY_EXEMPTIONS = frozenset(
         "context_after",
         "context_after_tokens",
         "context_tokens",
+        # Komposisi perkiraan token per round (observability murni) +
+        # penghitung pesan/tool result pada round itu.
+        "context_composition",
+        "context_composition_estimator",
+        "context_message_count",
+        "context_tool_result_count",
+        "context_read_duplicates_shrunk",
         "context_window",
         "context_budget_source",
         "knowledge_budget_tokens",
