@@ -39,7 +39,7 @@ import hashlib
 import json
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from agent_ai.core.bible_lifecycle import (
@@ -861,6 +861,12 @@ class AgentOrchestrator:
         compiled = history.compile_compacted_messages(
             budget, overhead_tokens=overhead, stats=comp_stats
         )
+        # Susutkan duplikat read_file di SALINAN compiled: beberapa bacaan
+        # identik (path + rentang sama, atau outline gate yang sama) hanya
+        # menyisakan yang PALING BARU utuh; yang lama jadi stub pendek yang
+        # menyebut basi/duplikat. Riwayat asli TIDAK diubah.
+        dup_stats: Dict[str, int] = {}
+        compiled = self._shrink_duplicate_read_file_spans(compiled, stats=dup_stats)
         # Selaraskan cache retrieval dengan ISI konteks yang benar-benar dikirim
         # ke LLM. Tanpa ini, dedup read/search bisa mengklaim sumber "sudah
         # tersedia" padahal detailnya baru saja dibuang oleh compaction
@@ -892,6 +898,7 @@ class AgentOrchestrator:
         # retrieval. Semua angka, tanpa isi konten.
         stats.update({key: int(val) for key, val in comp_stats.items()})
         stats.update({key: int(val) for key, val in span_stats.items()})
+        stats.update({key: int(val) for key, val in dup_stats.items()})
         return [message.to_provider_dict() for message in compiled], stats
 
     # ------------------------------------------------------------------ #
@@ -1013,6 +1020,139 @@ class AgentOrchestrator:
         if start < 1 or end < start:
             return None
         return (str(path), start, end)
+
+    @staticmethod
+    def _read_content_identity(
+        content: Optional[str],
+    ) -> Optional[Tuple[Tuple[Any, ...], str, str]]:
+        """Identitas bacaan read_file BERISI untuk penyusutan duplikat.
+
+        Returns:
+            ((kind, path, ...), digest, label) atau None bila pesan bukan
+            bacaan berisi. Stub `already_available` (tanpa `content`) dan
+            payload error/listing TIDAK dianggap bacaan isi.
+
+            - kind "span": identitas (path, start_line, end_line) dari hasil
+              read berisi (`content` ada).
+            - kind "outline": identitas (path, content_hash) untuk outline
+              hasil gate (content_stub + outline) atau mode='structure'.
+
+            digest = `content_hash` bila ada, kalau tidak sha1 dari isi.
+        """
+        if not content:
+            return None
+        try:
+            data = json.loads(content)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        path = data.get("path")
+        if not path:
+            return None
+        path = str(path)
+        explicit_hash = data.get("content_hash")
+        explicit_hash = str(explicit_hash) if explicit_hash else None
+
+        # --- bacaan rentang berisi ---------------------------------------- #
+        raw_content = data.get("content")
+        if isinstance(raw_content, str) and not data.get("content_stub"):
+            total = data.get("total_lines")
+            start = data.get("start_line")
+            end = data.get("end_line")
+            if start is None and end is None:
+                if isinstance(total, int) and total > 0:
+                    start, end = 1, total
+                else:
+                    return None
+            else:
+                start = 1 if start is None else start
+                if end is None:
+                    if isinstance(total, int) and total > 0:
+                        end = total
+                    else:
+                        return None
+            try:
+                start_i, end_i = int(start), int(end)
+            except (TypeError, ValueError):
+                return None
+            if start_i < 1 or end_i < start_i:
+                return None
+            digest = explicit_hash or hashlib.sha1(
+                raw_content.encode("utf-8", errors="replace")
+            ).hexdigest()
+            label = f"baris {start_i}-{end_i}"
+            return (("span", path, start_i, end_i), digest, label)
+
+        # --- outline (gate stub berulang / mode='structure') --------------- #
+        outline = data.get("outline")
+        if isinstance(outline, str) and outline and not (
+            data.get("already_available") or data.get("already_read")
+        ):
+            digest = explicit_hash or hashlib.sha1(
+                outline.encode("utf-8", errors="replace")
+            ).hexdigest()
+            return (("outline", path, digest), digest, "outline")
+
+        return None
+
+    def _shrink_duplicate_read_file_spans(
+        self,
+        compiled: List[Any],
+        stats: Optional[Dict[str, int]] = None,
+    ) -> List[Any]:
+        """Susutkan duplikat hasil read_file di SALINAN compiled (history utuh).
+
+        Dua pesan read_file dengan path + rentang (atau outline) yang SAMA
+        PERSIS: yang PALING BARU dipertahankan utuh, yang lama diganti stub
+        pendek (menyebut path, rentang, dan bahwa isinya digantikan bacaan
+        terbaru — basi bila digest berbeda, duplikat bila sama). Rentang yang
+        hanya beririsan sebagian TIDAK disentuh. Pesan TIDAK dihapus; role,
+        name, dan tool_call_id tidak diubah; pesan assistant tool_calls
+        pasangannya tidak disentuh.
+        """
+        if stats is not None:
+            stats["context_read_duplicates_shrunk"] = 0
+        items: List[Tuple[int, Tuple[Any, ...], str, str]] = []
+        for index, message in enumerate(compiled):
+            if getattr(message, "role", None) != "tool":
+                continue
+            if (getattr(message, "name", None) or "") != "read_file":
+                continue
+            parsed = self._read_content_identity(message.content)
+            if parsed is None:
+                continue
+            key, digest, label = parsed
+            items.append((index, key, digest, label))
+        latest_by_key: Dict[Tuple[Any, ...], int] = {}
+        for index, key, _digest, _label in items:
+            latest_by_key[key] = index
+        result = list(compiled)
+        shrunk = 0
+        for index, key, digest, label in items:
+            latest_index = latest_by_key[key]
+            if index == latest_index:
+                continue
+            latest_digest = next(
+                d for i, k, d, _l in items if i == latest_index
+            )
+            path = key[1]
+            if digest != latest_digest:
+                reason = (
+                    f"versi lama sudah basi karena file berubah "
+                    f"(digest {digest[:12]} != {latest_digest[:12]})"
+                )
+            else:
+                reason = "duplikat dari bacaan terbaru (isi sama)"
+            stub = (
+                f"[read_file duplikat] '{path}' {label}: isi digantikan "
+                f"bacaan terbaru yang utuh di konteks; {reason}."
+            )
+            result[index] = replace(result[index], content=stub)
+            shrunk += 1
+        if stats is not None:
+            stats["context_read_duplicates_shrunk"] = shrunk
+        return result
 
     @staticmethod
     def _search_result_key(content: Optional[str]) -> Optional[Tuple[str, str, int]]:
