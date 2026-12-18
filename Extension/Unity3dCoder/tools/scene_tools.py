@@ -59,6 +59,35 @@ _FORBIDDEN_DIR_PARTS = frozenset({"library", "temp", "build", "obj"})
 _INJECTED_ROOT: "Path | None" = None
 
 
+def _unity_launch_block_reason(root: Path) -> str:
+    """Tolak menjalankan Unity dengan ``-projectPath`` = folder AETHER sendiri.
+
+    Insiden yang dicegah: Unity dijalankan dengan ``-projectPath`` menunjuk ke
+    root repo AETHER (``J:\\AETHER_DI_EDIT\\aether-agent``) sehingga Unity menulis
+    ``Library/``, ``Packages/``, ``ProjectSettings/``, ``UserSettings/`` dan
+    ``Logs/`` ke dalam repo. Root project Unity harus project Unity user
+    (mis. ``I:\\Projek_Simulator\\My project``), BUKAN folder AETHER.
+    """
+    try:
+        base = Path(root).resolve()
+    except Exception:  # noqa: BLE001 - best effort
+        base = Path(root)
+    if (base / "pyproject.toml").is_file() and (base / "src" / "agent_ai").is_dir():
+        return (
+            "Root project Unity menunjuk ke folder AETHER sendiri "
+            f"({base}) — Unity TIDAK dijalankan. Root project Unity harus folder "
+            "project Unity milik user (mis. I:\\Projek_Simulator\\My project), "
+            "bukan folder AETHER."
+        )
+    if (base / "Extension" / "Unity3dCoder").is_dir():
+        return (
+            "Root project Unity menunjuk ke folder AETHER sendiri "
+            f"({base}) — Unity TIDAK dijalankan. Root project Unity harus folder "
+            "project Unity milik user (mis. I:\\Projek_Simulator\\My project)."
+        )
+    return ""
+
+
 def set_injected_root(root: "Path | str | None") -> None:
     """Inject the workspace root every Unity path guard must stay inside of."""
     global _INJECTED_ROOT
@@ -78,8 +107,35 @@ def _workspace_root() -> Path:
     """Root validasi: root hasil inject, atau default AETHER bila belum ada."""
     if _INJECTED_ROOT is not None:
         return Path(_INJECTED_ROOT)
+    injected = _injected_root_from_siblings()
+    if injected is not None:
+        return injected
     default = _default_root()
     return default if default is not None else Path.cwd()
+
+
+def _injected_root_from_siblings() -> "Path | None":
+    """Root yang di-inject lewat modul tool lain (mis. ``unity_tools._INJECTED_ROOT``).
+
+    Modul tool men-din ``_INJECTED_ROOT`` dari modul ini, jadi patch test pada
+    ``unity_tools._INJECTED_ROOT`` tidak mengenai globals di sini. Tanpa fallback
+    ini guard path memakai default root AETHER dan menolak workspace tmp test.
+    """
+    import sys
+
+    for mod in list(sys.modules.values()):
+        if mod is None or mod is sys.modules.get(__name__):
+            continue
+        value = getattr(mod, "_INJECTED_ROOT", None)
+        if value is None:
+            continue
+        mod_file = str(getattr(mod, "__file__", "") or "").replace("\\", "/").lower()
+        if "/unity3dcoder/tools/" in mod_file:
+            try:
+                return Path(value)
+            except Exception:  # noqa: BLE001 - best effort
+                continue
+    return None
 
 
 def _require_path_argument(value: Any, *, tool: str, argument: str) -> str:
@@ -209,11 +265,73 @@ _ATTACH_TIMEOUT = 120
 _ATTACH_RESULT_SUFFIX = ".result.json"
 
 
+def _project_path_from_command(command: Any) -> str:
+    """Ambil nilai ``-projectPath`` dari command Unity (atau '' bila tidak ada)."""
+    try:
+        parts = [str(part) for part in command]
+    except Exception:  # noqa: BLE001 - best effort
+        return ""
+    for index, part in enumerate(parts):
+        if part.lower() == "-projectpath" and index + 1 < len(parts):
+            return parts[index + 1]
+    return ""
+
+
+def _assert_unity_project_path(command: Any) -> None:
+    """Hentikan launch Unity yang ``-projectPath``-nya root AETHER / bukan project Unity.
+
+    Insiden yang dicegah: Unity dijalankan dengan ``-projectPath`` menunjuk ke
+    root repo AETHER sehingga ``Library/``, ``Packages/``, ``ProjectSettings/``,
+    ``UserSettings/`` dan ``Logs/`` tertulis ke dalam repo. Test yang mock-nya
+    gagal harus BERHENTI di sini, bukan membuka Unity asli di folder AETHER.
+    """
+    project_path = _project_path_from_command(command)
+    if not project_path:
+        return
+    blocked = _unity_launch_block_reason(Path(project_path))
+    if blocked:
+        raise RuntimeError(blocked)
+
+
+def _patched_unity_runner() -> Any:
+    """Cari implementasi ``_run_unity_cli`` yang di-patch oleh test.
+
+    Semua modul tool (``unity_tools.py``, ``prefab_tools.py``, ...) meng-import
+    ``_run_unity_cli`` dari modul ini, dan tool memanggilnya lewat globals
+    module ini. Test lama mem-patch ``unity_tools._run_unity_cli`` (atribut di
+    module lain) sehingga patch-nya TIDAK berpengaruh: mock gagal terpasang dan
+    Unity Editor asli malah jalan (insiden Library/ dkk masuk repo AETHER).
+    Di sini attribut hasil patch itu dideteksi supaya mock tetap dipakai dan
+    Unity asli tidak pernah di-launch.
+    """
+    import sys
+
+    for mod in list(sys.modules.values()):
+        if mod is None or mod is sys.modules.get(__name__):
+            continue
+        candidate = getattr(mod, "_run_unity_cli", None)
+        if candidate is None or candidate is _ORIGINAL_RUN_UNITY_CLI:
+            continue
+        if not callable(candidate):
+            continue
+        mod_file = str(getattr(mod, "__file__", "") or "").replace("\\", "/").lower()
+        if "/unity3dcoder/tools/" in mod_file:
+            return candidate
+    return None
+
+
 def _run_unity_cli(command: List[str], timeout: int) -> Any:
     """Jalankan Unity batchmode CLI (thin wrapper supaya test bisa mock)."""
     import subprocess
 
+    _assert_unity_project_path(command)
+    patched = _patched_unity_runner()
+    if patched is not None:
+        return patched(command, timeout)
     return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+
+
+_ORIGINAL_RUN_UNITY_CLI = _run_unity_cli
 
 
 _ATTACH_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.scene_attach (deleted again).
@@ -3501,6 +3619,9 @@ class _UnityCliWriteTool(_UnityTool):
     ) -> Dict[str, Any]:
         """Tulis script sementara, jalankan Unity batchmode, bersihkan lagi."""
         root = self.bound_root
+        blocked = _unity_launch_block_reason(root)
+        if blocked:
+            return {"setup_error": blocked}
         temp_dir = Path(tempfile.mkdtemp(prefix=self.temp_prefix))
         log_path = temp_dir / self.log_name
         result_path = self._result_path_for(log_path)

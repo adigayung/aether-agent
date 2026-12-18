@@ -376,6 +376,21 @@ class Unity3dCoderExtension(Extension):
                 )
         except Exception:
             pass
+        # FIX: asset-inspect — tool READ-ONLY ``asset_inspect_fbx`` (baca isi FBX -> JSON).
+        # Additive, modul terpisah, loop lama tidak diubah.
+        try:
+            inspect_module = _load_local(
+                "tools/asset_inspect_tools.py", "tools.asset_inspect_tools"
+            )
+            inspect_builder = getattr(
+                inspect_module, "build_asset_inspect_fbx_tool", None
+            )
+            if callable(inspect_builder):
+                tools = list(tools) + [
+                    inspect_builder(self.get_service(context), root=root)
+                ]
+        except Exception:
+            pass
         registered: List[Any] = []
         for tool in tools:
             try:

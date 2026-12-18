@@ -48,3 +48,15 @@ data/backup/
 # tetapi seluruh isi/subfolder project tidak di-upload.
 projects/*
 !projects/.gitkeep
+
+# Unity project artifacts (BUKAN bagian source AETHER)
+# Jangan pernah ikut ke repo: folder ini muncul bila Unity Editor
+# dijalankan dengan -projectPath menunjuk ke root repo AETHER.
+Library/
+Packages/
+ProjectSettings/
+UserSettings/
+Temp/
+Logs/
+obj/
+.tmp_probe/

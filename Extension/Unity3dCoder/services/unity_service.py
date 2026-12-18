@@ -1228,6 +1228,36 @@ class Unity3dCoderService:
     # compile_check helpers
     # -----------------------------------------------------------------
     @staticmethod
+    def _guard_project_path(root: Any) -> None:
+        """Tolak menjalankan Unity dengan ``-projectPath`` = folder AETHER sendiri.
+
+        Insiden yang dicegah: Unity dijalankan dengan ``-projectPath`` menunjuk
+        ke root repo AETHER sehingga ``Library/``, ``Packages/``,
+        ``ProjectSettings/``, ``UserSettings/`` dan ``Logs/`` tertulis ke repo.
+        Root project Unity harus project Unity milik user (mis.
+        ``I:\\Projek_Simulator\\My project``).
+        """
+        base = Path(root)
+        try:
+            base = base.resolve()
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+        if (base / "pyproject.toml").is_file() and (base / "src" / "agent_ai").is_dir():
+            raise _UnityScanError(
+                "Root project Unity menunjuk ke folder AETHER sendiri "
+                f"({base}) — Unity TIDAK dijalankan. Root project Unity harus "
+                "folder project Unity milik user (mis. "
+                "I:\\Projek_Simulator\\My project), bukan folder AETHER."
+            )
+        if (base / "Extension" / "Unity3dCoder").is_dir():
+            raise _UnityScanError(
+                "Root project Unity menunjuk ke folder AETHER sendiri "
+                f"({base}) — Unity TIDAK dijalankan. Root project Unity harus "
+                "folder project Unity milik user (mis. "
+                "I:\\Projek_Simulator\\My project)."
+            )
+
+    @staticmethod
     def _kill_process(process: Any) -> None:
         """Kill a Unity process that overran the timeout (best effort)."""
         try:
@@ -1331,6 +1361,7 @@ class Unity3dCoderService:
         ]
 
         timeout = self._compile_timeout if self._compile_timeout > 0 else 300
+        self._guard_project_path(root)
         try:
             process = subprocess.Popen(
                 command,
@@ -1595,6 +1626,7 @@ class Unity3dCoderService:
 
         timeout = self._compile_timeout if self._compile_timeout > 0 else 300
 
+        self._guard_project_path(root)
         wrote_script = False
         try:
             try:
