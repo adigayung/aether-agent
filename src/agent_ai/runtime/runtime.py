@@ -560,6 +560,10 @@ class AgentRuntime:
         self._working_state_manager = WorkingStateManager()
         self._working_state_manager.set_goal(prepared.task)
 
+        # Pencatatan murni: akumulasi komposisi token SELAMA task ini.
+        # Di-reset per task agar tidak bercampur dengan task sebelumnya.
+        self._current_context_composition: Optional[Dict[str, Any]] = None
+
         # Initialize living plan from TaskPlan (advisory-only, non-binding)
         if plan and plan.steps:
             for step in plan.steps:
@@ -1789,6 +1793,20 @@ class AgentRuntime:
 
         report_text = verbatim(result.result) if result.result is not None else None
 
+        # Pencatatan murni: ringkasan komposisi token task (ADDITIVE field, tidak
+        # mengubah `result`/status). Ditampilkan di activity/report.
+        composition = getattr(result, "context_composition", None)
+        composition_payload: Dict[str, Any] = {}
+        if isinstance(composition, dict) and composition.get("summary"):
+            composition_payload = {
+                "context_composition_summary": str(composition.get("summary")),
+                "context_composition": dict(composition.get("last") or {}),
+                "context_composition_rounds": int(composition.get("rounds", 0) or 0),
+                "context_composition_duplicates_shrunk": int(
+                    composition.get("duplicates_shrunk", 0) or 0
+                ),
+            }
+
         # Update AI Project Bible (sekali per task) lalu catat status akhir.
         # Task yang di-CANCEL TIDAK meng-update Bible: hasilnya parsial dan
         # tidak boleh menjadi knowledge project (hindari retry/learning).
@@ -1800,11 +1818,12 @@ class AgentRuntime:
                 "status": result.status.value,
                 "result": report_text,
                 "error": result.error,
+                **composition_payload,
             },
         )
 
         if result.status == RuntimeStatus.COMPLETED:
-            self._emit_event("task_completed", {"result": report_text})
+            self._emit_event("task_completed", {"result": report_text, **composition_payload})
         elif cancelled:
             # Event terminal AETHER existing (task_cancelled) supaya Task
             # History/Agent Activity mengetahui task dihentikan, bukan selesai.
@@ -2070,7 +2089,7 @@ class AgentRuntime:
         if result.status == AgentStatus.DONE:
             progress.completed_steps.append(prepared.task)
             progress.current_step = None
-            return RuntimeResult(
+            runtime_result = RuntimeResult(
                 status=RuntimeStatus.COMPLETED,
                 result=result.result,
                 error=None,
@@ -2078,11 +2097,15 @@ class AgentRuntime:
                 steps=[],
                 iterations=progress.iteration,
                 evidence=getattr(result, "evidence", None),
+                context_composition=getattr(result, "context_composition", None),
             )
+            self._current_context_composition = runtime_result.context_composition
+            self._emit_context_composition_event(runtime_result.context_composition)
+            return runtime_result
 
         progress.failed_step = prepared.task
         progress.current_step = None
-        return RuntimeResult(
+        runtime_result = RuntimeResult(
             status=RuntimeStatus.FAILED,
             result=None,
             error=result.error or "Task gagal.",
@@ -2090,6 +2113,37 @@ class AgentRuntime:
             steps=[],
             iterations=progress.iteration,
             evidence=getattr(result, "evidence", None),
+            context_composition=getattr(result, "context_composition", None),
+        )
+        self._current_context_composition = runtime_result.context_composition
+        self._emit_context_composition_event(runtime_result.context_composition)
+        return runtime_result
+
+    def _emit_context_composition_event(
+        self, context_composition: Optional[Dict[str, Any]]
+    ) -> None:
+        """Pancarkan ringkasan komposisi token task (pencatatan murni).
+
+        Hanya observability: tidak mengubah status, result, maupun loop.
+        """
+        if not isinstance(context_composition, dict):
+            return
+        summary = str(context_composition.get("summary") or "").strip()
+        if not summary:
+            return
+        # Ditulis ke Task Log (sumber Activity API); event tipe baru ini di luar
+        # EventType existing, jadi TIDAK dilewatkan session-store mapping agar
+        # tidak salah dipetakan menjadi `phase_changed` di UI live.
+        self._log(
+            "context_composition",
+            {
+                "summary": summary,
+                "context_composition": dict(context_composition.get("last") or {}),
+                "context_composition_rounds": int(context_composition.get("rounds", 0) or 0),
+                "context_composition_duplicates_shrunk": int(
+                    context_composition.get("duplicates_shrunk", 0) or 0
+                ),
+            },
         )
 
     def _run_single(

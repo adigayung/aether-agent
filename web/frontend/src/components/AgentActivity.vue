@@ -456,6 +456,19 @@ function describeEvent(e, index) {
       return { ...base, key: `notice-${index}`, kind: "notice", icon: "⚠", title: "Recovery started" };
     case "recovery_completed":
       return { ...base, key: `notice-${index}`, kind: "notice", icon: "✓", title: "Recovery completed" };
+    case "context_composition": {
+      // Ringkasan komposisi token task (pencatatan murni; tidak mengubah apa pun).
+      const summary = String(d.summary || "").trim();
+      if (!summary) return null;
+      return {
+        ...base,
+        key: `context-composition-${index}`,
+        kind: "notice",
+        icon: "∑",
+        title: "Token composition",
+        detailText: summary,
+      };
+    }
     case "policy_applied": {
       const req = d.requested_mode ? (d.requested_mode.charAt(0).toUpperCase() + d.requested_mode.slice(1)) : "Balanced";
       const eff = d.effective_mode ? (d.effective_mode.charAt(0).toUpperCase() + d.effective_mode.slice(1)) : "Balanced";

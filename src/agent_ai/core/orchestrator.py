@@ -194,6 +194,10 @@ class OrchestratorResult:
     # terstruktur (fakta langkah, BUKAN keputusan). None di jalur legacy/tanpa
     # evidence. Additive: tidak mengubah teks `result` maupun kontrak `status`.
     evidence: Optional[Dict[str, Any]] = None
+    # Akumulasi komposisi token (estimate) SELAMA satu task (pencatatan murni).
+    # Berisi total antar-round + komposisi round terakhir + jumlah round +
+    # total context_read_duplicates_shrunk. None bila tidak terkumpul.
+    context_composition: Optional[Dict[str, Any]] = None
 
     @property
     def success(self) -> bool:
@@ -877,6 +881,89 @@ class AgentOrchestrator:
             "context_message_count": int(message_count),
             "context_tool_result_count": int(tool_result_count),
         }
+
+    # ------------------------------------------------------------------ #
+    # Akumulasi komposisi token SELAMA satu task (observability murni)
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _new_context_composition_accumulator() -> Dict[str, Any]:
+        """Accumulator kosong untuk komposisi token satu task."""
+        return {
+            "system": 0,
+            "tool_schemas": 0,
+            "user": 0,
+            "assistant": 0,
+            "tool_results": 0,
+            "tool_results_by_tool": {},
+            "rounds": 0,
+            "duplicates_shrunk": 0,
+            "last": {},
+        }
+
+    @staticmethod
+    def _accumulate_context_composition(
+        accumulator: Dict[str, Any],
+        context_stats: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Jumlahkan komposisi satu round ke accumulator task.
+
+        MURNI pencatatan: hanya membaca `context_stats` (stats yang sama yang
+        dikirim ke event `provider_request`). Angka round terakhir disimpan
+        APA ADANYA di `last`. Tidak menyentuh pesan/urutan yang dikirim.
+        """
+        composition = (context_stats or {}).get("context_composition")
+        if not isinstance(composition, dict):
+            return accumulator
+        for key in ("system", "tool_schemas", "user", "assistant", "tool_results"):
+            try:
+                accumulator[key] = int(accumulator.get(key, 0)) + int(
+                    composition.get(key, 0) or 0
+                )
+            except Exception:  # noqa: BLE001 - pencatatan tidak boleh crash
+                continue
+        by_tool = composition.get("tool_results_by_tool")
+        if isinstance(by_tool, dict):
+            totals = accumulator.setdefault("tool_results_by_tool", {})
+            for name, val in by_tool.items():
+                try:
+                    totals[str(name)] = int(totals.get(str(name), 0)) + int(val or 0)
+                except Exception:  # noqa: BLE001
+                    continue
+        accumulator["rounds"] = int(accumulator.get("rounds", 0)) + 1
+        try:
+            shrunk = int((context_stats or {}).get("context_read_duplicates_shrunk", 0) or 0)
+        except Exception:  # noqa: BLE001
+            shrunk = 0
+        accumulator["duplicates_shrunk"] = int(
+            accumulator.get("duplicates_shrunk", 0)
+        ) + shrunk
+        accumulator["last"] = dict(composition)
+        return accumulator
+
+    @staticmethod
+    def _context_composition_summary(accumulator: Optional[Dict[str, Any]]) -> str:
+        """Ringkasan pendek komposisi token task (satu baris teks)."""
+        if not isinstance(accumulator, dict) or not accumulator.get("rounds"):
+            return ""
+        by_tool = accumulator.get("tool_results_by_tool") or {}
+        tool_parts = ", ".join(
+            f"{name} {int(val)}" for name, val in sorted(by_tool.items())
+        )
+        tool_results = int(accumulator.get("tool_results", 0) or 0)
+        if tool_parts:
+            tool_results_text = f"{tool_results} ({tool_parts})"
+        else:
+            tool_results_text = f"{tool_results}"
+        return (
+            "Token composition (estimate): "
+            f"system {int(accumulator.get('system', 0) or 0)}, "
+            f"tool_schemas {int(accumulator.get('tool_schemas', 0) or 0)}, "
+            f"user {int(accumulator.get('user', 0) or 0)}, "
+            f"assistant {int(accumulator.get('assistant', 0) or 0)}, "
+            f"tool_results {tool_results_text}, "
+            f"rounds {int(accumulator.get('rounds', 0) or 0)}, "
+            f"duplicates_shrunk total {int(accumulator.get('duplicates_shrunk', 0) or 0)}"
+        )
 
     def _compile_context_messages(
         self,
@@ -3462,6 +3549,9 @@ class AgentOrchestrator:
         # evidence/observability (TIDAK mengubah keputusan completion LLM).
         batch_budget_abort = False
         batch_budget_dropped = 0
+        # Pencatatan murni: akumulasi komposisi token SELAMA task ini saja.
+        # Di-reset di awal task (akumulator baru per pemanggilan loop).
+        token_composition = self._new_context_composition_accumulator()
 
         while not loop.is_finished:
             # Bible context lifecycle (murah & deterministik): sisipkan context
@@ -3503,6 +3593,9 @@ class AgentOrchestrator:
             # Runtime context compaction: kirim konteks yang BOUNDED, bukan
             # seluruh riwayat mentah. Task pendek dikembalikan apa adanya.
             messages, context_stats = self._compile_context_messages(history, tools)
+            # Pencatatan murni: jumlahkan komposisi round ini ke akumulasi task
+            # (tidak mengubah pesan/urutan yang dikirim ke provider).
+            self._accumulate_context_composition(token_composition, context_stats)
             emit_event(
                 self.event_sink,
                 "provider_request",
@@ -4082,6 +4175,16 @@ class AgentOrchestrator:
             evidence["verification_recovery_limit"] = int(
                 _MAX_VERIFICATION_RECOVERIES
             )
+        # Pencatatan murni: hasil akumulasi komposisi token task ini. Additive
+        # (tidak mengubah `result`, `status`, maupun pesan yang dikirim).
+        context_composition_result = dict(token_composition)
+        context_composition_result["summary"] = self._context_composition_summary(
+            token_composition
+        )
+        context_composition_result["last"] = dict(token_composition.get("last") or {})
+        context_composition_result["tool_results_by_tool"] = dict(
+            token_composition.get("tool_results_by_tool") or {}
+        )
         return OrchestratorResult(
             status=loop.status,
             result=loop.state.result,
@@ -4091,6 +4194,7 @@ class AgentOrchestrator:
             learning=learning,
             provider_error=provider_error,
             evidence=evidence,
+            context_composition=context_composition_result,
         )
 
     def _record_tool_result(

@@ -91,6 +91,9 @@ class RuntimeResult:
     # TERSTRUKTUR dari langkah agent (fakta, BUKAN keputusan). Additive; None di
     # jalur legacy/tanpa evidence. Tidak mengubah `result`/`status`.
     evidence: Optional[Dict[str, Any]] = None
+    # Pencatatan murni: akumulasi komposisi token (estimate) selama satu task.
+    # Additive; None bila tidak terkumpul. Tidak mengubah `result`/`status`.
+    context_composition: Optional[Dict[str, Any]] = None
 
     @property
     def success(self) -> bool:
@@ -108,4 +111,5 @@ class RuntimeResult:
             "validation_cycles": self.validation_cycles,
             "policy": self.policy,
             "evidence": self.evidence,
+            "context_composition": self.context_composition,
         }

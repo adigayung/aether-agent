@@ -129,6 +129,10 @@ function describeLine(e) {
       return `${prefix}Recovery started.`;
     case "recovery_completed":
       return `${prefix}Recovery completed.`;
+    case "context_composition": {
+      const summary = String(d.summary || "").trim();
+      return summary ? `${prefix}${oneLine(summary, LINE_MAX)}` : null;
+    }
     case "policy_applied": {
       const req = MODE_LABEL_COPY[d.requested_mode] || d.requested_mode || "Balanced";
       const eff = MODE_LABEL_COPY[d.effective_mode] || d.effective_mode || "Balanced";
