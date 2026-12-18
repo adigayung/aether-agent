@@ -178,6 +178,13 @@ def api_retry_failed_sleep() -> float:
 #: dipangkas di pintu masuk history (output mentah disimpan ke file cache).
 DEFAULT_TOOL_OUTPUT_GATE_MAX_CHARS = 4000
 DEFAULT_TOOL_OUTPUT_GATE_CACHE_DIR = ".aether/cache/tool_output"
+#: Ambang default (baris) untuk STUB read_file file besar yang dibaca utuh.
+#: File dengan total_lines >= ambang ini diganti outline (bukan isi penuh) di
+#: history. Longgar (800) agar file kecil/menengah tetap lewat utuh.
+DEFAULT_READ_FILE_STUB_MIN_LINES = 800
+#: Batas default jumlah match search_code yang masuk history (gate). Bila
+#: hasil melebihi batas, total match asli + daftar file tetap dilaporkan.
+DEFAULT_SEARCH_CODE_MAX_MATCHES = 25
 
 
 @dataclass(frozen=True)
@@ -190,20 +197,30 @@ class ToolOutputGateConfig:
         max_chars: ambang panjang output. Output <= max_chars masuk history
             apa adanya; output > max_chars dipangkas + disimpan ke file cache.
         cache_dir: directory cache (relatif terhadap root project target).
+        read_file_stub_enabled: ON/OFF stub read_file file besar (dibaca utuh).
+        read_file_stub_min_lines: ambang total baris file agar full-read
+            di-stub menjadi outline (default 800; di bawahnya lewat utuh).
+        search_code_max_matches: batas match search_code yang masuk history
+            (total match asli + daftar file tetap dilaporkan).
     """
 
     enabled: bool = True
     max_chars: int = DEFAULT_TOOL_OUTPUT_GATE_MAX_CHARS
     cache_dir: str = DEFAULT_TOOL_OUTPUT_GATE_CACHE_DIR
+    read_file_stub_enabled: bool = True
+    read_file_stub_min_lines: int = DEFAULT_READ_FILE_STUB_MIN_LINES
+    search_code_max_matches: int = DEFAULT_SEARCH_CODE_MAX_MATCHES
 
 
 def tool_output_gate_config() -> ToolOutputGateConfig:
     """Baca objek `tool_output_gate` dari `data/settings.json` (default AMAN).
 
-    Membaca field `enabled` (bool), `max_chars` (int > 0) dan `cache_dir`
-    (str tidak kosong). Bila file tidak ada / field tidak ada / nilainya tidak
-    valid, field tersebut jatuh ke default aman. Fungsi ini TIDAK pernah
-    melempar: selalu mengembalikan `ToolOutputGateConfig` valid.
+    Membaca field `enabled` (bool), `max_chars` (int > 0), `cache_dir`
+    (str tidak kosong), `read_file_stub_enabled` (bool),
+    `read_file_stub_min_lines` (int > 0) dan `search_code_max_matches` (int > 0).
+    Bila file tidak ada / field tidak ada / nilainya tidak valid, field tersebut
+    jatuh ke default aman. Fungsi ini TIDAK pernah melempar: selalu
+    mengembalikan `ToolOutputGateConfig` valid.
     """
     default = ToolOutputGateConfig()
     try:
@@ -217,6 +234,9 @@ def tool_output_gate_config() -> ToolOutputGateConfig:
     enabled = default.enabled
     max_chars = default.max_chars
     cache_dir = default.cache_dir
+    read_file_stub_enabled = default.read_file_stub_enabled
+    read_file_stub_min_lines = default.read_file_stub_min_lines
+    search_code_max_matches = default.search_code_max_matches
 
     if "enabled" in raw:
         value_b = raw["enabled"]
@@ -240,7 +260,44 @@ def tool_output_gate_config() -> ToolOutputGateConfig:
         if isinstance(value_s, str) and value_s.strip():
             cache_dir = value_s.strip()
 
-    return ToolOutputGateConfig(enabled=enabled, max_chars=max_chars, cache_dir=cache_dir)
+    if "read_file_stub_enabled" in raw:
+        value_b = raw["read_file_stub_enabled"]
+        if isinstance(value_b, bool):
+            read_file_stub_enabled = value_b
+        elif isinstance(value_b, int) and value_b in (0, 1):
+            read_file_stub_enabled = bool(value_b)
+        elif isinstance(value_b, str) and value_b.strip():
+            read_file_stub_enabled = value_b.strip().lower() not in {
+                "false",
+                "0",
+                "no",
+                "off",
+            }
+
+    if "read_file_stub_min_lines" in raw:
+        try:
+            value = int(raw["read_file_stub_min_lines"])
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            read_file_stub_min_lines = value
+
+    if "search_code_max_matches" in raw:
+        try:
+            value = int(raw["search_code_max_matches"])
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            search_code_max_matches = value
+
+    return ToolOutputGateConfig(
+        enabled=enabled,
+        max_chars=max_chars,
+        cache_dir=cache_dir,
+        read_file_stub_enabled=read_file_stub_enabled,
+        read_file_stub_min_lines=read_file_stub_min_lines,
+        search_code_max_matches=search_code_max_matches,
+    )
 
 
 # ---------------------------------------------------------------------------

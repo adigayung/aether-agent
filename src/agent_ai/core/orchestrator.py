@@ -953,6 +953,27 @@ class AgentOrchestrator:
     # Sinkronisasi cache retrieval <-> konteks (runtime compaction)
     # ------------------------------------------------------------------ #
     @staticmethod
+    def _read_stub_path(content: Optional[str]) -> Optional[str]:
+        """Path sebuah hasil read_file yang isinya DI-STUB gate (content_stub).
+
+        Stub gate (`content_stub: True`) mengganti isi file besar dengan outline,
+        sehingga isi MENTAH-nya TIDAK ada di konteks. Path-nya tetap dikembalikan
+        agar `_sync_retrieval_cache` dapat MENGHAPUS klaim "rentang tersedia"
+        untuk path itu: pembacaan rentang baris berikutnya harus mengirim teks
+        PERSIS (bukan stub `already_available` palsu).
+        """
+        if not content:
+            return None
+        try:
+            data = json.loads(content)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(data, dict) or not data.get("content_stub"):
+            return None
+        path = data.get("path")
+        return str(path) if path else None
+
+    @staticmethod
     def _read_result_span(content: Optional[str]) -> Optional[Tuple[str, int, int]]:
         """Ekstrak (path, start, end) dari hasil read_file yang MEMUAT isi.
 
@@ -1134,6 +1155,16 @@ class AgentOrchestrator:
         seen_paths = set()
         for message in history.messages:
             if message.role != "tool" or (message.name or "") != "read_file":
+                continue
+            # Full-read file besar yang DI-STUB gate: isi mentahnya TIDAK ada
+            # di konteks -> jangan klaim rentangnya "tersedia". Path tetap
+            # masuk `seen_paths` agar sinkronisasi MENGHAPUS klaim covered
+            # sehingga pembacaan rentang baris berikutnya mengirim teks PERSIS.
+            stub_path = self._read_stub_path(message.content)
+            if stub_path is not None:
+                seen_paths.add(stub_path)
+                if stats is not None:
+                    stats["context_spans_hidden"] += 1
                 continue
             span = self._read_result_span(message.content)
             if span is None:
@@ -3864,10 +3895,14 @@ class AgentOrchestrator:
             # `run_command`) tetap mentah. Ini murni penyaringan teks SEBELUM
             # masuk history: tidak mengubah compaction di `core/history.py` dan
             # tidak mengubah keputusan selesai/berhenti Agent.
+            gated_content = self._gate_tool_output_text(
+                payload.tool_name, payload.to_content()
+            )
+            self._invalidate_stub_read_cache(payload.tool_name, gated_content)
             history.append_tool_result(
                 payload.tool_call_id,
                 payload.tool_name,
-                self._gate_tool_output_text(payload.tool_name, payload.to_content()),
+                gated_content,
             )
             return
 
@@ -3964,6 +3999,30 @@ class AgentOrchestrator:
         except Exception as exc:  # noqa: BLE001 - gate tidak boleh menggagalkan task
             self._log_gate_failure(tool_name, exc, self._aether_root())
             return content
+
+    def _invalidate_stub_read_cache(self, tool_name: str, gated_content: str) -> None:
+        """Lepas klaim 'rentang tersedia' bila hasil read_file DI-STUB gate.
+
+        `ReadFileTool` mencatat rentang full-read sebagai 'sudah dikirim' -
+        tetapi bila gate mengganti isinya dengan stub outline, isi MENTAH itu
+        tidak ada di konteks. Tanpa pelepasan ini, `read_file(start_line=..)`
+        berikutnya dijawab stub `already_available` alih-alih teks PERSIS yang
+        dibutuhkan `edit_file`. Path-nya SAJA yang dilupakan (klaim search tetap).
+        Best-effort: kegagalan di sini tidak boleh menggagalkan task.
+        """
+        if str(tool_name or "") != "read_file":
+            return
+        try:
+            path = self._read_stub_path(gated_content)
+            if not path:
+                return
+            registry = getattr(self.executor, "registry", None)
+            cache = getattr(registry, "read_cache", None)
+            if cache is None:
+                return
+            cache.forget_path(path)
+        except Exception:  # noqa: BLE001 - helper tidak boleh crash
+            pass
 
     def _save_history_checkpoint(self, task_id: Optional[str], history: Any) -> None:
         """Simpan snapshot history ke disk setelah tool call selesai.

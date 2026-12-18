@@ -347,6 +347,21 @@ class ToolReadCache:
     # ------------------------------------------------------------------ #
     # Invalidation
     # ------------------------------------------------------------------ #
+    def forget_path(self, rel_path: Optional[str]) -> None:
+        """Lupakan rentang baca satu path SAJA (tanpa membuang klaim search).
+
+        Dipakai runtime saat hasil `read_file` file besar DI-STUB gate: isi
+        mentahnya tidak ada di konteks, sehingga rentang itu tidak boleh
+        diklaim "tersedia" (pembacaan rentang baris berikutnya harus mengirim
+        teks PERSIS). Klaim search/listing tidak disentuh.
+        """
+        if not rel_path:
+            return
+        with self._lock:
+            self._ranges.pop(rel_path, None)
+            self._covered.pop(rel_path, None)
+            self._sig.pop(rel_path, None)
+
     def invalidate(self, rel_path: Optional[str]) -> None:
         """Lupakan satu path (dipakai setelah mutasi file).
 

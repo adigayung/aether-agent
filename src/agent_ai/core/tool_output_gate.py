@@ -43,6 +43,7 @@ dan tidak pernah memperoleh datanya. Lihat `RETRIEVAL_STRUCTURED_TOOLS`.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime
 from pathlib import Path
@@ -54,25 +55,45 @@ DEFAULT_MAX_CHARS = 4000
 DEFAULT_CACHE_DIR = ".aether/cache/tool_output"
 #: Jumlah baris pertama yang diringkas ke history.
 SUMMARY_LINES = 20
+#: Ambang default (baris) untuk stub read_file file besar (fail-safe bila config
+#: tidak tersedia). Nilai efektif dibaca dari `data/settings.json`.
+DEFAULT_READ_FILE_STUB_MIN_LINES = 800
+#: Batas default match search_code yang masuk history.
+DEFAULT_SEARCH_CODE_MAX_MATCHES = 25
+#: Jumlah baris outline maksimum di dalam stub (agar stub tetap hemat token).
+_OUTLINE_MAX_ROWS = 120
+
+#: Tool yang output-nya payload JSON retrieval terstruktur (di-parse dedup).
+RETRIEVAL_STRUCTURED_TOOLS: Tuple[str, ...] = ("read_file", "search_code", "list_files")
+#: Tool MUTASI: output-nya SELALU lewat utuh (diff/hasil edit tidak boleh
+#: dipangkas/di-stub karena dipakai model untuk verifikasi perubahan).
+MUTATING_TOOLS: Tuple[str, ...] = (
+    "edit_file",
+    "write_file",
+    "delete_file",
+    "move_file",
+)
+#: Tool MULTIMODAL: output-nya SELALU lewat utuh (part gambar tidak boleh
+#: dipangkas/di-stub agar Agent benar-benar melihat gambar).
+MULTIMODAL_TOOLS: Tuple[str, ...] = ("view_image",)
 
 #: Penanda kegagalan yang membuat output `run_command` TIDAK boleh dipangkas.
 RAW_PASSTHROUGH_MARKERS: Tuple[str, ...] = ("FAILED", "Error", "Traceback")
 #: Tool yang outputnya bisa memuat bukti kegagalan/validasi.
 RAW_PASSTHROUGH_TOOL = "run_command"
 
-#: Tool hasil RETRIEVAL TERSTRUKTUR yang outputnya adalah PAYLOAD JSON yang
-#: di-parse runtime retrieval-dedup (`AgentOrchestrator._read_result_span` /
-#: `_search_result_key` / `_listing_result_key`, dipakai
-#: `_sync_retrieval_cache`) untuk menjaga koherensi "isi masih ada di konteks".
-#: Memangkas output tool ini membuat runtime TIDAK dapat mengenali hasil
-#: retrieval (json.loads gagal) sehingga dedup menganggap isi "sudah tersedia"
-#: terus-menerus -> Agent hanya menerima stub dan tidak pernah memperoleh
-#: datanya (regresi yang dikunci `tests/test_context_continuity.py` dan
-#: `tests/test_repeated_read_eviction.py`). Karena itu output tool ini TIDAK
-#: dipangkas di gate; tekanan tokennya sudah ditangani compaction deterministik
-#: existing + dedup retrieval. Tool lain (mis. `run_command`, diff `edit_file`)
-#: TETAP dipangkas.
-RETRIEVAL_STRUCTURED_TOOLS: Tuple[str, ...] = ("read_file", "search_code", "list_files")
+#: Tool hasil RETRIEVAL TERSTRUKTUR (lihat `RETRIEVAL_STRUCTURED_TOOLS` di atas):
+#: payload JSON-nya adalah kontrak retrieval-dedup runtime. SEBELUMNYA ketiga
+#: tool ini sepenuhnya dikecualikan dari gate; sekarang penekanan tokennya
+#: ditangani SELEKTIF tanpa merusak kontrak JSON:
+#:   - `read_file` file BESAR yang dibaca UTUH -> `content` diganti STUB outline
+#:     (JSON tetap sama + metadata path/span/hash/total_lines tetap ada);
+#:     read rentang baris SELALU lewat utuh; baca ulang identik -> stub pendek.
+#:   - `search_code` hasil kebanyakan -> match dibatasi + total_match_asli +
+#:     `files` dilaporkan (tidak potong diam-diam).
+#:   - `list_files` tetap lewat utuh.
+#: Error, tool mutasi, multimodal, `run_command` yang memuat penanda kegagalan
+#: TETAP lewat utuh (passthrough lama dipertahankan).
 
 #: Atribut root yang mungkin dipakai objek brain/intelligence (best-effort).
 _ROOT_ATTRS: Tuple[str, ...] = ("root", "project_root", "root_dir", "project_dir")
@@ -80,19 +101,46 @@ _ROOT_ATTRS: Tuple[str, ...] = ("root", "project_root", "root_dir", "project_dir
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-def _config() -> Tuple[bool, int, str]:
-    """Ambil (enabled, max_chars, cache_dir) dari `data/settings.json`.
+def _config() -> Tuple[bool, int, str, bool, int, int]:
+    """Ambil konfigurasi gate dari `data/settings.json`.
 
     Selalu mengembalikan nilai valid: bila config tidak tersedia/korup, jatuh
-    ke default aman (enabled=True, max_chars=4000, cache_dir default).
+    ke default aman (enabled=True, max_chars=4000, cache_dir default, stub
+    read_file aktif dengan ambang 800 baris, search_code 25 match).
     """
     try:
         from agent_ai.config.settings import tool_output_gate_config
 
         cfg = tool_output_gate_config()
-        return bool(cfg.enabled), int(cfg.max_chars), str(cfg.cache_dir)
+        return (
+            bool(cfg.enabled),
+            int(cfg.max_chars),
+            str(cfg.cache_dir),
+            bool(getattr(cfg, "read_file_stub_enabled", True)),
+            int(
+                getattr(
+                    cfg,
+                    "read_file_stub_min_lines",
+                    DEFAULT_READ_FILE_STUB_MIN_LINES,
+                )
+            ),
+            int(
+                getattr(
+                    cfg,
+                    "search_code_max_matches",
+                    DEFAULT_SEARCH_CODE_MAX_MATCHES,
+                )
+            ),
+        )
     except Exception:  # noqa: BLE001 - config tidak boleh menggagalkan loop
-        return True, DEFAULT_MAX_CHARS, DEFAULT_CACHE_DIR
+        return (
+            True,
+            DEFAULT_MAX_CHARS,
+            DEFAULT_CACHE_DIR,
+            True,
+            DEFAULT_READ_FILE_STUB_MIN_LINES,
+            DEFAULT_SEARCH_CODE_MAX_MATCHES,
+        )
 
 
 def _fallback_root() -> Path:
@@ -217,6 +265,286 @@ def _is_raw_passthrough(tool_name: str, output_text: str) -> bool:
     return any(marker in output_text for marker in RAW_PASSTHROUGH_MARKERS)
 
 
+# --------------------------------------------------------------------------- #
+# Retrieval structuring (read_file / search_code) — pengganti pengecualian buta
+# --------------------------------------------------------------------------- #
+def _sha1(text: str) -> str:
+    """Hash pendek (sha1 hex) untuk metadata konten; tidak pernah melempar."""
+    import hashlib
+
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+
+
+def _ast_python_outline(source: str) -> str:
+    """Outline class/function + nomor baris via `ast` (khusus file .py)."""
+    import ast
+
+    try:
+        tree = ast.parse(source)
+    except Exception:  # noqa: BLE001 - source tidak valid -> outline kosong
+        return ""
+
+    rows: list[str] = []
+
+    def _walk(nodes, indent: str) -> None:
+        for node in nodes:
+            if isinstance(node, ast.ClassDef):
+                rows.append(f"{indent}class {node.name}  line {node.lineno}")
+                _walk(node.body, indent + "  ")
+            elif isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                rows.append(f"{indent}{node.name}  line {node.lineno}")
+                _walk(node.body, indent + "  ")
+
+    try:
+        _walk(tree.body, "")
+    except Exception:  # noqa: BLE001
+        return ""
+    return "\n".join(rows)
+
+
+def _outline_text(path: str, source: str, total_lines: int) -> str:
+    """Outline ringkas file (class/function + nomor baris), deterministik.
+
+    Memakai helper symbol existing (`source_symbols`); untuk `.py` jatuh ke
+    `ast` bila helper tidak menghasilkan apa pun. Output dibatasi agar stub
+    tetap hemat token. Mengembalikan "" bila outline tidak dapat dibuat.
+    """
+    outline = ""
+    try:
+        from agent_ai.tools.source_symbols import build_outline, extract_symbols
+
+        spans = extract_symbols(path, source)
+        outline = build_outline(spans) if spans else ""
+    except Exception:  # noqa: BLE001 - fail-open: coba ast lalu kosong
+        outline = ""
+    if not outline and str(path or "").lower().endswith(".py"):
+        try:
+            outline = _ast_python_outline(source)
+        except Exception:  # noqa: BLE001
+            outline = ""
+    if not outline:
+        return ""
+    rows = outline.splitlines()
+    if len(rows) > _OUTLINE_MAX_ROWS:
+        extra = len(rows) - _OUTLINE_MAX_ROWS
+        rows = rows[:_OUTLINE_MAX_ROWS] + [
+            f"... (+{extra} symbol lain; pakai read_file(patch rentang baris) "
+            "atau read_file(mode='structure') untuk daftar penuh)"
+        ]
+    return "\n".join(rows)
+
+
+def _stub_hint(path: str, total_lines: int) -> str:
+    """Petunjuk jelas cara mengambil bagian tertentu (teks persis)."""
+    return (
+        f"Cara ambil isi: read_file(path='{path}', start_line=<awal>, "
+        f"end_line=<akhir>) -> mengembalikan teks PERSIS baris tersebut "
+        f"(1-{total_lines}); pembacaan rentang baris SELALU dikirim utuh. "
+        "read_file(path, symbol='Nama') juga dapat dipakai untuk satu "
+        "fungsi/class."
+    )
+
+
+def _stub_content(path: str, total_lines: int, outline: str) -> str:
+    """Teks pengganti `content` untuk full-read file besar."""
+    if outline:
+        outline_block = f"OUTLINE (class/function + nomor baris):\n{outline}"
+    else:
+        outline_block = (
+            "OUTLINE: tidak tersedia (format tidak dikenali / tidak ada "
+            "deklarasi). Gunakan read_file(path='%s', mode='structure') atau "
+            "baca rentang baris." % path
+        )
+    return (
+        f"[READ_FILE STUB] '{path}' ({total_lines} baris) dibaca utuh: isi "
+        "penuh TIDAK dimasukkan ke history agar hemat token. File TIDAK "
+        "berubah dan masih dapat dibaca per bagian.\n"
+        f"{outline_block}\n"
+        f"{_stub_hint(path, total_lines)}"
+    )
+
+
+def _shape_read_file(
+    data: dict,
+    *,
+    stub_enabled: bool,
+    min_lines: int,
+    root: Any,
+) -> Optional[dict]:
+    """Stub payload read_file bila perlu (JSON tetap bentuk yang sama).
+
+    Kasus yang ditangani:
+        * full-read file besar (`content` ada, tanpa start/end/symbol, total
+          baris >= `min_lines`) -> `content` diganti stub outline; metadata
+          path/total_lines tetap; ditambah `content_hash`.
+        * stub `already_available` untuk file besar -> dilengkapi `outline`
+          (hash + petunjuk) agar bacaan kedua TIDAK kehilangan peta.
+        * baca rentang baris / symbol -> TIDAK disentuh (selalu utuh persis).
+    Mengembalikan None bila payload tidak perlu diubah.
+    """
+    if not stub_enabled:
+        return None
+    path = data.get("path")
+    if not path:
+        return None
+    total = data.get("total_lines")
+    if not isinstance(total, int) or total <= 0:
+        return None
+
+    # --- stub already_available / already_read ---------------------------- #
+    if not data.get("content") and (
+        data.get("already_available") or data.get("already_read")
+    ):
+        if total < min_lines:
+            return None
+        hint = _stub_hint(str(path), total)
+        # Bacaan kedua untuk file besar: tetap berikan outline (jangan pikun).
+        source, resolved = _read_source_from_root(str(path), root)
+        if source is None:
+            # Fail-open: file tak terbaca -> cukup tambahkan petunjuk tanpa
+            # mengaku punya data.
+            changed = dict(data)
+            changed["content_stub"] = True
+            changed["hint"] = hint
+            return changed
+        outline = _outline_text(str(path), source, total)
+        changed = dict(data)
+        changed["content_stub"] = True
+        changed["content_hash"] = _sha1(source)
+        if outline:
+            changed["outline"] = outline
+        changed["hint"] = hint
+        return changed
+
+    # --- full-read file besar --------------------------------------------- #
+    content = data.get("content")
+    if not isinstance(content, str):
+        return None
+    if "start_line" in data or "end_line" in data or data.get("symbol"):
+        # Rentang baris / symbol -> SELALU utuh persis, jangan di-stub.
+        return None
+    if total < min_lines:
+        return None
+
+    outline = _outline_text(str(path), content, total)
+    changed = dict(data)
+    changed["content"] = _stub_content(str(path), total, outline)
+    if "content_numbered" in changed:
+        changed["content_numbered"] = (
+            "[read_file stub] content_numbered tidak dikirim untuk file besar; "
+            + _stub_hint(str(path), total)
+        )
+    changed["content_stub"] = True
+    changed["content_hash"] = _sha1(content)
+    changed["stub_note"] = (
+        "Isi penuh file besar diganti outline. Baca rentang baris "
+        "(start_line/end_line) untuk teks PERSIS."
+    )
+    if outline:
+        changed["outline"] = outline
+    return changed
+
+
+def _read_source_from_root(path: str, root: Any) -> Tuple[Optional[str], Optional[Path]]:
+    """Baca source file (best-effort) dari root project; fail-open -> (None, None)."""
+    try:
+        base = _resolve_root(root, None)
+        if base is None:
+            base = _fallback_root()
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            candidate = Path(base) / candidate
+        resolved = candidate.resolve()
+        base_resolved = Path(base).resolve()
+        if resolved != base_resolved and base_resolved not in resolved.parents:
+            return None, None
+        if not resolved.is_file():
+            return None, None
+        return resolved.read_text(encoding="utf-8", errors="replace"), resolved
+    except Exception:  # noqa: BLE001 - fail-open
+        return None, None
+
+
+def _shape_search_code(data: dict, *, max_matches: int) -> Optional[dict]:
+    """Batasi match search_code yang masuk history, TANPA potong diam-diam.
+
+    JSON tetap bentuk yang sama (`matches` tetap ada -> dedup `_search_result_key`
+    tetap mengenali hasil ini). Ditambahkan: `matches_total` (total asli),
+    `matches_shown`, `files` (semua file yang match), dan petunjuk.
+    """
+    matches = data.get("matches")
+    if not isinstance(matches, list) or not matches:
+        return None
+    if max_matches <= 0 or len(matches) <= max_matches:
+        return None
+    files: list[str] = []
+    for match in matches:
+        if isinstance(match, dict):
+            file = match.get("file")
+            if file and file not in files:
+                files.append(str(file))
+    changed = dict(data)
+    changed["matches"] = matches[:max_matches]
+    changed["matches_total"] = len(matches)
+    changed["matches_shown"] = max_matches
+    changed["matches_omitted"] = len(matches) - max_matches
+    changed["files"] = files
+    changed["truncated_by_gate"] = True
+    changed["gate_note"] = (
+        f"search_code: {len(matches)} match ditemukan, hanya {max_matches} "
+        f"match pertama ditampilkan; {len(matches) - max_matches} match lain "
+        f"tidak ditampilkan. File yang match ({len(files)}): {', '.join(files[:20])}"
+        + (" ..." if len(files) > 20 else "")
+        + ". Perkecil scope path, perketat query, atau naikkan max_results."
+    )
+    return changed
+
+
+def _retrieval_shape(
+    tool_name: str,
+    text: str,
+    *,
+    stub_enabled: bool,
+    min_lines: int,
+    max_matches: int,
+    root: Any,
+) -> Optional[str]:
+    """Terapkan shaping retrieval pada payload JSON. None = tidak diubah.
+
+    * Hanya untuk `read_file` / `search_code` yang payload-nya objek JSON.
+    * Payload error (kunci `error` / `status` error) dan non-JSON -> None
+      (lewat utuh; error selalu utuh).
+    * Semua kegagalan -> None (fail-open: output asli lewat).
+    """
+    name = str(tool_name or "")
+    if name not in ("read_file", "search_code"):
+        return None
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    # Error selalu lewat utuh.
+    if data.get("error") or data.get("is_error") or data.get("success") is False:
+        return None
+    try:
+        changed: Optional[dict] = None
+        if name == "read_file":
+            changed = _shape_read_file(
+                data, stub_enabled=stub_enabled, min_lines=min_lines, root=root
+            )
+        else:
+            changed = _shape_search_code(data, max_matches=max_matches)
+        if changed is None:
+            return None
+        return json.dumps(changed, ensure_ascii=False, default=str)
+    except Exception:  # noqa: BLE001 - fail-open: gate tidak boleh gagal task
+        return None
+
+
 def gate_tool_output(
     tool_name: str,
     output_text: Any,
@@ -250,16 +578,28 @@ def gate_tool_output(
         * output >  ambang  -> ``(ringkasan + locator, "<path file cache>")``
         * `run_command` yang memuat ``FAILED`` / ``Error`` / ``Traceback`` ->
           ``(output apa adanya, "<path file cache>")`` (file cache tetap ditulis)
-        * tool retrieval terstruktur (`RETRIEVAL_STRUCTURED_TOOLS`) ->
-          ``(output apa adanya, None)`` (payload JSON-nya adalah kontrak
-          retrieval-dedup runtime; lihat komentar konstanta)
+        * tool MUTASI (`MUTATING_TOOLS`) -> ``(output apa adanya, None)``
+        * `read_file` / `search_code` (payload JSON retrieval) -> payload
+          dibentuk ULANG secara selektif (stub outline untuk full-read file
+          besar, stub already_available dilengkapi outline, match search_code
+          dibatasi + total asli + daftar file). Bentuk JSON & metadata dedup
+          (path/start_line/end_line/total_lines/hash) dipertahankan.
+          Rentang baris, error, `list_files`, dan payload non-JSON tetap utuh.
+        * kegagalan apa pun di shaping -> output asli lewat (fail-open).
 
     Fungsi ini TIDAK pernah melempar: kegagalan menulis cache membuat output
     dikembalikan mentah (perilaku lama).
     """
     text = "" if output_text is None else str(output_text)
 
-    cfg_enabled, cfg_max_chars, cfg_cache_dir = _config()
+    (
+        cfg_enabled,
+        cfg_max_chars,
+        cfg_cache_dir,
+        cfg_stub_enabled,
+        cfg_stub_min_lines,
+        cfg_search_max_matches,
+    ) = _config()
     if enabled is None:
         enabled = cfg_enabled
     if not max_chars or max_chars <= 0:
@@ -269,11 +609,36 @@ def gate_tool_output(
 
     if not enabled:
         return text, None
-    if len(text) <= max_chars:
+
+    # Tool MUTASI & output MULTIMODAL selalu lewat utuh (diff edit/write,
+    # hasil `view_image` yang membawa part gambar, dsb).
+    if str(tool_name or "") in MUTATING_TOOLS or str(tool_name or "") in MULTIMODAL_TOOLS:
         return text, None
 
+    # Retrieval terstruktur: shaping selektif (bukan pengecualian buta lagi).
     exempt = RETRIEVAL_STRUCTURED_TOOLS if raw_tools is None else tuple(raw_tools)
     if str(tool_name or "") in exempt:
+        if str(tool_name or "") not in RETRIEVAL_STRUCTURED_TOOLS:
+            # Override pemanggil: tool lain yang dikecualikan tetap lewat utuh.
+            return text, None
+        try:
+            reshaped = _retrieval_shape(
+                tool_name,
+                text,
+                stub_enabled=bool(cfg_stub_enabled),
+                min_lines=int(cfg_stub_min_lines),
+                max_matches=int(cfg_search_max_matches),
+                root=root,
+            )
+        except Exception:  # noqa: BLE001 - fail-open
+            reshaped = None
+        if reshaped is None:
+            return text, None
+        return reshaped, None
+    # Bila pemanggil meng-override `raw_tools` sehingga tool retrieval tidak lagi
+    # dikecualikan, ia diperlakukan seperti tool biasa (dipangkas + cache) di bawah.
+
+    if len(text) <= max_chars:
         return text, None
 
     path = cache_path(

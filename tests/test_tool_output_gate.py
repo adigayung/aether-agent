@@ -12,8 +12,14 @@ Kontrak yang diuji (`agent_ai.core.tool_output_gate.gate_tool_output`):
       `search_code`, `list_files`) TIDAK dipangkas karena payload JSON-nya
       adalah kontrak retrieval-dedup runtime (lihat RETRIEVAL_STRUCTURED_TOOLS)
 
-Catatan: tool yang dipakai untuk menguji pemangkasan adalah `edit_file` /
-`run_command` (tool NON-retrieval), karena `read_file` sengaja dikecualikan.
+Catatan: tool yang dipakai untuk menguji pemangkasan adalah tool NON-retrieval
+dan NON-mutasi (mis. `diff_file`, `run_command`), karena `read_file` /
+`search_code` / `list_files` kini di-shape selektif (bukan dipangkas buta) dan
+tool MUTASI (`edit_file`, `write_file`, `delete_file`, `move_file`) serta
+output multimodal (`view_image`) SELALU lewat utuh.
+
+Jalankan:
+    python -m pytest tests/test_tool_output_gate.py
 """
 
 from __future__ import annotations
@@ -34,10 +40,14 @@ def _lines(count: int, prefix: str = "baris") -> str:
     return "\n".join(f"{prefix} {i:04d} lorem ipsum dolor sit amet" for i in range(count))
 
 
+#: Tool NON-retrieval & NON-mutasi untuk menguji pemangkasan panjang.
+_GATED_TOOL = "diff_file"
+
+
 def test_small_output_returns_raw_and_no_locator(tmp_path: Path) -> None:
     """Output 500 char -> kembali mentah, locator None, tidak ada file cache."""
     output = "x" * 500
-    history_text, locator = gate_tool_output("edit_file", output, task_id="t1", root=tmp_path)
+    history_text, locator = gate_tool_output(_GATED_TOOL, output, task_id="t1", root=tmp_path)
 
     assert history_text == output
     assert locator is None
@@ -49,7 +59,7 @@ def test_large_output_is_gated_and_cache_holds_full_output(tmp_path: Path) -> No
     output = _lines(400)  # ~ 15.000 char
     assert len(output) > 10_000
 
-    history_text, locator = gate_tool_output("edit_file", output, task_id="t1", root=tmp_path)
+    history_text, locator = gate_tool_output(_GATED_TOOL, output, task_id="t1", root=tmp_path)
 
     assert locator is not None
     cache_file = Path(locator)
@@ -58,13 +68,13 @@ def test_large_output_is_gated_and_cache_holds_full_output(tmp_path: Path) -> No
     assert cache_file.read_text(encoding="utf-8") == output
     # Lokasi cache sesuai spesifikasi: <root>/.aether/cache/tool_output/...
     assert cache_file.parent == tmp_path / ".aether" / "cache" / "tool_output"
-    assert cache_file.name.startswith("t1_edit_file_")
+    assert cache_file.name.startswith("t1_diff_file_")
     assert cache_file.suffix == ".md"
 
     # Format history_text persis seperti kontrak.
     head = "\n".join(output.splitlines()[:SUMMARY_LINES])
     expected = (
-        f"[TOOL OUTPUT DIPANGKAS] tool=edit_file panjang_asli={len(output)} char, "
+        f"[TOOL OUTPUT DIPANGKAS] tool=diff_file panjang_asli={len(output)} char, "
         f"disimpan di {cache_file}. Ringkasan {SUMMARY_LINES} baris pertama:\n"
         f"{head}\n"
         f"[Untuk detail, baca file di {cache_file} dengan read_file]"
@@ -113,13 +123,15 @@ def test_threshold_boundary_4001_gated_3999_not(tmp_path: Path) -> None:
     assert DEFAULT_MAX_CHARS == 4000
 
     big = "a" * 4001
-    history_text, locator = gate_tool_output("edit_file", big, task_id="t1", root=tmp_path)
+    history_text, locator = gate_tool_output(_GATED_TOOL, big, task_id="t1", root=tmp_path)
     assert locator is not None
-    assert history_text.startswith("[TOOL OUTPUT DIPANGKAS] tool=edit_file panjang_asli=4001 char")
+    assert history_text.startswith(
+        f"[TOOL OUTPUT DIPANGKAS] tool={_GATED_TOOL} panjang_asli=4001 char"
+    )
 
     small = "a" * 3999
     history_text_small, locator_small = gate_tool_output(
-        "edit_file", small, task_id="t1", root=tmp_path
+        _GATED_TOOL, small, task_id="t1", root=tmp_path
     )
     assert locator_small is None
     assert history_text_small == small
@@ -151,11 +163,13 @@ def test_gate_reports_locator_for_10k_output_format(tmp_path: Path) -> None:
     output = ("x" * 99 + "\n") * 100  # 10.000 char, 100 baris
     assert len(output) == 10_000
 
-    history_text, locator = gate_tool_output("edit_file", output, task_id="t1", root=tmp_path)
+    history_text, locator = gate_tool_output(_GATED_TOOL, output, task_id="t1", root=tmp_path)
 
     assert locator is not None
     lines = history_text.splitlines()
-    assert lines[0].startswith("[TOOL OUTPUT DIPANGKAS] tool=edit_file panjang_asli=10000 char, ")
+    assert lines[0].startswith(
+        f"[TOOL OUTPUT DIPANGKAS] tool={_GATED_TOOL} panjang_asli=10000 char, "
+    )
     assert lines[0].endswith(f"Ringkasan {SUMMARY_LINES} baris pertama:")
     # 20 baris pertama output asli ada di ringkasan.
     assert len(lines) == 1 + SUMMARY_LINES + 1
@@ -179,7 +193,7 @@ def test_gate_never_raises_on_unwritable_cache(tmp_path: Path) -> None:
     blocker.write_text("bukan directory", encoding="utf-8")  # file, bukan folder
 
     output = "b" * 9000
-    history_text, locator = gate_tool_output("edit_file", output, task_id="t1", root=tmp_path)
+    history_text, locator = gate_tool_output(_GATED_TOOL, output, task_id="t1", root=tmp_path)
 
     assert history_text == output
     assert locator is None
@@ -189,7 +203,7 @@ def test_gate_can_be_disabled(tmp_path: Path) -> None:
     """enabled=False -> gate tidak memangkas apa pun."""
     output = "c" * 9000
     history_text, locator = gate_tool_output(
-        "edit_file", output, task_id="t1", root=tmp_path, enabled=False
+        _GATED_TOOL, output, task_id="t1", root=tmp_path, enabled=False
     )
     assert history_text == output
     assert locator is None
@@ -208,12 +222,12 @@ def test_gate_falls_back_to_cwd_when_project_root_unknown(tmp_path: Path, monkey
 
     for root in (None, ""):
         history_text, locator = gate_tool_output(
-            "edit_file", output, task_id="t-noroot", root=root, brain=None
+            _GATED_TOOL, output, task_id="t-noroot", root=root, brain=None
         )
         # TIDAK boleh mentah: harus ringkasan + locator.
         assert history_text != output, f"root={root!r} masih mengembalikan output mentah"
         assert history_text.startswith(
-            "[TOOL OUTPUT DIPANGKAS] tool=edit_file panjang_asli=10000 char"
+            f"[TOOL OUTPUT DIPANGKAS] tool={_GATED_TOOL} panjang_asli=10000 char"
         ), f"root={root!r}"
         assert locator is not None, f"root={root!r} tidak punya locator"
         cache_file = Path(locator)
