@@ -25,6 +25,12 @@ Per-op trailing arguments:
 * vertex_color  -> arg1 = mode (fill|clear), arg2 = layer_name,
                    arg3 = color_hex ternormalisasi (#RRGGBBAA)
 * lod_create    -> <out> = output_dir, arg1 = ratios (koma), arg2 = overwrite
+* animation_rename     -> arg1 = from_name, arg2 = to_name
+* animation_shift      -> arg1 = action_name, arg2 = frame_offset (int)
+* animation_scale_time -> arg1 = action_name, arg2 = factor,
+                          arg3 = anchor_frame (kosong = frame_start action)
+* animation_trim       -> arg1 = action_name, arg2 = frame_start,
+                          arg3 = frame_end
 
 ``fmt`` is one of ``fbx`` (Unity settings), ``glb``, ``obj``, ``blend`` and
 uses the SAME exporters / settings as ``export_model.py``. The input file is
@@ -1645,6 +1651,202 @@ def op_vertex_group_cleanup(params):
     }
 
 
+def _action_fcurves(action):
+    """Every F-Curve of an action: legacy (action.fcurves) or 5.x layered.
+
+    Blender 5.x removed ``Action.fcurves``; F-Curves live in
+    ``layers[].strips[].channelbags[].fcurves``. Both shapes are supported.
+    """
+    legacy = getattr(action, "fcurves", None)
+    if legacy is not None:
+        return list(legacy)
+    found = []
+    for layer in getattr(action, "layers", None) or []:
+        for strip in getattr(layer, "strips", None) or []:
+            bags = getattr(strip, "channelbags", None)
+            if bags is not None:
+                for bag in bags:
+                    found.extend(bag.fcurves)
+                continue
+            for slot in getattr(action, "slots", None) or []:
+                bag = strip.channelbag(slot)
+                if bag is not None:
+                    found.extend(bag.fcurves)
+    return found
+
+
+def _action_key_range(fcurves):
+    """(frame_start, frame_end) from real keyframes, or None when empty."""
+    low = None
+    high = None
+    for fc in fcurves:
+        for kp in fc.keyframe_points:
+            x = float(kp.co[0])
+            low = x if low is None else min(low, x)
+            high = x if high is None else max(high, x)
+    if low is None:
+        return None
+    return low, high
+
+
+def _require_action(action_name):
+    """Exactly-matching action or a clear error listing what exists."""
+    name = str(action_name or "").strip()
+    if not name:
+        raise ValueError("action_name tidak boleh kosong.")
+    action = bpy.data.actions.get(name)
+    if action is None:
+        available = sorted(a.name for a in bpy.data.actions)
+        raise ValueError(
+            "Action bernama '%s' tidak ditemukan. Action yang ada: %s"
+            % (name, ", ".join(available) or "(tidak ada)")
+        )
+    return action
+
+
+def op_animation_rename(params):
+    """Rename an exactly-matching action; never touches another action."""
+    from_name = str(params.get("from_name") or "").strip()
+    to_name = str(params.get("to_name") or "").strip()
+    if not from_name:
+        raise ValueError("from_name tidak boleh kosong.")
+    if not to_name:
+        raise ValueError("to_name tidak boleh kosong.")
+    if from_name == to_name:
+        raise ValueError(
+            "from_name dan to_name sama ('%s'); tidak ada yang bisa diganti."
+            % from_name
+        )
+    action = _require_action(from_name)
+    for other in bpy.data.actions:
+        if other is not action and other.name == to_name:
+            raise ValueError(
+                "Nama action '%s' sudah dipakai action lain; tidak ada yang "
+                "diubah." % to_name
+            )
+    action.name = to_name
+    if action.name != to_name:
+        raise ValueError(
+            "Blender menolak nama action '%s' (hasil: '%s')."
+            % (to_name, action.name)
+        )
+    return {
+        "renamed_count": 1,
+        "from_name": from_name,
+        "to_name": to_name,
+        "action_names": sorted(a.name for a in bpy.data.actions),
+    }
+
+
+def op_animation_shift(params):
+    """Shift every keyframe time of ONE action by frame_offset."""
+    action = _require_action(params.get("action_name"))
+    offset = int(params.get("frame_offset"))
+    fcurves = _action_fcurves(action)
+    key_range = _action_key_range(fcurves)
+    if key_range is None:
+        raise ValueError(
+            "Action '%s' tidak punya keyframe untuk digeser." % action.name
+        )
+    moved = 0
+    for fc in fcurves:
+        for kp in fc.keyframe_points:
+            kp.co[0] = kp.co[0] + offset
+            kp.handle_left[0] = kp.handle_left[0] + offset
+            kp.handle_right[0] = kp.handle_right[0] + offset
+            moved += 1
+        fc.update()
+    after = _action_key_range(fcurves)
+    return {
+        "action_name": action.name,
+        "frame_offset": offset,
+        "frame_start_before": key_range[0],
+        "frame_end_before": key_range[1],
+        "frame_start_after": after[0],
+        "frame_end_after": after[1],
+        "moved_keyframe_count": moved,
+    }
+
+
+def op_animation_scale_time(params):
+    """Scale keyframe times of ONE action around anchor_frame."""
+    action = _require_action(params.get("action_name"))
+    factor = float(params.get("factor"))
+    fcurves = _action_fcurves(action)
+    key_range = _action_key_range(fcurves)
+    if key_range is None:
+        raise ValueError(
+            "Action '%s' tidak punya keyframe untuk diskalakan." % action.name
+        )
+    anchor = params.get("anchor_frame")
+    if anchor is None:
+        anchor = key_range[0]
+    anchor = float(anchor)
+    scaled = 0
+    for fc in fcurves:
+        for kp in fc.keyframe_points:
+            kp.co[0] = anchor + (kp.co[0] - anchor) * factor
+            kp.handle_left[0] = anchor + (kp.handle_left[0] - anchor) * factor
+            kp.handle_right[0] = anchor + (kp.handle_right[0] - anchor) * factor
+            scaled += 1
+        fc.update()
+    after = _action_key_range(fcurves)
+    return {
+        "action_name": action.name,
+        "factor": factor,
+        "anchor_frame": anchor,
+        "frame_start_before": key_range[0],
+        "frame_end_before": key_range[1],
+        "frame_start_after": after[0],
+        "frame_end_after": after[1],
+        "scaled_keyframe_count": scaled,
+    }
+
+
+def op_animation_trim(params):
+    """Drop keyframes outside [frame_start, frame_end]; keep the boundaries."""
+    action = _require_action(params.get("action_name"))
+    frame_start = float(params.get("frame_start"))
+    frame_end = float(params.get("frame_end"))
+    fcurves = _action_fcurves(action)
+    key_range = _action_key_range(fcurves)
+    if key_range is None:
+        raise ValueError(
+            "Action '%s' tidak punya keyframe untuk dipotong." % action.name
+        )
+    removed = 0
+    remaining = 0
+    for fc in fcurves:
+        points = fc.keyframe_points
+        doomed = [
+            index
+            for index, kp in enumerate(points)
+            if float(kp.co[0]) < frame_start or float(kp.co[0]) > frame_end
+        ]
+        # Highest index first: removing shifts the remaining indices.
+        for index in sorted(doomed, reverse=True):
+            points.remove(points[index], fast=True)
+            removed += 1
+        fc.update()
+        remaining += len(points)
+    if remaining == 0:
+        raise ValueError(
+            "Semua keyframe action '%s' berada di luar rentang %s sampai %s; "
+            "hasil akan kosong sehingga tidak ada yang ditulis."
+            % (action.name, frame_start, frame_end)
+        )
+    after = _action_key_range(fcurves)
+    return {
+        "action_name": action.name,
+        "frame_start": frame_start,
+        "frame_end": frame_end,
+        "removed_keyframe_count": removed,
+        "remaining_keyframe_count": remaining,
+        "frame_start_after": after[0],
+        "frame_end_after": after[1],
+    }
+
+
 OPERATIONS = {
     "cleanup_mesh": op_cleanup_mesh,
     "decimate": op_decimate,
@@ -1661,6 +1863,10 @@ OPERATIONS = {
     "weight_normalize": op_weight_normalize,
     "weight_limit": op_weight_limit,
     "vertex_group_cleanup": op_vertex_group_cleanup,
+    "animation_rename": op_animation_rename,
+    "animation_shift": op_animation_shift,
+    "animation_scale_time": op_animation_scale_time,
+    "animation_trim": op_animation_trim,
 }
 
 # Ops with their own multi-file flow (handled directly in main()).
@@ -1897,6 +2103,100 @@ def main():
     elif op == "vertex_group_cleanup":
         params["remove_empty"] = _parse_optional_bool(raw1, True)
         params["remove_without_bone"] = _parse_optional_bool(raw2, False)
+    elif op == "animation_rename":
+        from_name = (raw1 or "").strip()
+        to_name = (raw2 or "").strip()
+        if not from_name:
+            raise ValueError("from_name tidak boleh kosong.")
+        if not to_name:
+            raise ValueError("to_name tidak boleh kosong.")
+        if from_name == to_name:
+            raise ValueError(
+                "from_name dan to_name sama ('%s'); tidak ada yang bisa "
+                "diganti." % from_name
+            )
+        params["from_name"] = from_name
+        params["to_name"] = to_name
+    elif op == "animation_shift":
+        action_name = (raw1 or "").strip()
+        if not action_name:
+            raise ValueError("action_name tidak boleh kosong.")
+        text = str(raw2 or "").strip()
+        if not text:
+            raise ValueError("frame_offset wajib diisi (bilangan bulat, bukan 0).")
+        try:
+            frame_offset = int(text)
+        except ValueError:
+            raise ValueError(
+                "frame_offset '%s' bukan bilangan bulat (contoh: 12 atau -8)."
+                % raw2
+            )
+        if frame_offset == 0:
+            raise ValueError(
+                "frame_offset tidak boleh 0; tidak ada yang bergeser."
+            )
+        params["action_name"] = action_name
+        params["frame_offset"] = frame_offset
+    elif op == "animation_scale_time":
+        action_name = (raw1 or "").strip()
+        if not action_name:
+            raise ValueError("action_name tidak boleh kosong.")
+        text = str(raw2 or "").strip()
+        if not text:
+            raise ValueError("factor wajib diisi dan harus lebih besar dari 0.")
+        try:
+            factor = float(text)
+        except ValueError:
+            raise ValueError(
+                "factor '%s' bukan angka yang valid (contoh: 2 atau 0.5)." % raw2
+            )
+        if factor <= 0:
+            raise ValueError(
+                "factor harus lebih besar dari 0 (diminta: %s)." % factor
+            )
+        params["action_name"] = action_name
+        params["factor"] = factor
+        anchor_text = str(raw3 or "").strip()
+        if anchor_text:
+            try:
+                params["anchor_frame"] = float(anchor_text)
+            except ValueError:
+                raise ValueError(
+                    "anchor_frame '%s' bukan angka yang valid (contoh: 1)."
+                    % raw3
+                )
+        else:
+            params["anchor_frame"] = None
+    elif op == "animation_trim":
+        action_name = (raw1 or "").strip()
+        if not action_name:
+            raise ValueError("action_name tidak boleh kosong.")
+        start_text = str(raw2 or "").strip()
+        end_text = str(raw3 or "").strip()
+        if not start_text or not end_text:
+            raise ValueError(
+                "frame_start dan frame_end wajib diisi untuk animation_trim."
+            )
+        try:
+            frame_start = float(start_text)
+        except ValueError:
+            raise ValueError(
+                "frame_start '%s' bukan angka yang valid (contoh: 1)." % raw2
+            )
+        try:
+            frame_end = float(end_text)
+        except ValueError:
+            raise ValueError(
+                "frame_end '%s' bukan angka yang valid (contoh: 20)." % raw3
+            )
+        if frame_end <= frame_start:
+            raise ValueError(
+                "frame_end harus lebih besar dari frame_start (diminta: %s "
+                "sampai %s)." % (frame_start, frame_end)
+            )
+        params["action_name"] = action_name
+        params["frame_start"] = frame_start
+        params["frame_end"] = frame_end
 
     if op == "lod_create":
         # arg2 is the output DIRECTORY; each LOD gets its own file.

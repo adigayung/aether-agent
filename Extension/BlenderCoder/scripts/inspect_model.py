@@ -395,6 +395,129 @@ def build_armature_report(path, ext):
     }
 
 
+def _action_fcurves(action):
+    """F-Curves of an action: legacy (action.fcurves) or 5.x layered actions."""
+    legacy = getattr(action, "fcurves", None)
+    if legacy is not None:
+        return list(legacy)
+    found = []
+    for layer in getattr(action, "layers", None) or []:
+        for strip in getattr(layer, "strips", None) or []:
+            bags = getattr(strip, "channelbags", None)
+            if bags is not None:
+                for bag in bags:
+                    found.extend(bag.fcurves)
+                continue
+            for slot in getattr(action, "slots", None) or []:
+                bag = strip.channelbag(slot)
+                if bag is not None:
+                    found.extend(bag.fcurves)
+    return found
+
+
+def _nla_report(obj):
+    """(tracks, strips) of an object's NLA stack, empty when absent."""
+    anim = getattr(obj, "animation_data", None)
+    if anim is None:
+        return [], []
+    tracks = []
+    strips = []
+    for track in getattr(anim, "nla_tracks", None) or []:
+        tracks.append({"name": track.name, "mute": bool(track.mute)})
+        for strip in getattr(track, "strips", None) or []:
+            strips.append(
+                {
+                    "track": track.name,
+                    "name": strip.name,
+                    "action": strip.action.name
+                    if getattr(strip, "action", None) is not None
+                    else None,
+                    "frame_start": _round4(strip.frame_start),
+                    "frame_end": _round4(strip.frame_end),
+                }
+            )
+    return tracks, strips
+
+
+def build_animation_report(path, ext):
+    """Read-only report of actions, action frame ranges, FPS and NLA stacks."""
+    scene = bpy.context.scene
+    usage = {}
+    animated_objects = []
+    nla_by_object = {}
+    for obj in bpy.context.scene.objects:
+        anim = getattr(obj, "animation_data", None)
+        if anim is None:
+            continue
+        animated_objects.append(obj.name)
+        action = getattr(anim, "action", None)
+        if action is not None:
+            usage.setdefault(action.name, set()).add(obj.name)
+        tracks, strips = _nla_report(obj)
+        for strip in strips:
+            if strip.get("action"):
+                usage.setdefault(strip["action"], set()).add(obj.name)
+        if tracks or strips:
+            nla_by_object[obj.name] = {"tracks": tracks, "strips": strips}
+
+    actions = []
+    for action in bpy.data.actions:
+        fcurves = _action_fcurves(action)
+        key_count = 0
+        low = None
+        high = None
+        for fc in fcurves:
+            for kp in fc.keyframe_points:
+                key_count += 1
+                x = float(kp.co[0])
+                low = x if low is None else min(low, x)
+                high = x if high is None else max(high, x)
+        if low is None:
+            fr = list(getattr(action, "frame_range", [0.0, 0.0]) or [0.0, 0.0])
+            low, high = float(fr[0]), float(fr[1])
+        actions.append(
+            {
+                "name": action.name,
+                "frame_start": round(low, 4),
+                "frame_end": round(high, 4),
+                "duration_frames": round(high - low, 4),
+                "fcurve_count": len(fcurves),
+                "keyframe_count": key_count,
+                "object_names": sorted(usage.get(action.name, set())),
+            }
+        )
+
+    return {
+        "file": path,
+        "format": ext,
+        "readonly": True,
+        "action_count": len(actions),
+        "actions": actions,
+        "action_names": [item["name"] for item in actions],
+        "scene": {
+            "frame_start": int(scene.frame_start),
+            "frame_end": int(scene.frame_end),
+            "frame_current": int(scene.frame_current),
+            "fps": int(scene.render.fps),
+        },
+        "animated_object_names": sorted(animated_objects),
+        "object_animation_data": [
+            {
+                "object": obj.name,
+                "action": getattr(obj.animation_data.action, "name", None)
+                if getattr(obj.animation_data, "action", None) is not None
+                else None,
+                "nla_track_count": len(_nla_report(obj)[0]),
+                "nla_strip_count": len(_nla_report(obj)[1]),
+            }
+            for obj in bpy.context.scene.objects
+            if getattr(obj, "animation_data", None) is not None
+        ],
+        "nla_by_object": nla_by_object,
+        "warnings": [],
+    }
+
+
 def _round4_list(values):
     return [round(float(value), 4) for value in values]
 
@@ -403,8 +526,10 @@ def main():
     args = _take_argv()
     if not args or not args[0].strip():
         raise ValueError("Path file 3D tidak diberikan ke script inspect")
-    armature_mode = len(args) >= 2 and args[0].strip().lower() == "armature"
-    raw_path = args[1] if armature_mode else args[0]
+    mode = args[0].strip().lower() if len(args) >= 2 else ""
+    armature_mode = mode == "armature"
+    animation_mode = mode == "animation"
+    raw_path = args[1] if (armature_mode or animation_mode) else args[0]
     path = os.path.abspath(raw_path)
     ext = os.path.splitext(path)[1].lower()
     if ext not in SUPPORTED_FORMATS:
@@ -415,6 +540,8 @@ def main():
     load_file(path, ext)
     if armature_mode:
         return build_armature_report(path, ext)
+    if animation_mode:
+        return build_animation_report(path, ext)
     return build_report(path, ext)
 
 

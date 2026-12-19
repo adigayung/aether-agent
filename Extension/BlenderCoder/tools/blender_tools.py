@@ -598,6 +598,12 @@ class _BlenderMeshTool(_BlenderTool):
             max_influences=arguments.get("max_influences"),
             remove_empty=arguments.get("remove_empty"),
             remove_without_bone=arguments.get("remove_without_bone"),
+            action_name=arguments.get("action_name", ""),
+            frame_offset=arguments.get("frame_offset"),
+            factor=arguments.get("factor"),
+            anchor_frame=arguments.get("anchor_frame"),
+            frame_start=arguments.get("frame_start"),
+            frame_end=arguments.get("frame_end"),
             tool=self.name,
         )
 
@@ -1121,6 +1127,191 @@ class BlenderVertexGroupCleanupTool(_BlenderMeshTool):
     )
 
 
+class BlenderAnimationInspectTool(_BlenderTool):
+    name = NAMESPACE + "animation_inspect"
+    description = (
+        "Read-only inspection of animation data: every action's name, frame "
+        "start/end, duration_frames, fcurve_count, keyframe_count and the "
+        "objects using it, plus scene frame_start/frame_end/fps, objects with "
+        "animation_data and their NLA tracks/strips. Reports ok with "
+        "action_count 0 when the file has no action. Writes nothing, creates "
+        "no output and never modifies the file."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": (
+                    "Path file 3D relatif workspace atau absolut. "
+                    "Format: .fbx, .obj, .gltf, .glb, .blend."
+                ),
+            }
+        },
+        "required": ["path"],
+    }
+
+    def execute(self, **arguments: Any) -> Any:
+        service = self._service
+        if self._root is not None and hasattr(service, "with_root"):
+            service = service.with_root(self._root)
+        return service.animation_inspect(path=arguments.get("path", ""))
+
+
+class BlenderAnimationRenameTool(_BlenderMeshTool):
+    name = NAMESPACE + "animation_rename"
+    operation = "animation_rename"
+    description = (
+        "Rename an action matching from_name EXACTLY to to_name. Fails clearly "
+        "and writes no output when the action is not found, and fails before "
+        "changing anything when to_name is already used by another action. "
+        "Reports renamed_count, from_name, to_name and action_names after the "
+        "rename. Geometry/material/UV/bones/weights untouched. Source never "
+        "overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "from_name": {
+                "type": "string",
+                "description": "Nama action lama yang harus cocok persis.",
+            },
+            "to_name": {
+                "type": "string",
+                "description": (
+                    "Nama action baru; harus belum dipakai action lain."
+                ),
+            },
+        }
+    )
+    input_schema["required"] = ["path", "output_path", "from_name", "to_name"]
+
+
+class BlenderAnimationShiftTool(_BlenderMeshTool):
+    name = NAMESPACE + "animation_shift"
+    operation = "animation_shift"
+    description = (
+        "Shift every keyframe of ONE action (action_name, exact match) by "
+        "frame_offset (integer, may be negative, never 0; validated before "
+        "Blender runs). Only keyframe times change — keyframe values are "
+        "untouched and other actions are never modified. Fails clearly with no "
+        "output when the action is missing. Reports action_name, frame_offset "
+        "and frame start/end before and after plus moved_keyframe_count. "
+        "Geometry/material/UV/bones/weights untouched. Source never "
+        "overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "action_name": {
+                "type": "string",
+                "description": "Nama action yang digeser (harus cocok persis).",
+            },
+            "frame_offset": {
+                "type": "integer",
+                "description": (
+                    "Jumlah frame geseran; bilangan bulat, boleh negatif, "
+                    "tidak boleh 0 (contoh: 12 atau -8)."
+                ),
+            },
+        }
+    )
+    input_schema["required"] = [
+        "path",
+        "output_path",
+        "action_name",
+        "frame_offset",
+    ]
+
+
+class BlenderAnimationScaleTimeTool(_BlenderMeshTool):
+    name = NAMESPACE + "animation_scale_time"
+    operation = "animation_scale_time"
+    description = (
+        "Scale keyframe times of ONE action (action_name, exact match) around "
+        "anchor_frame (default the action's frame_start). factor must be > 0 "
+        "(validated before Blender runs): factor 2 doubles the duration from "
+        "the anchor, 0.5 halves it. Keyframe values are untouched and handles "
+        "are scaled so the curve shape survives. Other actions never change. "
+        "Reports action_name, factor, anchor_frame, frame start/end before and "
+        "after and scaled_keyframe_count. Geometry/material/UV/bones/weights "
+        "untouched. Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "action_name": {
+                "type": "string",
+                "description": "Nama action yang diskalakan waktunya.",
+            },
+            "factor": {
+                "type": "number",
+                "description": (
+                    "Faktor skala waktu, harus lebih besar dari 0 "
+                    "(contoh: 2 membuat dua kali lebih lama, 0.5 setengah)."
+                ),
+            },
+            "anchor_frame": {
+                "type": "number",
+                "description": (
+                    "Frame acuan skala; kosongkan untuk memakai frame_start "
+                    "action (contoh: 1)."
+                ),
+            },
+        }
+    )
+    input_schema["required"] = ["path", "output_path", "action_name", "factor"]
+
+
+class BlenderAnimationTrimTool(_BlenderMeshTool):
+    name = NAMESPACE + "animation_trim"
+    operation = "animation_trim"
+    description = (
+        "Delete keyframes of ONE action (action_name, exact match) outside "
+        "frame_start..frame_end inclusive; keyframes exactly on either "
+        "boundary are kept and the remaining keyframes are never moved. "
+        "frame_end must be greater than frame_start (validated before Blender "
+        "runs). Fails clearly with no output when the action is missing or "
+        "when every keyframe would be removed. Reports action_name, "
+        "frame_start, frame_end, removed_keyframe_count, "
+        "remaining_keyframe_count and the frame range after. "
+        "Geometry/material/UV/bones/weights untouched. Source never "
+        "overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "action_name": {
+                "type": "string",
+                "description": "Nama action yang dipotong (harus cocok persis).",
+            },
+            "frame_start": {
+                "type": "number",
+                "description": "Batas awal rentang yang dipertahankan.",
+            },
+            "frame_end": {
+                "type": "number",
+                "description": (
+                    "Batas akhir rentang; harus lebih besar dari frame_start."
+                ),
+            },
+        }
+    )
+    input_schema["required"] = [
+        "path",
+        "output_path",
+        "action_name",
+        "frame_start",
+        "frame_end",
+    ]
+
+
 def build_blender_tools(
     service: "BlenderCoderService", root: "Path | str | None" = None
 ) -> List[BaseTool]:
@@ -1155,10 +1346,20 @@ def build_blender_tools(
         BlenderWeightNormalizeTool(service, root=root),
         BlenderWeightLimitTool(service, root=root),
         BlenderVertexGroupCleanupTool(service, root=root),
+        BlenderAnimationInspectTool(service, root=root),
+        BlenderAnimationRenameTool(service, root=root),
+        BlenderAnimationShiftTool(service, root=root),
+        BlenderAnimationScaleTimeTool(service, root=root),
+        BlenderAnimationTrimTool(service, root=root),
     ]
 
 
 __all__ = [
+    "BlenderAnimationInspectTool",
+    "BlenderAnimationRenameTool",
+    "BlenderAnimationScaleTimeTool",
+    "BlenderAnimationShiftTool",
+    "BlenderAnimationTrimTool",
     "BlenderArmatureInspectTool",
     "BlenderBatchConvertTool",
     "BlenderBoneRenameTool",

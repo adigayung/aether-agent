@@ -1430,6 +1430,12 @@ class BlenderCoderService:
         max_influences: Any = None,
         remove_empty: Any = None,
         remove_without_bone: Any = None,
+        action_name: Any = "",
+        frame_offset: Any = None,
+        factor: Any = None,
+        anchor_frame: Any = None,
+        frame_start: Any = None,
+        frame_end: Any = None,
         tool: str = "",
     ) -> Dict[str, Any]:
         """Run one mesh operation in ``scripts/mesh_model.py``.
@@ -1940,6 +1946,208 @@ class BlenderCoderService:
             arg2 = "true" if rwb_flag else "false"
             validated["remove_empty"] = re_flag
             validated["remove_without_bone"] = rwb_flag
+        elif operation == "animation_rename":
+            fn = str(from_name or "").strip()
+            tn = str(to_name or "").strip()
+            if not fn:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        "from_name wajib diisi (nama action yang mau "
+                        "diganti, harus cocok persis)."
+                    ),
+                }
+            if not tn:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": "to_name wajib diisi (nama action yang baru).",
+                }
+            if fn == tn:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        f"from_name dan to_name sama ('{fn}'); tidak ada yang "
+                        "bisa diganti."
+                    ),
+                }
+            arg1 = fn
+            arg2 = tn
+            validated["from_name"] = fn
+            validated["to_name"] = tn
+        elif operation in (
+            "animation_shift",
+            "animation_scale_time",
+            "animation_trim",
+        ):
+            an = str(action_name or "").strip()
+            if not an:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        "action_name wajib diisi (nama action yang mau "
+                        "diubah, harus cocok persis)."
+                    ),
+                }
+            arg1 = an
+            validated["action_name"] = an
+            if operation == "animation_shift":
+                if _blank(frame_offset) or isinstance(frame_offset, bool):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "frame_offset wajib diisi: bilangan bulat, boleh "
+                            "negatif, tidak boleh 0 (contoh: 12 atau -8)."
+                        ),
+                    }
+                try:
+                    if isinstance(frame_offset, float) and not float(
+                        frame_offset
+                    ).is_integer():
+                        raise ValueError
+                    fo = int(str(frame_offset).strip())
+                except (TypeError, ValueError):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"frame_offset '{frame_offset}' bukan bilangan "
+                            "bulat (contoh: 12 atau -8)."
+                        ),
+                    }
+                if fo == 0:
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "frame_offset tidak boleh 0; tidak ada keyframe "
+                            "yang bergeser."
+                        ),
+                    }
+                arg2 = str(fo)
+                validated["frame_offset"] = fo
+            elif operation == "animation_scale_time":
+                if _blank(factor) or isinstance(factor, bool):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "factor wajib diisi dan harus lebih besar dari 0 "
+                            "(contoh: 2 atau 0.5)."
+                        ),
+                    }
+                try:
+                    fc_value = float(factor)
+                except (TypeError, ValueError):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"factor '{factor}' bukan angka yang valid "
+                            "(contoh: 2 atau 0.5)."
+                        ),
+                    }
+                if fc_value <= 0:
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "factor harus lebih besar dari 0 "
+                            f"(diminta: {fc_value})."
+                        ),
+                    }
+                arg2 = str(fc_value)
+                validated["factor"] = fc_value
+                if _blank(anchor_frame):
+                    arg3 = ""
+                else:
+                    if isinstance(anchor_frame, bool):
+                        return {
+                            "status": "error",
+                            "tool": tool,
+                            "file": str(target),
+                            "reason": (
+                                f"anchor_frame '{anchor_frame}' bukan angka "
+                                "yang valid (contoh: 1)."
+                            ),
+                        }
+                    try:
+                        af = float(anchor_frame)
+                    except (TypeError, ValueError):
+                        return {
+                            "status": "error",
+                            "tool": tool,
+                            "file": str(target),
+                            "reason": (
+                                f"anchor_frame '{anchor_frame}' bukan angka "
+                                "yang valid (contoh: 1)."
+                            ),
+                        }
+                    arg3 = str(af)
+                    validated["anchor_frame"] = af
+            else:  # animation_trim
+                if _blank(frame_start) or _blank(frame_end):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "frame_start dan frame_end wajib diisi untuk "
+                            "animation_trim (contoh: 1 dan 20)."
+                        ),
+                    }
+                try:
+                    fs = float(frame_start)
+                except (TypeError, ValueError):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"frame_start '{frame_start}' bukan angka yang "
+                            "valid (contoh: 1)."
+                        ),
+                    }
+                try:
+                    fe = float(frame_end)
+                except (TypeError, ValueError):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"frame_end '{frame_end}' bukan angka yang valid "
+                            "(contoh: 20)."
+                        ),
+                    }
+                if fe <= fs:
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "frame_end harus lebih besar dari frame_start "
+                            f"(diminta: {fs} sampai {fe})."
+                        ),
+                    }
+                arg2 = str(fs)
+                arg3 = str(fe)
+                validated["frame_start"] = fs
+                validated["frame_end"] = fe
 
         try:
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2548,6 +2756,140 @@ class BlenderCoderService:
         out["ratios"] = cleaned
         out["overwrite"] = overwrite_flag
         return out
+
+    # ------------------------------------------------------------------
+    # blender.coder.animation_inspect
+    # ------------------------------------------------------------------
+    def animation_inspect(self, path: str = "", **_: Any) -> Dict[str, Any]:
+        """Read-only report of actions, frame ranges, FPS and NLA stacks."""
+        tool = NAMESPACE + "animation_inspect"
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+        result = self.run_script(
+            "inspect_model.py", arguments=["animation", str(target)], tool=tool
+        )
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "file": str(target),
+                "format": ext,
+                "reason": result.get("reason", "Gagal membaca animasi file 3D."),
+            }
+        report = result.get("payload") or {}
+        out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "file": str(target),
+            "format": ext,
+            "readonly": True,
+        }
+        out.update(report)
+        out["status"] = "ok"
+        out["tool"] = tool
+        out["file"] = str(target)
+        out["format"] = ext
+        out["readonly"] = True
+        out.setdefault("action_count", 0)
+        out.setdefault("actions", [])
+        return out
+
+    # ------------------------------------------------------------------
+    # blender.coder.animation_rename
+    # ------------------------------------------------------------------
+    def animation_rename(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        from_name: Any = "",
+        to_name: Any = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Rename an exactly-matching action; other actions untouched."""
+        return self._mesh_one(
+            "animation_rename",
+            path,
+            output_path,
+            overwrite=overwrite,
+            from_name=from_name,
+            to_name=to_name,
+            tool=NAMESPACE + "animation_rename",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.animation_shift
+    # ------------------------------------------------------------------
+    def animation_shift(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        action_name: Any = "",
+        frame_offset: Any = None,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Shift all keyframe times of ONE action by ``frame_offset``."""
+        return self._mesh_one(
+            "animation_shift",
+            path,
+            output_path,
+            overwrite=overwrite,
+            action_name=action_name,
+            frame_offset=frame_offset,
+            tool=NAMESPACE + "animation_shift",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.animation_scale_time
+    # ------------------------------------------------------------------
+    def animation_scale_time(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        action_name: Any = "",
+        factor: Any = None,
+        anchor_frame: Any = None,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Scale keyframe times of ONE action around ``anchor_frame``."""
+        return self._mesh_one(
+            "animation_scale_time",
+            path,
+            output_path,
+            overwrite=overwrite,
+            action_name=action_name,
+            factor=factor,
+            anchor_frame=anchor_frame,
+            tool=NAMESPACE + "animation_scale_time",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.animation_trim
+    # ------------------------------------------------------------------
+    def animation_trim(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        action_name: Any = "",
+        frame_start: Any = None,
+        frame_end: Any = None,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Drop keyframes outside [frame_start, frame_end] of ONE action."""
+        return self._mesh_one(
+            "animation_trim",
+            path,
+            output_path,
+            overwrite=overwrite,
+            action_name=action_name,
+            frame_start=frame_start,
+            frame_end=frame_end,
+            tool=NAMESPACE + "animation_trim",
+        )
 
     def shutdown(self) -> None:
         """Nothing to shut down yet (stateless service)."""
