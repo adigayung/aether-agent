@@ -30,6 +30,8 @@
 // .cmsg-actions/.copy-btn yang sama dengan Consultant Chat.
 import { computed, nextTick, ref, watch } from "vue";
 import { renderMarkdown } from "../markdown.js";
+// SATU tabel warna+ikon aktivitas (lihat ACTIVITY_VISUALS di activityCopy.js).
+import { activityVisual, visualForTool } from "../activityCopy.js";
 
 const props = defineProps({
   events: { type: Array, default: () => [] },
@@ -88,14 +90,17 @@ function normalize(e) {
 
 // ---------------------------------------------------------------------------
 // Label manusiawi per tool (menggantikan nama tool mentah di baris utama).
+// Warna + ikon TIDAK diatur di sini: semuanya dari SATU tabel ACTIVITY_VISUALS
+// di ../activityCopy.js (lihat activityVisual/visualForTool).
 // ---------------------------------------------------------------------------
 const TOOL_META = {
-  list_files: { icon: "📂", verb: "Exploring files" },
-  read_file: { icon: "📖", verb: "Reading source" },
-  search_code: { icon: "🔎", verb: "Searching code" },
-  write_file: { icon: "✏", verb: "Editing files" },
-  edit_file: { icon: "✏", verb: "Editing files" },
-  run_command: { icon: "▶", verb: "Running command" },
+  list_files: { verb: "Exploring files" },
+  read_file: { verb: "Reading source" },
+  search_code: { verb: "Searching code" },
+  write_file: { verb: "Editing files" },
+  edit_file: { verb: "Editing files" },
+  delete_file: { verb: "Deleting file" },
+  run_command: { verb: "Running command" },
 };
 
 // Label event mentah (dipakai di layer detail) — mempertahankan istilah yang
@@ -377,7 +382,10 @@ function scopeLabel(tool, targets, labels) {
 }
 
 function describeTool(group, status) {
-  const meta = TOOL_META[group.tool] || { icon: "🔧", verb: group.tool || "Tool" };
+  const meta = TOOL_META[group.tool] || { verb: group.tool || "Tool" };
+  // Warna + ikon dari SATU tabel (activityCopy.js). Aktivitas gagal selalu
+  // memakai warna/ikon "failed" (mengalahkan warna jenisnya).
+  let visual = visualForTool(group.tool);
   const targets = uniqueList(group.targets);
   const failed = !group.success;
   const running = !failed && group.done === 0 && status === "running";
@@ -389,6 +397,7 @@ function describeTool(group, status) {
     state = "err";
     stateText = "failed";
     stateIcon = "✕";
+    visual = activityVisual("failed");
   } else if (running) {
     state = "run";
     stateText = "running";
@@ -397,6 +406,7 @@ function describeTool(group, status) {
     state = "warn";
     stateText = "repeated";
     stateIcon = "⚠";
+    visual = activityVisual("repeated");
   }
 
   return {
@@ -404,7 +414,8 @@ function describeTool(group, status) {
     at: group.at,
     ts: group.ts,
     kind: "tool",
-    icon: meta.icon,
+    icon: visual.icon,
+    color: visual.color,
     title: meta.verb,
     scope: scopeLabel(group.tool, targets, group.labels),
     count: countLabel(group),
@@ -425,11 +436,13 @@ function describeEvent(e, index) {
     case "agent_commentary": {
       const text = String(d.text || "").trim();
       if (!text) return null;
+      const visual = activityVisual("reasoning");
       return {
         ...base,
         key: `agent-${index}`,
         kind: "reasoning",
-        icon: "🤔",
+        icon: visual.icon,
+        color: visual.color,
         title: "Reasoning",
         detailText: text,
       };
@@ -454,7 +467,14 @@ function describeEvent(e, index) {
       };
     }
     case "task_failed":
-      return { ...base, key: `status-${index}`, kind: "status", icon: "✕", title: "Task failed" };
+      return {
+        ...base,
+        key: `status-${index}`,
+        kind: "status",
+        icon: "✕",
+        color: activityVisual("failed").color,
+        title: "Task failed",
+      };
     case "task_cancelled":
       return { ...base, key: `status-${index}`, kind: "status", icon: "⚠", title: "Task cancelled" };
     case "validation_started":
@@ -465,6 +485,7 @@ function describeEvent(e, index) {
         key: `notice-${index}`,
         kind: "notice",
         icon: d.success === false ? "✕" : "✓",
+        color: d.success === false ? activityVisual("failed").color : undefined,
         title: d.success === false ? "Validation failed" : "Validation completed",
       };
     case "recovery_started":
@@ -549,6 +570,11 @@ const timeline = computed(() => {
 });
 
 const empty = computed(() => !timeline.value.length);
+
+// Warna + ikon baris live "Agent reasoning." — tetap dari SATU tabel.
+const reasoningVisual = activityVisual("reasoning");
+// Warna + ikon baris "Repeated activity" (oranye, peringatan).
+const repeatedVisual = activityVisual("repeated");
 
 // Aktivitas berulang: target yang dibaca lebih dari sekali.
 // Kunci = path + RENTANG baris: baca file sama dengan rentang BERBEDA bukan
@@ -762,7 +788,7 @@ watch(
       <div :class="['act-row', item.kind, item.state]">
         <span class="act-time">{{ stamp(item.ts) }}</span>
         <span class="act-ico" aria-hidden="true">{{ item.icon }}</span>
-        <span class="act-title" :title="item.title">{{ item.title }}</span>
+        <span class="act-title" :style="item.color ? { color: item.color } : null" :title="item.title">{{ item.title }}</span>
         <span v-if="item.scope" class="act-scope" :title="item.scope">{{ item.scope }}</span>
         <span v-if="item.count" class="act-count">{{ item.count }}</span>
         <span v-if="item.error" class="act-error" :title="item.error">{{ item.error }}</span>
@@ -825,8 +851,8 @@ watch(
          mudah dibaca sebagai satu baris ringkas. -->
     <div v-if="repeats.length" class="act-row repeat warn">
       <span class="act-time"></span>
-      <span class="act-ico" aria-hidden="true">⚠</span>
-      <span class="act-title">Repeated activity</span>
+      <span class="act-ico" aria-hidden="true">{{ repeatedVisual.icon }}</span>
+      <span class="act-title" :style="{ color: repeatedVisual.color }">Repeated activity</span>
       <span v-for="(rep, ri) in repeats" :key="ri" class="act-repeat-item">{{ rep.name }} · read {{ rep.count }}×</span>
     </div>
 
@@ -842,7 +868,7 @@ watch(
     >
       <span class="act-label reasoning">AGENT</span>
       <span class="act-body-col">
-        <span class="act-text reasoning-text"><span class="act-ico" aria-hidden="true">🤔</span> Agent reasoning<span class="reasoning-dots" aria-hidden="true"><i>.</i><i>.</i><i>.</i></span></span>
+        <span class="act-text reasoning-text"><span class="act-ico" aria-hidden="true">{{ reasoningVisual.icon }}</span> <span :style="{ color: reasoningVisual.color }">Agent reasoning</span><span class="reasoning-dots" aria-hidden="true"><i>.</i><i>.</i><i>.</i></span></span>
       </span>
     </div>
 

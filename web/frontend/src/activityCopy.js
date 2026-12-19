@@ -22,6 +22,93 @@ export const AGENT_ACTIVITY_COPY_MAX_CHARS = 45000;
 
 const LINE_MAX = 400;
 
+// ---------------------------------------------------------------------------
+// TABEL TUNGGAL: jenis aktivitas -> warna label + ikon (TAMPILAN SAJA).
+// Dipakai oleh AgentActivity.vue untuk mewarnai label + mengganti ikon baris
+// aktivitas. TIDAK mengubah perilaku tool, event, maupun data activity, dan
+// TIDAK memengaruhi teks yang dicopy ke clipboard (lihat describeLine di bawah
+// yang tetap menghasilkan teks polos).
+//
+// Semua warna dipilih untuk tema gelap yang ada: cukup terang untuk terbaca,
+// tidak neon/menyilaukan (lihat activityVisual.test.mjs untuk batas luminance).
+// ---------------------------------------------------------------------------
+export const ACTIVITY_VISUALS = {
+  // Editing files / write file — hijau, pensil
+  edit: { color: "#7ee787", icon: "✏" },
+  // Delete file — merah, tempat sampah
+  delete: { color: "#ff7b72", icon: "🗑" },
+  // Running command — biru muda/cyan, play
+  command: { color: "#5ed3e8", icon: "▶" },
+  // Reading source / read file — ungu muda, buku
+  read: { color: "#c3a6ff", icon: "📖" },
+  // Searching code — kuning/amber, kaca pembesar
+  search: { color: "#f0cd5e", icon: "🔎" },
+  // Exploring / list files — teal, folder
+  explore: { color: "#4ec9b0", icon: "📂" },
+  // Agent reasoning / thinking — abu-abu, otak
+  reasoning: { color: "#9aa4b2", icon: "🧠" },
+  // Repeated activity — oranye, peringatan (sudah ada, dipertahankan)
+  repeated: { color: "#fb923c", icon: "⚠" },
+  // Aktivitas gagal/failed — merah, silang (mengalahkan warna jenisnya)
+  failed: { color: "#ff7b72", icon: "✕" },
+  // Jenis lain (warna netral tambahan, tidak bentrok dengan di atas)
+  git: { color: "#f472b6", icon: "🔀" },
+  test: { color: "#b6e36a", icon: "🧪" },
+  download: { color: "#60a5fa", icon: "⬇" },
+  upload: { color: "#a5b4fc", icon: "⬆" },
+  web: { color: "#e879f9", icon: "🌐" },
+  // Jenis tidak dikenal -> warna & ikon default yang sekarang
+  default: { color: "var(--text)", icon: "🔧" },
+};
+
+// Nama tool -> jenis aktivitas (tabel, bukan if-else di komponen).
+export const TOOL_VISUAL_KIND = {
+  list_files: "explore",
+  read_file: "read",
+  search_code: "search",
+  write_file: "edit",
+  edit_file: "edit",
+  delete_file: "delete",
+  run_command: "command",
+};
+
+// Fallback untuk nama tool yang belum terdaftar di TOOL_VISUAL_KIND: cocokkan
+// kata kunci nama tool ke jenis aktivitas (urutan = prioritas).
+const KIND_KEYWORD_RULES = [
+  ["delete", /(^|[_-])(delete|remove|rm|unlink|trash)([_-]|$)/i],
+  ["edit", /(^|[_-])(write|edit|create|patch|append|replace|mkdir|save|move|rename)([_-]|$)/i],
+  ["read", /(^|[_-])(read|open|view|cat|show|inspect)([_-]|$)/i],
+  ["search", /(^|[_-])(search|find|grep|query|glob|locate)([_-]|$)/i],
+  ["explore", /(^|[_-])(list|explore|ls|tree|dir|files)([_-]|$)/i],
+  ["git", /(^|[_-])(git|commit|diff|branch|merge|checkout|stash)([_-]|$)/i],
+  ["test", /(^|[_-])(test|tests|pytest|jest|vitest|lint)([_-]|$)/i],
+  ["download", /(^|[_-])(download)([_-]|$)/i],
+  ["upload", /(^|[_-])(upload)([_-]|$)/i],
+  ["web", /(^|[_-])(web|http|url|browse|scrape|crawl|fetch)([_-]|$)/i],
+  ["command", /(^|[_-])(run|exec|command|shell|bash|cmd|terminal)([_-]|$)/i],
+];
+
+// Resolusi jenis aktivitas dari nama tool (aman untuk nilai apa pun).
+export function activityKindForTool(tool) {
+  const name = String(tool == null ? "" : tool).trim();
+  if (!name) return "default";
+  if (TOOL_VISUAL_KIND[name]) return TOOL_VISUAL_KIND[name];
+  for (const [kind, pattern] of KIND_KEYWORD_RULES) {
+    if (pattern.test(name)) return kind;
+  }
+  return "default";
+}
+
+// Warna + ikon untuk satu jenis aktivitas; jenis tak dikenal -> default.
+export function activityVisual(kind) {
+  return ACTIVITY_VISUALS[kind] || ACTIVITY_VISUALS.default;
+}
+
+// Warna + ikon untuk satu nama tool.
+export function visualForTool(tool) {
+  return activityVisual(activityKindForTool(tool));
+}
+
 // Tool → kata kerja manusiawi (sama dengan label baris Agent Activity UI).
 const TOOL_VERB = {
   list_files: "Exploring",
