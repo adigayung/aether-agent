@@ -536,6 +536,322 @@ class BlenderCenterGroundTool(_BlenderTransformTool):
     approval_mode = PolicyMode.REQUIRE_APPROVAL
 
 
+def _mesh_schema(extra: "Dict[str, Any] | None" = None) -> Dict[str, Any]:
+    """Shared input schema for the mesh group (path + output_path)."""
+    properties: Dict[str, Any] = {
+        "path": {
+            "type": "string",
+            "description": (
+                "Path file 3D masuk (relatif workspace atau absolut). "
+                "Format: .fbx, .obj, .gltf, .glb, .blend."
+            ),
+        },
+        "output_path": {
+            "type": "string",
+            "description": (
+                "Path keluaran; akhiran menentukan format tujuan "
+                "(.fbx, .glb, .obj, .blend). Tidak boleh sama dengan path."
+            ),
+        },
+        "overwrite": {
+            "type": "boolean",
+            "description": "Timpa file keluaran bila sudah ada (default false).",
+        },
+    }
+    if extra:
+        properties.update(extra)
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": ["path", "output_path"],
+    }
+
+
+class _BlenderMeshTool(_BlenderTool):
+    """Base for the mesh group: same schema, different operation."""
+
+    operation = ""
+    input_schema = _mesh_schema()
+
+    def execute(self, **arguments: Any) -> Any:
+        service = self._service
+        if self._root is not None and hasattr(service, "with_root"):
+            service = service.with_root(self._root)
+        return service._mesh_one(  # noqa: SLF001 - shared mesh runner
+            self.operation,
+            arguments.get("path", ""),
+            arguments.get("output_path", ""),
+            overwrite=arguments.get("overwrite", False),
+            merge_distance=arguments.get("merge_distance"),
+            target_triangles=arguments.get("target_triangles"),
+            ratio=arguments.get("ratio"),
+            mode=arguments.get("mode", ""),
+            angle_deg=arguments.get("angle_deg"),
+            voxel_size_m=arguments.get("voxel_size_m"),
+            method=arguments.get("method", ""),
+            margin=arguments.get("margin"),
+            tool=self.name,
+        )
+
+
+class BlenderCleanupMeshTool(_BlenderMeshTool):
+    name = NAMESPACE + "cleanup_mesh"
+    operation = "cleanup_mesh"
+    description = (
+        "Clean a 3D file's meshes: merge vertices closer than merge_distance "
+        "(default 0.0001), remove loose vertices/edges, degenerate and "
+        "duplicate faces, then recalculate outward normals. Keeps UV, "
+        "materials, vertex groups and armature binding. Reports object/mesh/"
+        "vertex/face/triangle/ngon/material counts and UV presence before and "
+        "after plus merged/loose/face counts. Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "merge_distance": {
+                "type": "number",
+                "description": (
+                    "Jarak gabung vertex sangat berdekatan (default 0.0001). "
+                    "Harus lebih besar dari 0."
+                ),
+            }
+        }
+    )
+
+
+class BlenderDecimateTool(_BlenderMeshTool):
+    name = NAMESPACE + "decimate"
+    operation = "decimate"
+    description = (
+        "Reduce triangle count of a 3D file. Set EXACTLY ONE of "
+        "target_triangles (final triangle target) or ratio (kept fraction, "
+        "e.g. 0.25 leaves a quarter). 0 < ratio <= 1, target_triangles > 0. "
+        "UV bounds and materials are preserved as far as possible. Reports "
+        "triangles before/after and achieved ratio, plus scene counts and UV "
+        "presence. Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "target_triangles": {
+                "type": "integer",
+                "description": (
+                    "Jumlah triangle akhir yang dikejar (harus lebih besar "
+                    "dari 0). Isi salah satu dari target_triangles atau ratio."
+                ),
+            },
+            "ratio": {
+                "type": "number",
+                "description": (
+                    "Pecahan yang dipertahankan, 0 < ratio <= 1 (mis. 0.25 "
+                    "berarti tersisa seperempat). Isi salah satu dari "
+                    "target_triangles atau ratio."
+                ),
+            },
+        }
+    )
+
+
+class BlenderTriangulateTool(_BlenderMeshTool):
+    name = NAMESPACE + "triangulate"
+    operation = "triangulate"
+    description = (
+        "Convert every face of a 3D file's meshes (quads and ngons) into "
+        "triangles; ngons become 0 afterwards. UV and materials are kept. "
+        "Reports object/mesh/vertex/face/triangle/ngon/material counts and UV "
+        "presence before and after. Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+
+
+class BlenderSmoothShadeTool(_BlenderMeshTool):
+    name = NAMESPACE + "smooth_shade"
+    operation = "smooth_shade"
+    description = (
+        "Set shading of a 3D file's meshes: mode auto (default) smooths faces "
+        "and marks edges sharper than angle_deg as sharp, smooth makes "
+        "everything smooth, flat makes everything flat. Unknown mode is "
+        "rejected. Reports counts before/after, UV presence, sharp edge count. "
+        "Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "mode": {
+                "type": "string",
+                "enum": ["auto", "smooth", "flat"],
+                "description": (
+                    "Mode shading: auto (bawaan), smooth, atau flat."
+                ),
+            },
+            "angle_deg": {
+                "type": "number",
+                "description": (
+                    "Sudut batas halus/tajam dalam derajat untuk mode auto "
+                    "(bawaan 30)."
+                ),
+            },
+        }
+    )
+
+
+class BlenderSeparateMergeTool(_BlenderMeshTool):
+    name = NAMESPACE + "separate_merge"
+    operation = "separate_merge"
+    description = (
+        "Restructure a 3D file's meshes: separate_loose (default) splits "
+        "disconnected parts into their own objects, separate_material splits "
+        "by material, merge_all joins all meshes into one object keeping "
+        "materials as separate slots. Unknown mode is rejected. Reports "
+        "object counts before/after plus scene counts and UV presence. Source "
+        "never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "mode": {
+                "type": "string",
+                "enum": ["separate_loose", "separate_material", "merge_all"],
+                "description": (
+                    "Mode: separate_loose (bawaan), separate_material, atau "
+                    "merge_all."
+                ),
+            }
+        }
+    )
+
+
+class BlenderRemeshTool(_BlenderMeshTool):
+    name = NAMESPACE + "remesh"
+    operation = "remesh"
+    description = (
+        "Voxel-remesh a 3D file's meshes into a closed, evenly structured "
+        "mesh (real voxel remesh, not a decimate). voxel_size_m > 0; leave it "
+        "out to auto-size from the model bounding box (value reported). "
+        "WARNING: voxel remesh usually drops UV, per-face materials and "
+        "vertex weights - lost data is reported as warnings, never hidden. "
+        "Reports counts before/after plus closed/non-manifold edges. Source "
+        "never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "voxel_size_m": {
+                "type": "number",
+                "description": (
+                    "Ukuran voxel dalam meter (harus lebih besar dari 0). "
+                    "Kosongkan untuk dihitung otomatis dari ukuran model."
+                ),
+            }
+        }
+    )
+
+
+class BlenderUvUnwrapTool(_BlenderMeshTool):
+    name = NAMESPACE + "uv_unwrap"
+    operation = "uv_unwrap"
+    description = (
+        "Replace the UV layer (or create the first one) and unwrap every "
+        "mesh: method smart (default, smart project) or cube (cube project + "
+        "pack), margin >= 0 (default 0.003). Unknown method and negative "
+        "margin are rejected before Blender runs. Materials and triangle "
+        "count are unchanged. Reports counts before/after, which meshes were "
+        "unwrapped, the resulting UV layer name and whether a UV existed "
+        "before. Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "method": {
+                "type": "string",
+                "enum": ["smart", "cube"],
+                "description": "Metode unwrap: smart (bawaan) atau cube.",
+            },
+            "margin": {
+                "type": "number",
+                "description": (
+                    "Margin antar island UV, nol atau lebih (bawaan 0.003)."
+                ),
+            },
+        }
+    )
+
+
+def _lod_schema() -> Dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": (
+                    "Path file 3D masuk (relatif workspace atau absolut). "
+                    "Format: .fbx, .obj, .gltf, .glb, .blend."
+                ),
+            },
+            "output_dir": {
+                "type": "string",
+                "description": (
+                    "Folder tujuan file LOD. Nama file mengikuti "
+                    "<nama>_LOD0, <nama>_LOD1, ..."
+                ),
+            },
+            "overwrite": {
+                "type": "boolean",
+                "description": "Timpa file LOD bila sudah ada (default false).",
+            },
+            "ratios": {
+                "type": "array",
+                "items": {"type": "number"},
+                "description": (
+                    "Daftar ratio per LOD, tiap nilai 0 < ratio <= 1 "
+                    "(bawaan [1.0, 0.5, 0.25]). LOD0 ratio 1.0 = model asal."
+                ),
+            },
+            "format": {
+                "type": "string",
+                "enum": ["fbx", "glb", "obj", "blend"],
+                "description": "Format keluaran file LOD (bawaan fbx).",
+            },
+        },
+        "required": ["path", "output_dir"],
+    }
+
+
+class BlenderLodCreateTool(_BlenderTool):
+    name = NAMESPACE + "lod_create"
+    description = (
+        "Create LOD files: one per ratio in output_dir named <name>_LOD0, "
+        "<name>_LOD1, ... with the chosen format (default fbx). ratios must "
+        "be non-empty and each 0 < ratio <= 1 (default [1.0, 0.5, 0.25]); "
+        "LOD0 ratio 1.0 is the untouched original, not a decimate. One LOD "
+        "failing does not stop the others and is reported. Reports per LOD: "
+        "file name, byte size, triangles before/after and achieved ratio, "
+        "plus scene counts before/after. Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _lod_schema()
+
+    def execute(self, **arguments: Any) -> Any:
+        service = self._service
+        if self._root is not None and hasattr(service, "with_root"):
+            service = service.with_root(self._root)
+        return service.lod_create(  # noqa: SLF001 - service entry point
+            path=arguments.get("path", ""),
+            output_dir=arguments.get("output_dir", ""),
+            overwrite=arguments.get("overwrite", False),
+            ratios=arguments.get("ratios"),
+            format=arguments.get("format", "fbx"),
+        )
+
+
 def build_blender_tools(
     service: "BlenderCoderService", root: "Path | str | None" = None
 ) -> List[BaseTool]:
@@ -553,21 +869,37 @@ def build_blender_tools(
         BlenderFixOriginTool(service, root=root),
         BlenderNormalizeSizeTool(service, root=root),
         BlenderCenterGroundTool(service, root=root),
+        BlenderCleanupMeshTool(service, root=root),
+        BlenderDecimateTool(service, root=root),
+        BlenderTriangulateTool(service, root=root),
+        BlenderSmoothShadeTool(service, root=root),
+        BlenderSeparateMergeTool(service, root=root),
+        BlenderRemeshTool(service, root=root),
+        BlenderLodCreateTool(service, root=root),
+        BlenderUvUnwrapTool(service, root=root),
     ]
 
 
 __all__ = [
     "BlenderBatchConvertTool",
     "BlenderCenterGroundTool",
+    "BlenderCleanupMeshTool",
     "BlenderConvertTool",
+    "BlenderDecimateTool",
     "BlenderExportFbxUnityTool",
     "BlenderExportGlbTool",
     "BlenderFixOriginTool",
     "BlenderFixTransformTool",
     "BlenderInspectTool",
+    "BlenderLodCreateTool",
     "BlenderNormalizeSizeTool",
+    "BlenderRemeshTool",
+    "BlenderSeparateMergeTool",
+    "BlenderSmoothShadeTool",
     "BlenderStatusTool",
     "BlenderThumbnailTool",
+    "BlenderTriangulateTool",
+    "BlenderUvUnwrapTool",
     "BlenderValidateTool",
     "NAMESPACE",
     "build_blender_tools",

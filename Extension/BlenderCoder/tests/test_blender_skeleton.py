@@ -168,6 +168,8 @@ def test_enable_registers_single_namespaced_tool():
     # status (skeleton) + inspect (v0.2.0) + thumbnail/validate (v0.3.0)
     # + export/convert group (export_fbx_unity, export_glb, convert, batch_convert)
     # + transform group (fix_transform, fix_origin, normalize_size, center_ground)
+    # + mesh group (cleanup_mesh, decimate, triangulate, smooth_shade, separate_merge)
+    # + remesh / lod_create / uv_unwrap
     assert set(ctx.tools.registered) == {
         TOOL_NAME,
         "blender.coder.inspect",
@@ -181,6 +183,14 @@ def test_enable_registers_single_namespaced_tool():
         "blender.coder.fix_origin",
         "blender.coder.normalize_size",
         "blender.coder.center_ground",
+        "blender.coder.cleanup_mesh",
+        "blender.coder.decimate",
+        "blender.coder.triangulate",
+        "blender.coder.smooth_shade",
+        "blender.coder.separate_merge",
+        "blender.coder.remesh",
+        "blender.coder.lod_create",
+        "blender.coder.uv_unwrap",
     }
     tool = ctx.tools.registered[TOOL_NAME]
     assert tool.name.startswith("blender.coder.")

@@ -1404,6 +1404,702 @@ class BlenderCoderService:
             tool=NAMESPACE + "center_ground",
         )
 
+    # ------------------------------------------------------------------
+    # Mesh edit group (cleanup_mesh / decimate / triangulate /
+    # smooth_shade / separate_merge) — one shared runner.
+    # ------------------------------------------------------------------
+    def _mesh_one(
+        self,
+        operation: str,
+        path: str,
+        output_path: str,
+        overwrite: Any = False,
+        merge_distance: Any = None,
+        target_triangles: Any = None,
+        ratio: Any = None,
+        mode: Any = "",
+        angle_deg: Any = None,
+        voxel_size_m: Any = None,
+        method: Any = "",
+        margin: Any = None,
+        tool: str = "",
+    ) -> Dict[str, Any]:
+        """Run one mesh operation in ``scripts/mesh_model.py``.
+
+        The source file is only read: the result is exported to the format
+        implied by ``output_path`` using the same exporters as ``convert``.
+        """
+        tool = tool or (NAMESPACE + operation)
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+
+        out_path = self._resolve_output_path(output_path)
+        if out_path is None:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "reason": (
+                    "output_path wajib diisi. Format tujuan didukung: "
+                    + ", ".join(SUPPORTED_OUTPUT_FORMATS)
+                    + "."
+                ),
+            }
+
+        out_ext = out_path.suffix.lower()
+        if out_ext not in SUPPORTED_OUTPUT_FORMATS:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "format": out_ext,
+                "supported_formats": list(SUPPORTED_OUTPUT_FORMATS),
+                "reason": (
+                    f"Akhiran tujuan '{out_ext or '(tanpa ekstensi)'}' tidak "
+                    "didukung. Format tujuan yang didukung: "
+                    + ", ".join(SUPPORTED_OUTPUT_FORMATS)
+                    + "."
+                ),
+            }
+
+        if out_path == target:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "reason": (
+                    "output_path sama dengan file masuk; file asli tidak boleh "
+                    "ditimpa. Pilih path keluaran lain."
+                ),
+            }
+
+        overwrite_flag = self._truthy(overwrite, False)
+        if out_path.exists() and not overwrite_flag:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "reason": (
+                    f"File keluaran sudah ada: {out_path}. Set overwrite=true "
+                    "untuk menimpanya."
+                ),
+            }
+
+        def _blank(value: Any) -> bool:
+            return value is None or (isinstance(value, str) and not value.strip())
+
+        arg1 = ""
+        arg2 = ""
+        arg3 = ""
+        validated: Dict[str, Any] = {}
+        if operation == "cleanup_mesh":
+            if _blank(merge_distance):
+                md = 0.0001
+            else:
+                try:
+                    md = float(merge_distance)
+                except (TypeError, ValueError):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"merge_distance '{merge_distance}' bukan angka "
+                            "yang valid (contoh: 0.0001)."
+                        ),
+                    }
+                if md <= 0:
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": "merge_distance harus lebih besar dari 0.",
+                    }
+            arg1 = str(md)
+            validated["merge_distance"] = md
+        elif operation == "decimate":
+            has_target = not _blank(target_triangles)
+            has_ratio = not _blank(ratio)
+            if not has_target and not has_ratio:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        "decimate butuh TEPAT SATU dari target_triangles atau "
+                        "ratio (contoh: target_triangles=500 atau ratio=0.25)."
+                    ),
+                }
+            if has_target and has_ratio:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        "decimate hanya menerima SATU dari target_triangles "
+                        "atau ratio, bukan keduanya. Kosongkan salah satu."
+                    ),
+                }
+            if has_target:
+                try:
+                    tt = int(float(target_triangles))
+                except (TypeError, ValueError):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"target_triangles '{target_triangles}' bukan "
+                            "angka yang valid (contoh: 500)."
+                        ),
+                    }
+                if tt <= 0:
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": "target_triangles harus lebih besar dari 0.",
+                    }
+                arg1 = str(tt)
+                validated["target_triangles"] = tt
+            else:
+                try:
+                    rt = float(ratio)
+                except (TypeError, ValueError):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"ratio '{ratio}' bukan angka yang valid "
+                            "(contoh: 0.25)."
+                        ),
+                    }
+                if not (0 < rt <= 1):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "ratio harus lebih dari 0 dan tidak lebih dari 1 "
+                            "(contoh: 0.25 berarti tersisa seperempat)."
+                        ),
+                    }
+                arg2 = str(rt)
+                validated["ratio"] = rt
+        elif operation == "smooth_shade":
+            smooth_mode = str(mode or "auto").strip().lower()
+            if smooth_mode not in ("auto", "smooth", "flat"):
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        f"mode '{mode}' tidak didukung. Pilihan: auto "
+                        "(bawaan), smooth, flat."
+                    ),
+                }
+            if _blank(angle_deg):
+                ad = 30.0
+            else:
+                try:
+                    ad = float(angle_deg)
+                except (TypeError, ValueError):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"angle_deg '{angle_deg}' bukan angka yang valid "
+                            "(contoh: 30)."
+                        ),
+                    }
+                if ad <= 0 or ad >= 180:
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": "angle_deg harus lebih dari 0 dan kurang dari 180.",
+                    }
+            arg1 = smooth_mode
+            arg2 = str(ad)
+            validated["mode"] = smooth_mode
+            validated["angle_deg"] = ad
+        elif operation == "separate_merge":
+            sep_mode = str(mode or "separate_loose").strip().lower()
+            if sep_mode not in ("separate_loose", "separate_material", "merge_all"):
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        f"mode '{mode}' tidak didukung. Pilihan: "
+                        "separate_loose (bawaan), separate_material, merge_all."
+                    ),
+                }
+            arg1 = sep_mode
+            validated["mode"] = sep_mode
+        elif operation == "remesh":
+            vs = None
+            if not _blank(voxel_size_m):
+                try:
+                    vs = float(voxel_size_m)
+                except (TypeError, ValueError):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"voxel_size_m '{voxel_size_m}' bukan angka yang "
+                            "valid (contoh: 0.01)."
+                        ),
+                    }
+                if vs <= 0:
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "voxel_size_m harus lebih besar dari 0 (satuan "
+                            "meter). Kosongkan untuk hitung otomatis."
+                        ),
+                    }
+                arg1 = str(vs)
+            validated["voxel_size_m"] = vs
+        elif operation == "uv_unwrap":
+            uv_method = str(method or "smart").strip().lower()
+            if uv_method not in ("smart", "cube"):
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        f"method '{method}' tidak didukung. Pilihan: smart "
+                        "(bawaan), cube."
+                    ),
+                }
+            mg = 0.003
+            if not _blank(margin):
+                try:
+                    mg = float(margin)
+                except (TypeError, ValueError):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"margin '{margin}' bukan angka yang valid "
+                            "(contoh: 0.003)."
+                        ),
+                    }
+                if mg < 0:
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": "margin harus nol atau lebih (contoh: 0.003).",
+                    }
+            arg1 = uv_method
+            arg2 = str(mg)
+            validated["method"] = uv_method
+            validated["margin"] = mg
+
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "reason": f"Gagal membuat folder keluaran '{out_path.parent}': {exc}",
+            }
+
+        fmt = out_ext.lstrip(".")
+        script_args = [
+            operation,
+            str(target),
+            str(out_path),
+            fmt,
+            arg1,
+            arg2,
+            arg3,
+        ]
+        result = self.run_script(
+            "mesh_model.py",
+            arguments=script_args,
+            tool=tool,
+        )
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "operation": operation,
+                "file": str(target),
+                "format": ext,
+                "output_path": str(out_path),
+                "reason": result.get("reason", "Gagal menjalankan operasi mesh."),
+            }
+
+        report = result.get("payload") or {}
+        out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "operation": operation,
+            "file": str(target),
+            "format": ext,
+            "input": str(target),
+            "output_path": str(out_path),
+            "output_format": out_ext,
+            "source_untouched": True,
+        }
+        out.update(report)
+        out["status"] = "ok"
+        out["tool"] = tool
+        out["operation"] = operation
+        out["file"] = str(target)
+        out["format"] = ext
+        out["input"] = str(target)
+        out["output_path"] = str(out_path)
+        out["output_format"] = out_ext
+        out["source_untouched"] = True
+        out.update(validated)
+        return out
+
+    # ------------------------------------------------------------------
+    # blender.coder.cleanup_mesh
+    # ------------------------------------------------------------------
+    def cleanup_mesh(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        merge_distance: Any = 0.0001,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Merge close verts, drop loose/degenerate/duplicate faces, recalc normals."""
+        return self._mesh_one(
+            "cleanup_mesh",
+            path,
+            output_path,
+            overwrite=overwrite,
+            merge_distance=merge_distance,
+            tool=NAMESPACE + "cleanup_mesh",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.decimate
+    # ------------------------------------------------------------------
+    def decimate(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        target_triangles: Any = None,
+        ratio: Any = None,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Reduce triangle count; set exactly one of target_triangles or ratio."""
+        return self._mesh_one(
+            "decimate",
+            path,
+            output_path,
+            overwrite=overwrite,
+            target_triangles=target_triangles,
+            ratio=ratio,
+            tool=NAMESPACE + "decimate",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.triangulate
+    # ------------------------------------------------------------------
+    def triangulate(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Convert every quad/ngon face to triangles (UV/material preserved)."""
+        return self._mesh_one(
+            "triangulate",
+            path,
+            output_path,
+            overwrite=overwrite,
+            tool=NAMESPACE + "triangulate",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.smooth_shade
+    # ------------------------------------------------------------------
+    def smooth_shade(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        mode: Any = "auto",
+        angle_deg: Any = 30,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Shading: mode auto (angle_deg boundary) | smooth | flat."""
+        return self._mesh_one(
+            "smooth_shade",
+            path,
+            output_path,
+            overwrite=overwrite,
+            mode=mode,
+            angle_deg=angle_deg,
+            tool=NAMESPACE + "smooth_shade",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.separate_merge
+    # ------------------------------------------------------------------
+    def separate_merge(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        mode: Any = "separate_loose",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """separate_loose | separate_material | merge_all."""
+        return self._mesh_one(
+            "separate_merge",
+            path,
+            output_path,
+            overwrite=overwrite,
+            mode=mode,
+            tool=NAMESPACE + "separate_merge",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.remesh
+    # ------------------------------------------------------------------
+    def remesh(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        voxel_size_m: Any = None,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Voxel remesh into a closed mesh; UV/material/weights usually lost."""
+        return self._mesh_one(
+            "remesh",
+            path,
+            output_path,
+            overwrite=overwrite,
+            voxel_size_m=voxel_size_m,
+            tool=NAMESPACE + "remesh",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.uv_unwrap
+    # ------------------------------------------------------------------
+    def uv_unwrap(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        method: Any = "smart",
+        margin: Any = 0.003,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Replace/create a UV layer and unwrap with smart (default) or cube."""
+        return self._mesh_one(
+            "uv_unwrap",
+            path,
+            output_path,
+            overwrite=overwrite,
+            method=method,
+            margin=margin,
+            tool=NAMESPACE + "uv_unwrap",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.lod_create
+    # ------------------------------------------------------------------
+    def lod_create(
+        self,
+        path: str = "",
+        output_dir: str = "",
+        overwrite: Any = False,
+        ratios: Any = None,
+        format: Any = "fbx",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Export one LOD file per ratio into ``output_dir``."""
+        tool = NAMESPACE + "lod_create"
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+
+        out_dir = self._resolve_output_path(output_dir)
+        if out_dir is None:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "reason": "output_dir wajib diisi (folder tujuan file LOD).",
+            }
+        if out_dir.exists() and out_dir.is_file():
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_dir": str(out_dir),
+                "reason": f"output_dir adalah sebuah file, bukan folder: {out_dir}.",
+            }
+
+        fmt = str(format or "fbx").strip().lower().lstrip(".")
+        if fmt not in ("fbx", "glb", "obj", "blend"):
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_dir": str(out_dir),
+                "reason": (
+                    f"format '{format}' tidak didukung. Format tujuan yang "
+                    "didukung: fbx (bawaan), glb, obj, blend."
+                ),
+            }
+
+        if ratios is None:
+            ratio_values = [1.0, 0.5, 0.25]
+        elif isinstance(ratios, str):
+            ratio_values = [c.strip() for c in ratios.replace(";", ",").split(",")]
+            ratio_values = [c for c in ratio_values if c]
+        elif isinstance(ratios, (list, tuple)):
+            ratio_values = list(ratios)
+        else:
+            ratio_values = [ratios]
+
+        if not ratio_values:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_dir": str(out_dir),
+                "reason": (
+                    "ratios tidak boleh kosong. Contoh: [1.0, 0.5, 0.25]."
+                ),
+            }
+
+        cleaned = []
+        for raw in ratio_values:
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "output_dir": str(out_dir),
+                    "reason": (
+                        f"ratio '{raw}' bukan angka yang valid "
+                        "(contoh: 0.5)."
+                    ),
+                }
+            if not (0 < value <= 1):
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "output_dir": str(out_dir),
+                    "reason": (
+                        f"ratio '{raw}' di luar batas: setiap ratio harus "
+                        "lebih dari 0 dan tidak lebih dari 1."
+                    ),
+                }
+            cleaned.append(value)
+
+        overwrite_flag = self._truthy(overwrite, False)
+        base_name = target.stem
+        for index in range(len(cleaned)):
+            candidate = out_dir / f"{base_name}_LOD{index}.{fmt}"
+            if candidate.exists() and not overwrite_flag:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "output_dir": str(out_dir),
+                    "reason": (
+                        f"File LOD sudah ada: {candidate}. Set overwrite=true "
+                        "untuk menimpanya."
+                    ),
+                }
+
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_dir": str(out_dir),
+                "reason": f"Gagal membuat folder keluaran '{out_dir}': {exc}",
+            }
+
+        ratio_text = ",".join(str(v) for v in cleaned)
+        result = self.run_script(
+            "mesh_model.py",
+            arguments=[
+                "lod_create",
+                str(target),
+                str(out_dir),
+                fmt,
+                ratio_text,
+                "true" if overwrite_flag else "false",
+                "",
+            ],
+            tool=tool,
+        )
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "operation": "lod_create",
+                "file": str(target),
+                "format": ext,
+                "output_dir": str(out_dir),
+                "reason": result.get(
+                    "reason", "Gagal membuat LOD."
+                ),
+            }
+
+        report = result.get("payload") or {}
+        out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "operation": "lod_create",
+            "file": str(target),
+            "format": ext,
+            "input": str(target),
+            "output_dir": str(out_dir),
+            "output_format": "." + fmt,
+            "source_untouched": True,
+            "ratios": cleaned,
+            "overwrite": overwrite_flag,
+        }
+        out.update(report)
+        out["status"] = "ok"
+        out["tool"] = tool
+        out["operation"] = "lod_create"
+        out["file"] = str(target)
+        out["format"] = ext
+        out["input"] = str(target)
+        out["output_dir"] = str(out_dir)
+        out["output_format"] = "." + fmt
+        out["source_untouched"] = True
+        out["ratios"] = cleaned
+        out["overwrite"] = overwrite_flag
+        return out
+
     def shutdown(self) -> None:
         """Nothing to shut down yet (stateless service)."""
         return None
