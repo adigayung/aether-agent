@@ -71,12 +71,37 @@ import { groupTaskHistory, statusTagClass, taskTimeGroup } from "./taskHistory.j
   task.id = "task-B";
   assert.equal(changes.changes.value.length, 1, "berpindah task -> changes ikut task baru");
 
-  // Agregasi header: gabungan file unik dari seluruh task aktif.
+  // Agregasi header: HARUS sama dengan isi panel = bucket task yang DIBUKA
+  // saja. Task lain (walau aktif) TIDAK ditarik ke agregasi, supaya
+  // "Changes: N" di header atas selalu sama dengan jumlah baris di panel.
   assert.deepEqual(
     [...changes.aggregateChanges.value].sort(),
-    ["docs/readme.md", "src/a.js", "src/old.js"].sort(),
-    "agregasi = union path dari task aktif"
+    ["docs/readme.md"].sort(),
+    "agregasi = path task yang dibuka saja (task.id = task-B)"
   );
+  assert.equal(
+    changes.aggregateChanges.value.size,
+    changes.changes.value.length,
+    "header Changes: N == jumlah baris panel"
+  );
+
+  // Kembali ke task-A: agregasi ikut task yang dibuka, bukan union.
+  task.id = "task-A";
+  assert.deepEqual(
+    [...changes.aggregateChanges.value].sort(),
+    ["src/a.js", "src/old.js"].sort(),
+    "agregasi mengikuti task yang dibuka (task-A), tanpa menarik task-B"
+  );
+  assert.equal(
+    changes.aggregateChanges.value.size,
+    changes.changes.value.length,
+    "header Changes: N == jumlah baris panel (task-A)"
+  );
+
+  // Task tanpa catatan edit -> 0 files (bukan isi task lain / workspace).
+  task.id = "task-belum-ada-catatan";
+  assert.equal(changes.changes.value.length, 0, "task tanpa catatan edit -> 0 files");
+  assert.equal(changes.aggregateChanges.value.size, 0, "header ikut 0");
 
   // Reset total (mis. close project) mengosongkan semua bucket.
   changes.resetAllChanges();
@@ -170,6 +195,108 @@ import { groupTaskHistory, statusTagClass, taskTimeGroup } from "./taskHistory.j
   assert.equal(statusTagClass("running"), "status-run");
   assert.equal(statusTagClass("idle"), "status-off");
   console.log("PASS: taskHistory grouping + kelas status");
+}
+
+// ---- 6) REGRESSION 669 files: task COMPLETED tetap isi edit task itu saja --
+// Bug: begitu task completed, panel CHANGES melompat ke seluruh workspace
+// (header "Changes: 669") walau task hanya mengedit 2 file.
+{
+  const task = reactive({ id: "task-R", status: "completed" });
+  const changes = useChanges({
+    task,
+    // Task sudah terminal -> tidak ada task aktif; sesudah refresh/History
+    // daftar task aktif bisa kosong.
+    isViewingRunningTask: () => false,
+    getActiveTaskIds: () => new Set(),
+  });
+
+  changes.upsertChange({ path: "src/agent_ai/orchestrator.py", kind: "modified" }, "task-R");
+  changes.upsertChange({ path: "tests/test_orchestrator.py", kind: "modified" }, "task-R");
+
+  // Task completed: panel tetap 2 file milik task ini, bukan 669.
+  assert.equal(changes.changes.value.length, 2, "task completed: panel tetap 2 file task itu");
+  assert.deepEqual(
+    changes.changes.value.map((c) => c.path).sort(),
+    ["src/agent_ai/orchestrator.py", "tests/test_orchestrator.py"].sort()
+  );
+  assert.equal(changes.aggregateChanges.value.size, 2, "header Changes: 2 (sama dengan panel)");
+
+  // Dibuka dari History / sesudah refresh: rekonstruksi dari persistent log
+  // (bentuk `event`/`data`) tidak boleh menambah file dari luar task.
+  changes.loadChangesFromEvents(
+    [
+      { event: "change_detected", data: { path: "src/agent_ai/orchestrator.py", kind: "modified" } },
+      { event: "change_detected", data: { path: "tests/test_orchestrator.py", kind: "modified" } },
+      // file yang sama diedit berkali-kali -> tetap satu baris
+      { event: "change_detected", data: { path: "src/agent_ai/orchestrator.py", kind: "modified", additions: 9 } },
+      // file kerja Agent di .aether/tmp tetap muncul
+      { event: "change_detected", data: { path: ".aether/tmp/scratch.py", kind: "created" } },
+      // metadata internal tetap dibuang
+      { event: "change_detected", data: { path: ".aether/log/task-R.log", kind: "added" } },
+    ],
+    "task-R"
+  );
+
+  assert.equal(changes.changes.value.length, 3, "2 file task + 1 file .aether/tmp (dedup, tanpa .aether/log)");
+  assert.ok(
+    changes.changes.value.some((c) => c.path === ".aether/tmp/scratch.py"),
+    "file .aether/tmp tetap muncul di panel"
+  );
+  assert.equal(
+    changes.changes.value.filter((c) => c.path === "src/agent_ai/orchestrator.py").length,
+    1,
+    "file yang sama diedit berkali-kali tetap satu baris"
+  );
+  assert.equal(changes.aggregateChanges.value.size, 3, "header == isi panel sesudah load dari log");
+  console.log("PASS: task completed / dibuka dari History -> panel tetap isi edit task itu saja");
+}
+
+// ---- 7) task TANPA catatan edit -> 0 files (BUKAN isi workspace) -----------
+{
+  const task = reactive({ id: "task-kosong", status: "completed" });
+  const changes = useChanges({
+    task,
+    isViewingRunningTask: () => false,
+    getActiveTaskIds: () => new Set(),
+  });
+  // Task lain punya catatan -> TIDAK boleh tampil di task ini.
+  changes.upsertChange({ path: "src/lain.js", kind: "modified" }, "task-lain");
+
+  assert.equal(changes.changes.value.length, 0, "task tanpa catatan edit -> 0 files, bukan isi workspace");
+  assert.equal(changes.aggregateChanges.value.size, 0, "header 0 (sama dengan panel)");
+
+  // Log persistent tanpa change_detected juga -> tetap 0.
+  changes.loadChangesFromEvents(
+    [{ event: "task_requested", data: { prompt: "baca saja" } }],
+    "task-kosong"
+  );
+  assert.equal(changes.changes.value.length, 0, "log tanpa change_detected -> 0 files");
+  assert.equal(changes.aggregateChanges.value.size, 0, "header tetap 0");
+  console.log("PASS: task tanpa catatan edit -> 0 files (bukan isi workspace)");
+}
+
+// ---- 8) aggregate TIDAK menarik task lain (header == panel) ----------------
+{
+  const task = reactive({ id: "task-D", status: "running" });
+  const changes = useChanges({
+    task,
+    isViewingRunningTask: () => true,
+    // Task lain AKTIF dan punya banyak file: agregasi tidak boleh menariknya.
+    getActiveTaskIds: () => new Set(["task-D", "task-E"]),
+  });
+
+  changes.upsertChange({ path: "src/d.js", kind: "modified" }, "task-D");
+  changes.upsertChange({ path: "workspace/a.py", kind: "created" }, "task-E");
+  changes.upsertChange({ path: "workspace/b.py", kind: "created" }, "task-E");
+  changes.upsertChange({ path: "workspace/c.py", kind: "created" }, "task-E");
+
+  assert.deepEqual(
+    [...changes.aggregateChanges.value],
+    ["src/d.js"],
+    "aggregate hanya dari task yang dibuka, tidak menarik task aktif lain"
+  );
+  assert.equal(changes.aggregateChanges.value.size, changes.changes.value.length, "header == panel");
+  console.log("PASS: aggregate tidak menarik task lain");
 }
 
 console.log("\n=== ALL WORKBENCH MODULE REFACTOR TESTS PASSED ===");

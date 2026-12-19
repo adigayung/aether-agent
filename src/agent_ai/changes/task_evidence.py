@@ -219,6 +219,16 @@ class TaskChangeEvidence:
         targets = self._targets.setdefault(effective, [])
         if rel not in targets:
             targets.append(rel)
+        # Kandidat yang didaftarkan karena aktivitas NYATA Agent adalah bukti
+        # yang lebih kuat daripada heuristik mtime: catat sebagai scope sah
+        # task ini, sehingga file baru (untuk path itu) tetap dilaporkan
+        # `created` tanpa membuka FULL-WORKSPACE FALSE POSITIVE.
+        note_scope = getattr(self._tracker, "note_scope", None)
+        if callable(note_scope):
+            try:
+                note_scope(effective, rel)
+            except Exception:  # noqa: BLE001 - pencatatan scope best-effort
+                pass
         if not snapshot_baseline:
             # Kandidat yang BARU ditemukan (mis. file yang dibuat `run_command`)
             # tidak diberi baseline: kondisi "sebelum" memang tidak diketahui

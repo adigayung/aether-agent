@@ -196,6 +196,59 @@ function sseEvent(overrides = {}) {
   console.log("PASS: loadChangesFromEvents (bentuk log event/data) merekonstruksi Changes");
 }
 
+// ---- 6b) REGRESSION 669 files: header == panel sesudah task completed ------
+// Sumber angka 669 ada di BACKEND: `ChangeTracker.detect_changes(".", ...)`
+// membandingkan snapshot awal (yang pada jalur lazy hanya memuat path yang
+// disentuh task) terhadap snapshot SELURUH workspace, sehingga setiap file
+// project dilaporkan `created` dan masuk ke panel lewat event change_detected.
+// Perbaikan tracker membatasi record ke scope task. Di frontend, header atas
+// ("Changes: N") dihitung dari `aggregateChanges` yang sekarang HANYA memakai
+// bucket task yang dibuka -> N selalu == jumlah baris panel.
+{
+  const { task, changes } = makeHarness({ activeTaskIds: ["task-1"], viewingRunning: false });
+  task.id = "task-1";
+  task.status = "completed";
+
+  changes.upsertChange({ path: "src/agent_ai/orchestrator.py", kind: "modified" }, "task-1");
+  changes.upsertChange({ path: "tests/test_orchestrator.py", kind: "modified" }, "task-1");
+
+  assert.equal(changes.changes.value.length, 2, "task completed: panel 2 file (bukan 669)");
+  assert.equal(
+    changes.aggregateChanges.value.size,
+    changes.changes.value.length,
+    "header Changes: N == isi panel (task completed)"
+  );
+  console.log("PASS: task completed -> header Changes: N == isi panel");
+}
+
+// ---- 6c) Task tanpa catatan edit -> 0 files (bukan isi workspace) ----------
+{
+  const { task, changes } = makeHarness({ activeTaskIds: [], viewingRunning: false });
+  task.id = "task-tanpa-edit";
+  task.status = "completed";
+  // Task lain punya catatan -> tidak boleh muncul di sini.
+  changes.upsertChange({ path: "workspace/semua.py", kind: "created" }, "task-lain");
+
+  assert.equal(changes.changes.value.length, 0, "0 files, bukan isi workspace");
+  assert.equal(changes.aggregateChanges.value.size, 0, "header 0");
+  console.log("PASS: task tanpa catatan edit -> 0 files (bukan isi workspace)");
+}
+
+// ---- 6d) aggregate TIDAK menarik task lain ---------------------------------
+{
+  const { task, changes } = makeHarness({ activeTaskIds: ["task-1", "task-2"], viewingRunning: true });
+  task.id = "task-1";
+  changes.upsertChange({ path: "src/satu.js", kind: "modified" }, "task-1");
+  changes.upsertChange({ path: "workspace/dua.py", kind: "created" }, "task-2");
+
+  assert.deepEqual(
+    [...changes.aggregateChanges.value],
+    ["src/satu.js"],
+    "aggregate hanya task yang dibuka"
+  );
+  console.log("PASS: aggregate tidak menarik task lain");
+}
+
 // ---- 7) Format ambigu TIDAK diterima diam-diam (canonical `payload`/`data`) --
 {
   const changesState = useChanges({

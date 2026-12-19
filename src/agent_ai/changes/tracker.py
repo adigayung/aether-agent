@@ -657,6 +657,15 @@ class ChangeTracker:
         # rel_path -> bool baseline KEBERADAAN (bukan hash) untuk jalur LAZY.
         # Lihat `remember_exists`/`known_existed`.
         self._existence_baseline: Dict[str, Optional[bool]] = {}
+        # task_id -> himpunan scope direktori yang BENAR-BENAR di-snapshot
+        # penuh untuk task itu (mis. "." bila pernah snapshot root).
+        #
+        # Dipakai `detect_changes` untuk mencegah FULL-WORKSPACE FALSE
+        # POSITIVE: pada jalur LAZY baseline hanya berisi path yang disentuh
+        # task, sehingga perbandingan "snapshot awal vs sekarang" atas SELURUH
+        # workspace akan mengklaim SEMUA file project sebagai `created`.
+        # Scope yang tidak pernah di-snapshot tidak boleh menghasilkan record.
+        self._baseline_scopes: Dict[str, set] = {}
 
     # ------------------------------------------------------------------ #
     # Baseline MURAH (tanpa hashing) — untuk task lazy
@@ -696,6 +705,30 @@ class ChangeTracker:
         while text.startswith("./"):
             text = text[2:]
         return text.strip()
+
+    def note_scope(self, task_id: str, path: Any) -> None:
+        """Catat `path` sebagai scope yang SAH untuk task ini.
+
+        Dipakai `TaskChangeEvidence.register_path`: kandidat yang didaftarkan
+        karena aktivitas nyata Agent (tool mutasi / `run_command`) adalah bukti
+        yang lebih kuat daripada heuristik `mtime`. Effect: path itu (atau
+        directory itu) boleh dilaporkan `created` walau baseline hash-nya tidak
+        pernah diambil — tanpa membuka pintu ke FULL-WORKSPACE FALSE POSITIVE
+        (path di luar scope tetap tidak dilaporkan).
+        """
+        if not task_id:
+            return
+        rel = self._normalize_rel(path)
+        if not rel:
+            return
+        rel = rel.strip("/")
+        if not rel or rel == ".":
+            # Root workspace BUKAN scope yang sah dari aktivitas Agent: mencatat
+            # "." akan membuka kembali FULL-WORKSPACE FALSE POSITIVE (seluruh
+            # project dilaporkan `created`). Untuk kasus itu deteksi tetap
+            # memakai bukti `mtime` (lihat `detect_changes`).
+            return
+        self._baseline_scopes.setdefault(task_id, set()).add(rel)
 
     def remember_exists(self, path: str, existed: Optional[bool]) -> None:
         """Catat baseline keberadaan hasil `exists()` untuk satu path.
@@ -795,10 +828,12 @@ class ChangeTracker:
         if existing is not None:
             # Sudah pernah di-start: pertahankan ChangeSet + baseline snapshot.
             self._snapshots.setdefault(task_id, {})
+            self._baseline_scopes.setdefault(task_id, set())
             return existing
         change_set = ChangeSet(task_id=task_id)
         self._sets[task_id] = change_set
         self._snapshots.setdefault(task_id, {})
+        self._baseline_scopes.setdefault(task_id, set())
         return change_set
 
     def finish(self, task_id: str) -> Optional[ChangeSet]:
@@ -901,6 +936,27 @@ class ChangeTracker:
 
         if task_id is not None:
             self._snapshots.setdefault(task_id, {}).update(result)
+            # Catat SCOPE yang benar-benar di-snapshot untuk task ini. Hanya
+            # scope ini yang boleh menghasilkan record `created`/`modified`
+            # saat `detect_changes` membandingkan ulang (lihat catatan di
+            # `__init__`): file di luar scope yang di-snapshot TIDAK punya
+            # baseline, sehingga tidak boleh diklaim sebagai perubahan task.
+            if target.is_dir():
+                try:
+                    rel_scope = str(target.relative_to(root_resolved)).replace("\\", "/")
+                except ValueError:
+                    rel_scope = None
+                if rel_scope is not None:
+                    rel_scope = "." if rel_scope in ("", ".") else rel_scope
+                    self._baseline_scopes.setdefault(task_id, set()).add(rel_scope)
+            elif target.is_file():
+                # Baseline per-FILE: scope-nya file itu sendiri.
+                try:
+                    rel_file = str(target.relative_to(root_resolved)).replace("\\", "/")
+                except ValueError:
+                    rel_file = None
+                if rel_file:
+                    self._baseline_scopes.setdefault(task_id, set()).add(rel_file)
 
         return result
 
@@ -1037,9 +1093,55 @@ class ChangeTracker:
         records: List[ChangeRecord] = []
         now = time.time()
 
+        # PENCEGAHAN FULL-WORKSPACE FALSE POSITIVE.
+        #
+        # Jalur LAZY hanya mengambil baseline untuk path yang benar-benar
+        # disentuh task (bukan seluruh workspace). Karena itu "snapshot awal vs
+        # sekarang" untuk scope yang LEBIH LUAS dari baseline akan mengklaim
+        # setiap file project yang tidak ada di `before` sebagai `created` —
+        # itulah sumber panel Changes yang melompat menjadi ribuan file (seluruh
+        # workspace) begitu task selesai / dibuka dari History.
+        #
+        # Sebuah path TANPA baseline hanya boleh dilaporkan `created` bila ada
+        # bukti ia memang muncul karena task ini:
+        #   * ia kandidat yang terdaftar untuk task (`_baseline_scopes`), atau
+        #   * `mtime`-nya TIDAK lebih tua dari jam mulai task — pembedaan
+        #     deterministik yang sama dengan `TaskChangeEvidence.adopt_candidates`.
+        # File project yang sudah ada sebelum task berjalan punya mtime lebih tua
+        # → tidak punya pembanding → tidak diklaim berubah.
+        scopes = set(self._baseline_scopes.get(task_id, set()))
+        change_set = self._sets.get(task_id)
+        started_at = getattr(change_set, "started_at", None) if change_set else None
+
+        def _in_scope(rel_path: str) -> bool:
+            if not scopes:
+                return False
+            if "." in scopes:
+                # Baseline FULL-WORKSPACE memang pernah diambil untuk task ini
+                # (pemanggil eksplisit) -> path baru di dalamnya sah dilaporkan.
+                return True
+            if rel_path in scopes:
+                return True
+            return any(rel_path.startswith(s + "/") for s in scopes)
+
+        def _created_by_task(rel_path: str) -> bool:
+            if _in_scope(rel_path):
+                return True
+            if started_at is None:
+                return False
+            try:
+                mtime = _resolve_within_root(rel_path, self.root).stat().st_mtime
+            except Exception:  # noqa: BLE001 - path tak terbaca -> bukan bukti
+                return False
+            return mtime >= started_at
+
         # Created & modified.
         for rel, (after_hash, after_size) in current.items():
             if rel not in before:
+                if not _created_by_task(rel):
+                    # Tanpa baseline dan tanpa bukti dibuat task ini → jangan
+                    # dilaporkan sebagai `created`.
+                    continue
                 records.append(ChangeRecord(
                     path=rel,
                     change_type=ChangeType.CREATED,

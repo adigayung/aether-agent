@@ -647,8 +647,24 @@ class TaskExecutor:
                 should_scan_workspace = False
         if change_tracker is not None and should_scan_workspace:
             try:
-                records = change_tracker.detect_changes(task_id, path=".")
-                change_tracker.finish(task_id)
+                records = None
+                if change_evidence is not None:
+                    # SCOPE KANDIDAT (bukan seluruh workspace): file baru yang
+                    # dibuat lewat `run_command` hanya dicari di direktori yang
+                    # MEMANG sudah menjadi scope task, lalu dideteksi per
+                    # kandidat. Pemindaian root `.` TIDAK dipakai lagi karena
+                    # tanpa baseline per-file ia mengklaim seluruh isi project
+                    # sebagai perubahan task (panel Changes melompat ke ribuan
+                    # file begitu task selesai).
+                    change_evidence.discover_from_candidates(task_id)
+                    change_evidence.adopt_candidates(task_id)
+                    records = change_evidence.detect(task_id)
+                    change_evidence.finish(task_id)
+                if records is None:
+                    # Fallback tetap aman: `detect_changes` hanya melaporkan
+                    # path yang punya baseline / berada di scope task.
+                    records = change_tracker.detect_changes(task_id, path=".")
+                    change_tracker.finish(task_id)
                 for rec in records:
                     rel = _normalize_change_path(rec.path)
                     if rel in live_changed:

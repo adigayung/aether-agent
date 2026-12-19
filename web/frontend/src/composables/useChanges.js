@@ -71,15 +71,24 @@ export function useChanges({ task, isViewingRunningTask, getActiveTaskIds }) {
   const changesByTask = ref({});
 
   // Changes yang sedang ditampilkan mengikuti task yang sedang dibuka.
-  const changes = computed(() => changesByTask.value[task.id || ""] || []);
+  // Filter metadata `.aether/**` diterapkan di SATU tempat (sama seperti
+  // `aggregateChanges`) supaya jumlah di header SELALU sama dengan isi panel.
+  const changes = computed(() =>
+    (changesByTask.value[task.id || ""] || []).filter(
+      (c) => c && c.path && !isAetherMetadata(c.path)
+    )
+  );
 
-  // Header: gabungan file unik dari seluruh task aktif/pending + task yang
-  // sedang dibuka (agar jumlah di header atas SELALU >= isi daftar panel).
+  // Header: HARUS sama dengan isi daftar panel (komponen `ChangesPanel`),
+  // jadi sumbernya HANYA bucket task yang sedang dibuka — bukan union task
+  // aktif/pending. Sebelumnya agregasi menyertakan semua task aktif sehingga
+  // header bisa menampilkan jumlah file yang tidak ada di daftar panel
+  // (dan angka seluruh workspace saat bucket lain terisi).
   const aggregateChanges = computed(() => {
-    const ids = new Set(getActiveTaskIds());
-    if (task.id) ids.add(task.id);
     const paths = new Set();
-    for (const id of ids) for (const change of changesByTask.value[id] || []) {
+    const list = changesByTask.value[task.id || ""] || [];
+    for (const change of list) {
+      if (isAetherMetadata(change.path)) continue;
       if (change.path) paths.add(change.path);
     }
     return paths;

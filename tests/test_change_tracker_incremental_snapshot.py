@@ -25,6 +25,7 @@ Semua test tanpa network dan tanpa runtime (unit murni).
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 from pathlib import Path
 
@@ -468,6 +469,97 @@ def test_command_created_file_in_task_scope_is_detected(tmp_path: Path) -> None:
     records = tracker.detect_changes("t-cmd", path=".")
     kinds = {r.path: r.change_type for r in records}
     assert kinds.get("cmd_made.py") is ChangeType.CREATED
+
+
+def test_lazy_baseline_does_not_report_whole_workspace(tmp_path: Path) -> None:
+    """REGRESSION 669 files: baseline LAZY (per-path) tidak boleh melaporkan
+    seluruh workspace sebagai `created` saat `detect_changes(".")` dijalankan.
+
+    Bug: task yang hanya mengedit 2 file membuat panel Changes melompat ke
+    seluruh isi project (header "Changes: 669") begitu task selesai / dibuka
+    dari History, karena perbandingan "snapshot awal vs sekarang" untuk root
+    `.` mengklaim setiap file yang tidak ada di baseline sebagai `created`.
+    """
+    root = tmp_path / "proj"
+    root.mkdir()
+    # File project yang SUDAH ADA sebelum task (mtime dibuat lebih tua).
+    for name in ("lama1.py", "lama2.py", "lama3.py", "lama4.py"):
+        f = root / name
+        f.write_text("isi lama\n", encoding="utf-8")
+    os.utime(root / "lama1.py", (1_000_000, 1_000_000))
+    for name in ("lama2.py", "lama3.py", "lama4.py"):
+        os.utime(root / name, (1_000_000, 1_000_000))
+
+    target = root / "edit.py"
+    target.write_text("v1\n", encoding="utf-8")
+    os.utime(target, (1_000_000, 1_000_000))
+    clear_fingerprint_cache(root)
+
+    tracker = ChangeTracker(root=root)
+    tracker.start("t-669")
+    # Baseline LAZY: HANYA file yang disentuh task (bukan seluruh workspace).
+    tracker.snapshot("edit.py", task_id="t-669")
+
+    target.write_text("v2 panjang\n", encoding="utf-8")
+
+    records = tracker.detect_changes("t-669", path=".")
+    paths = [r.path for r in records]
+
+    assert paths == ["edit.py"], (
+        f"hanya file yang disentuh task yang boleh dilaporkan, dapat: {paths}"
+    )
+    assert len(records) < 10, f"tidak boleh melaporkan seluruh workspace: {len(records)}"
+
+
+def test_lazy_baseline_keeps_untracked_new_file_in_scope(tmp_path: Path) -> None:
+    """File BARU (untracked) yang dibuat task tetap muncul di Changes."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+    clear_fingerprint_cache(root)
+
+    tracker = ChangeTracker(root=root)
+    tracker.start("t-new")
+    tracker.snapshot("app.py", task_id="t-new")
+
+    (root / "baru_untracked.txt").write_text("dibuat task\n", encoding="utf-8")
+
+    records = tracker.detect_changes("t-new", path=".")
+    kinds = {r.path: r.change_type for r in records}
+    assert kinds.get("baru_untracked.txt") is ChangeType.CREATED, kinds
+
+
+def test_task_scope_isolated_no_other_task_files(tmp_path: Path) -> None:
+    """Deteksi task A tidak menarik file milik task B (isolasi per task_id).
+
+    Jalur NYATA adalah kandidat (`TaskChangeEvidence`): deteksi dibatasi pada
+    target task itu sendiri, sehingga file task lain tidak pernah ikut.
+    """
+    root = tmp_path / "proj"
+    root.mkdir()
+    a = root / "a.py"
+    b = root / "b.py"
+    a.write_text("a1\n", encoding="utf-8")
+    b.write_text("b1\n", encoding="utf-8")
+    clear_fingerprint_cache(root)
+
+    from agent_ai.changes.task_evidence import TaskChangeEvidence
+
+    tracker = ChangeTracker(root=root)
+    evidence = TaskChangeEvidence(tracker)
+    evidence.begin("task-A")
+    evidence.register_path("a.py", task_id="task-A")
+    evidence.begin("task-B")
+    evidence.register_path("b.py", task_id="task-B")
+
+    a.write_text("a2 panjang\n", encoding="utf-8")
+    b.write_text("b2 panjang\n", encoding="utf-8")
+
+    records_a = evidence.detect("task-A")
+    assert [r.path for r in records_a] == ["a.py"], (
+        f"task-A hanya boleh melaporkan filenya sendiri, dapat: "
+        f"{[r.path for r in records_a]}"
+    )
 
 
 def test_snapshot_cache_is_thread_safe(tmp_path: Path) -> None:
