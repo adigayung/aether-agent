@@ -1,6 +1,7 @@
 """create_model.py -- primitive modeling operations for BlenderCoder.
 
-Scope for now: CREATE_PRIMITIVE only.
+Scope: CREATE_PRIMITIVE + CREATE_BUILDING (plus boolean_cut,
+modifier_set, import).
 
 Supported primitive kinds (``jenis``):
     balok    -> cube / box
@@ -349,6 +350,78 @@ def _apply_rotation(obj, rot_deg):
     )
 
 
+def _ensure_uv_map(obj):
+    """Give a mesh object a simple UV layer (smart/cube projection).
+
+    Best effort: kalau unwrap gagal, layer "UVMap" tetap dibuat sehingga
+    exporter tidak error dan Unity tetap menerima UV kosong-aman.
+    """
+    if bpy is None or obj is None or obj.type != "MESH":
+        return
+    mesh = obj.data
+    if mesh is None or len(mesh.polygons) == 0:
+        return
+
+    prev_active = getattr(bpy.context.view_layer.objects, "active", None)
+    prev_selected = [o for o in bpy.context.view_layer.objects
+                     if o.select_get()]
+
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        try:
+            bpy.ops.uv.smart_project(
+                angle_limit=math.radians(66.0), island_margin=0.003)
+        except TypeError:
+            bpy.ops.uv.smart_project(island_margin=0.003)
+        bpy.ops.object.mode_set(mode="OBJECT")
+    except Exception as exc:  # noqa: BLE001 - unwrap best effort saja
+        print("[create_model] UV smart_project gagal pada %r (%s); "
+              "fallback cube_project" % (obj.name, exc))
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if not mesh.uv_layers:
+                mesh.uv_layers.new(name="UVMap")
+            bpy.ops.object.select_all(action="DESELECT")
+            bpy.context.view_layer.objects.active = obj
+            obj.select_set(True)
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.mesh.select_all(action="SELECT")
+            try:
+                bpy.ops.uv.cube_project(cube_size=1.0, correct_aspect=True)
+            except TypeError:
+                bpy.ops.uv.cube_project()
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception as exc2:  # noqa: BLE001
+            print("[create_model] UV cube_project juga gagal pada %r: %s"
+                  % (obj.name, exc2))
+            try:
+                bpy.ops.object.mode_set(mode="OBJECT")
+            except Exception:  # noqa: BLE001
+                pass
+            if not mesh.uv_layers:
+                mesh.uv_layers.new(name="UVMap")
+
+    # restore selection/active sebelumnya biar tidak mengejutkan caller
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in prev_selected:
+            try:
+                o.select_set(True)
+            except Exception:  # noqa: BLE001
+                pass
+        if prev_active is not None:
+            bpy.context.view_layer.objects.active = prev_active
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # ---------------------------------------------------------------------------
 # primitive creation
 # ---------------------------------------------------------------------------
@@ -429,6 +502,7 @@ def create_primitive(jenis="balok", ukuran=None, posisi=(0.0, 0.0, 0.0),
     mat = ensure_material("MAT_" + obj_name, color)
     _assign_material(obj, mat)
 
+    _ensure_uv_map(obj)
     return obj
 
 
@@ -457,6 +531,7 @@ def _make_box(name, size, center, warna, mat_prefix=None):
 
     mat = ensure_material("MAT_" + (mat_prefix or name), warna)
     _assign_material(obj, mat)
+    _ensure_uv_map(obj)
     return obj
 
 
@@ -574,6 +649,9 @@ def _wall_mesh_object(name, side, rects, thickness, lebar, panjang, warna):
     inward = -frame["outward"]  # extrude into the building
     fixed = frame["fixed"]
     plane = frame["plane"]
+    # rects use local u in [0, side_len]; shift by half so the side is
+    # centered on the origin axis (bbox stays centered at X=0 / Y=0).
+    half_u = frame["len"] / 2.0
 
     mesh = bpy.data.meshes.new(name + "_mesh")
     bm = bmesh.new()
@@ -585,9 +663,9 @@ def _wall_mesh_object(name, side, rects, thickness, lebar, panjang, warna):
         if key in store:
             return store[key]
         if plane == "y":
-            co = (u, fixed + offset, v)
+            co = (u - half_u, fixed + offset, v)
         else:
-            co = (fixed + offset, u, v)
+            co = (fixed + offset, u - half_u, v)
         vert = bm.verts.new(co)
         store[key] = vert
         return vert
@@ -641,6 +719,7 @@ def _wall_mesh_object(name, side, rects, thickness, lebar, panjang, warna):
 
     mat = ensure_material("MAT_" + name, warna)
     _assign_material(obj, mat)
+    _ensure_uv_map(obj)
     return obj
 
 
@@ -782,6 +861,7 @@ def create_building(jenis="warung", lebar=4.0, panjang=3.0, tinggi_tembok=None,
                 bpy.context.collection.objects.link(obj)
                 mat = ensure_material("MAT_Atap", warna_atap)
                 _assign_material(obj, mat)
+                _ensure_uv_map(obj)
                 created.append(obj)
 
     print("[create_building] %s lebar=%.3f panjang=%.3f tinggi_tembok=%.3f "
