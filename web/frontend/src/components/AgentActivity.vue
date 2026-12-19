@@ -31,7 +31,7 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { renderMarkdown } from "../markdown.js";
 // SATU tabel warna+ikon aktivitas (lihat ACTIVITY_VISUALS di activityCopy.js).
-import { activityVisual, visualForTool } from "../activityCopy.js";
+import { activityVisual, visualForTool, countRepeatedActivity } from "../activityCopy.js";
 
 const props = defineProps({
   events: { type: Array, default: () => [] },
@@ -402,11 +402,6 @@ function describeTool(group, status) {
     state = "run";
     stateText = "running";
     stateIcon = "⏳";
-  } else if (group.repeated) {
-    state = "warn";
-    stateText = "repeated";
-    stateIcon = "⚠";
-    visual = activityVisual("repeated");
   }
 
   return {
@@ -576,42 +571,14 @@ const reasoningVisual = activityVisual("reasoning");
 // Warna + ikon baris "Repeated activity" (oranye, peringatan).
 const repeatedVisual = activityVisual("repeated");
 
-// Aktivitas berulang: target yang dibaca lebih dari sekali.
+// Aktivitas berulang: ringkasan read_file yang dibaca lebih dari sekali
+// ditampilkan di BAWAH log activity (bukan badge inline di baris).
 // Kunci = path + RENTANG baris: baca file sama dengan rentang BERBEDA bukan
-// repeated; hanya rentang yang sama persis yang dihitung berulang.
-const repeats = computed(() => {
-  const counts = new Map();
-  (props.events || []).forEach((raw) => {
-    const e = normalize(raw);
-    if (e.type !== "observation_received") return;
-    const d = e.data || {};
-    if (String(d.tool || "") !== "read_file") return;
-    const obj = asObject(d.content);
-    const path = String((obj && obj.path) || d.target || "");
-    if (!path) return;
-    const range = lineRange(obj);
-    const label = obj ? targetLabel(obj, path) : path;
-    const entry = counts.get(label) || { path, range, label, count: 0 };
-    entry.count += 1;
-    counts.set(label, entry);
-  });
-  const out = [];
-  counts.forEach((entry) => {
-    if (entry.count <= 1) return;
-    // Nama ringkas: basename + sufiks rentang (`orchestrator.py:1200-1450`).
-    const suffix = entry.label.startsWith(entry.path)
-      ? entry.label.slice(entry.path.length)
-      : "";
-    out.push({
-      name: `${shortName(entry.path)}${suffix}`,
-      path: entry.path,
-      range: entry.range,
-      label: entry.label,
-      count: entry.count,
-    });
-  });
-  return out.sort((a, b) => b.count - a.count);
-});
+// repeated; hanya rentang yang sama persis yang dihitung berulang. Logika
+// hitung memakai fungsi yang sama dengan copy clipboard (countRepeatedActivity).
+const repeated = computed(() => countRepeatedActivity(props.events || []));
+const repeats = computed(() => repeated.value.items);
+const repeatedTotal = computed(() => repeated.value.total);
 
 // --- Detail opsional (buka/tutup per baris, state lokal di komponen) --------
 const expanded = ref({});
@@ -847,13 +814,21 @@ watch(
       </div>
     </template>
 
-    <!-- Aktivitas berulang (mis. file yang sama dibaca beberapa kali) dibuat
-         mudah dibaca sebagai satu baris ringkas. -->
-    <div v-if="repeats.length" class="act-row repeat warn">
-      <span class="act-time"></span>
-      <span class="act-ico" aria-hidden="true">{{ repeatedVisual.icon }}</span>
-      <span class="act-title" :style="{ color: repeatedVisual.color }">Repeated activity</span>
-      <span v-for="(rep, ri) in repeats" :key="ri" class="act-repeat-item">{{ rep.name }} · read {{ rep.count }}×</span>
+    <!-- Ringkasan repeated activity (khusus read_file, per path + rentang)
+         ditampilkan di BAWAH log, format sama dengan yang dicopy ke chat. -->
+    <div v-if="!empty" class="act-repeated" :style="{ marginTop: '10px', fontFamily: 'var(--mono)', fontSize: '11px' }">
+      <div class="act-repeated-title" :style="{ color: repeatedVisual.color, fontWeight: 600 }">
+        <span aria-hidden="true">{{ repeatedVisual.icon }}</span> [REPEATED ACTIVITY]
+      </div>
+      <template v-if="repeats.length">
+        <div v-for="(rep, ri) in repeats" :key="ri" class="act-repeat-item" :style="{ color: repeatedVisual.color }">
+          - {{ rep.label || rep.path }} × {{ rep.count }}
+        </div>
+        <div class="act-repeated-total" :style="{ color: repeatedVisual.color }">
+          Total repeated activity: {{ repeatedTotal }}
+        </div>
+      </template>
+      <div v-else class="act-repeated-empty" :style="{ color: 'var(--text-dim)' }">No repeated activity.</div>
     </div>
 
     <!-- Live "Agent reasoning." — SATU elemen yang sama selama AETHER menunggu

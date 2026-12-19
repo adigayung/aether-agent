@@ -419,8 +419,7 @@ const {
 } = queue;
 
 // Lifecycle / status.
-const { agentStatus, agentDotClass, taskTag, lifecycleSteps, lifecyclePct, taskExecutionLabel } =
-  lifecycle;
+const { agentStatus, agentDotClass, taskTag, taskExecutionLabel } = lifecycle;
 
 // Timing.
 const { taskDurationLabel, taskTimerLive } = timing;
@@ -430,12 +429,17 @@ const {
   showTaskMeta,
   taskProvider,
   taskModel,
-  taskRoundLabel,
   showTaskTelemetry,
   taskLlmRounds,
   taskToolCalls,
   taskTokensLabel,
   taskTokensTooltip,
+  activityCounts,
+  roundsSinceEdit,
+  roundsSinceEditLabel,
+  roundsSinceEditLevel,
+  taskLastActivityLabel,
+  showActivityCounts,
 } = telemetry;
 
 // Task lifecycle actions.
@@ -698,12 +702,6 @@ const { editorOpen, editorFile, openFileInEditor, closeCodeEditor, onEditorError
                         <span class="tm-key">Execution</span>
                         <span class="tm-val">{{ taskExecutionLabel }}</span>
                       </span>
-                      <span v-if="taskRoundLabel" class="tm-sep">·</span>
-                      <span v-if="taskRoundLabel" class="tm-item" :title="taskRoundLabel">
-                        <svg class="tm-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 8a6 6 0 1 0-8 5.7V21l8-4v-4.3A6 6 0 0 0 16 8z"/></svg>
-                        <span class="tm-key">Round</span>
-                        <span class="tm-val">{{ taskRoundLabel }}</span>
-                      </span>
                       <span v-if="(taskProvider || taskModel || (task.id && taskExecutionLabel)) && taskDurationLabel" class="tm-sep">·</span>
                       <span
                         v-if="taskDurationLabel"
@@ -749,24 +747,44 @@ const { editorOpen, editorFile, openFileInEditor, closeCodeEditor, onEditorError
                   </div>
                 </div>
 
-                <div class="lifecycle">
-                  <template v-for="(step, i) in lifecycleSteps" :key="step.label">
-                    <div class="step" :class="step.state">
-                      <span class="mark">{{ step.state === "done" ? "✓" : i + 1 }}</span>
-                      <span>{{ step.label }}</span>
-                    </div>
+                <!-- Hitungan FAKTA aktivitas (TAMPILAN SAJA). Sumber = event
+                     activity frontend yang sudah ada; TIDAK ada event backend
+                     baru dan tidak ada persen/stepper fase (fase diambil dari
+                     tool terakhir sehingga menyesatkan). -->
+                <div v-if="showActivityCounts" class="act-stats">
+                  <div class="act-stats-counts">
                     <span
-                      v-if="i < lifecycleSteps.length - 1"
-                      class="step-line"
-                      :class="{ done: step.state === 'done' }"
-                    ></span>
-                  </template>
-                </div>
-
-                <div class="progress-a"><div class="bar" :style="{ width: lifecyclePct + '%' }"></div></div>
-                <div class="progress-meta">
-                  <span>{{ lifecyclePct }}% complete</span>
-                  <span>{{ activityPhase || task.status || "idle" }}</span>
+                      v-for="(item, i) in activityCounts"
+                      :key="item.kind"
+                      class="act-stat"
+                      :title="`${item.label}: ${item.count}`"
+                    >
+                      <span
+                        v-if="i > 0"
+                        class="act-stat-sep"
+                        aria-hidden="true"
+                      >·</span>
+                      <span class="act-stat-ico" aria-hidden="true">{{ item.icon }}</span>
+                      <span class="act-stat-key" :style="{ color: item.color }">{{ item.label }}</span>
+                      <span class="act-stat-val">{{ item.count }}</span>
+                    </span>
+                  </div>
+                  <div
+                    class="act-since-edit"
+                    :class="roundsSinceEditLevel"
+                    :title="
+                      roundsSinceEdit == null
+                        ? 'Belum ada edit pada task ini'
+                        : `Round sejak edit terakhir: ${roundsSinceEdit}`
+                    "
+                  >
+                    <span class="act-since-edit-key">Round sejak edit terakhir</span>
+                    <span class="act-since-edit-val">{{ roundsSinceEditLabel }}</span>
+                  </div>
+                  <div v-if="taskLastActivityLabel" class="act-last">
+                    <span class="act-last-key">Aktivitas terakhir</span>
+                    <span class="act-last-val">{{ taskLastActivityLabel }}</span>
+                  </div>
                 </div>
               </div>
             </section>

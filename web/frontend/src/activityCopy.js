@@ -380,12 +380,123 @@ function buildAgentHeader(meta) {
   add("Provider", m.provider);
   add("Model", m.model);
   add("Execution", m.execution);
-  add("Round", m.llmRounds != null && m.llmRounds !== "" ? String(m.llmRounds) : "");
   add("Duration", m.duration);
   add("LLM Rounds", m.llmRounds);
   add("Tool Calls", m.toolCalls);
   add("Tokens", m.tokens);
   return ["AETHER AGENT ACTIVITY", "", "[AGENT]", ...rows].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Hitungan FAKTA aktivitas (TAMPILAN SAJA) — dihitung dari event activity yang
+// SUDAH ADA di frontend (live SSE atau persistent log). Tidak ada event/API
+// baru, tidak mengubah data activity, dan tidak memengaruhi teks copy.
+// ---------------------------------------------------------------------------
+
+// Jenis aktivitas yang ditampilkan di baris hitungan (Baca/Search/Edit/Run).
+// 'key' menunjuk ke ACTIVITY_VISUALS supaya warna + ikon tetap dari SATU tabel.
+export const ACTIVITY_COUNT_KINDS = [
+  { kind: "read", label: "Baca" },
+  { kind: "search", label: "Search" },
+  { kind: "edit", label: "Edit" },
+  { kind: "command", label: "Run" },
+];
+
+// Kata kerja manusiawi per jenis aktivitas (dipakai untuk "Aktivitas terakhir").
+export const ACTIVITY_KIND_VERB = {
+  read: "Reading source",
+  search: "Searching code",
+  edit: "Editing files",
+  command: "Running command",
+  delete: "Deleting file",
+  explore: "Exploring files",
+  git: "Git operation",
+  test: "Running tests",
+  download: "Downloading",
+  upload: "Uploading",
+  web: "Web request",
+  reasoning: "Reasoning",
+  default: "Tool activity",
+};
+
+// Label "Aktivitas terakhir" untuk satu event (null bila event tidak punya
+// padanan aktivitas yang bisa ditampilkan).
+export function activityLabelForEvent(raw) {
+  const e = normalizeEvent(raw || {});
+  const d = e.data || {};
+  if (
+    e.type === "tool_called" ||
+    e.type === "tool_completed" ||
+    e.type === "observation_received"
+  ) {
+    const kind = activityKindForTool(d.tool);
+    return ACTIVITY_KIND_VERB[kind] || d.tool || "Tool activity";
+  }
+  if (e.type === "agent_commentary") {
+    const text = String(d.text || "").trim();
+    return text ? "Reasoning" : "";
+  }
+  const STATIC = {
+    task_started: "Task started",
+    task_completed: "Task completed",
+    task_failed: "Task failed",
+    task_cancelled: "Task cancelled",
+    validation_started: "Validating",
+    validation_completed: d.success === false ? "Validation failed" : "Validation completed",
+    recovery_started: "Recovery started",
+    recovery_completed: "Recovery completed",
+  };
+  return STATIC[e.type] || "";
+}
+
+// Hitungan per jenis aktivitas: { read, search, edit, command }.
+// Sumber: event `tool_called` (satu event = satu panggilan tool).
+export function countActivityKinds(events) {
+  const counts = { read: 0, search: 0, edit: 0, command: 0 };
+  for (const raw of events || []) {
+    const e = normalizeEvent(raw || {});
+    if (e.type !== "tool_called") continue;
+    const kind = activityKindForTool((e.data || {}).tool);
+    if (counts[kind] !== undefined) counts[kind] += 1;
+  }
+  return counts;
+}
+
+// Round sejak edit terakhir: jumlah `provider_request` setelah event tool
+// berjenis "edit" yang terakhir. null bila belum ada edit sama sekali.
+export function roundsSinceLastEdit(events) {
+  const list = events || [];
+  let lastEditIdx = -1;
+  for (let i = 0; i < list.length; i++) {
+    const e = normalizeEvent(list[i] || {});
+    if (e.type !== "tool_called") continue;
+    if (activityKindForTool((e.data || {}).tool) === "edit") lastEditIdx = i;
+  }
+  if (lastEditIdx === -1) return null;
+  let rounds = 0;
+  for (let i = lastEditIdx + 1; i < list.length; i++) {
+    const e = normalizeEvent(list[i] || {});
+    if (e.type === "provider_request") rounds += 1;
+  }
+  return rounds;
+}
+
+// Tingkat peringatan jumlah round sejak edit terakhir (ambang tampilan).
+export function roundsSinceEditLevel(rounds) {
+  if (rounds == null) return "none";
+  if (rounds > 20) return "high";
+  if (rounds > 10) return "warn";
+  return "ok";
+}
+
+// Label aktivitas terakhir (event terakhir yang punya label aktivitas).
+export function lastActivityLabel(events) {
+  const list = events || [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const label = activityLabelForEvent(list[i]);
+    if (label) return label;
+  }
+  return "";
 }
 
 // Snapshot lengkap Agent Activity untuk clipboard.

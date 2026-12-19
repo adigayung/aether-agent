@@ -1,5 +1,13 @@
 import { computed } from "vue";
 import { formatTokens, formatTokensFull, usageTokens } from "../tokenFormat.js";
+import {
+  ACTIVITY_COUNT_KINDS,
+  activityVisual,
+  countActivityKinds,
+  roundsSinceLastEdit,
+  roundsSinceEditLevel,
+  lastActivityLabel,
+} from "../activityCopy.js";
 
 // Telemetry Agent Card (Provider/Model + LLM Rounds / Tool Calls / Tokens).
 //
@@ -86,20 +94,43 @@ export function useTaskTelemetry({
         taskTelemetry.value.tokens != null)
   );
 
-  // Round: LLM invocation count (provider_request) — ditampilkan sebagai "Round N".
-  const taskRoundLabel = computed(() =>
-    taskLlmRounds.value > 0 ? `Round ${taskLlmRounds.value}` : ""
-  );
+  // Round: LLM invocation count (provider_request) — ditampilkan sebagai
+  // "LLM Rounds" di telemetry (satu-satunya tampilan round, tidak digandakan).
 
   const showTaskMeta = computed(() =>
     Boolean(
       taskProvider.value ||
         taskModel.value ||
         (task.id && taskExecutionLabel.value) ||
-        taskRoundLabel.value ||
         taskDurationLabel.value ||
         showTaskTelemetry.value
     )
+  );
+
+  // -------------------------------------------------------------------------
+  // Hitungan FAKTA aktivitas (TAMPILAN SAJA, sumber = event activity yang
+  // SUDAH ADA di frontend). Tidak ada event/API backend baru.
+  // -------------------------------------------------------------------------
+  const activityCounts = computed(() =>
+    ACTIVITY_COUNT_KINDS.map(({ kind, label }) => {
+      const visual = activityVisual(kind);
+      return {
+        kind,
+        label,
+        count: countActivityKinds(activityEvents.value || [])[kind] || 0,
+        color: visual.color,
+        icon: visual.icon,
+      };
+    })
+  );
+  const roundsSinceEdit = computed(() => roundsSinceLastEdit(activityEvents.value || []));
+  const roundsSinceEditLevelValue = computed(() => roundsSinceEditLevel(roundsSinceEdit.value));
+  const roundsSinceEditLabel = computed(() =>
+    roundsSinceEdit.value == null ? "belum ada edit" : String(roundsSinceEdit.value)
+  );
+  const taskLastActivityLabel = computed(() => lastActivityLabel(activityEvents.value || []));
+  const showActivityCounts = computed(
+    () => Boolean(task.id) && (activityEvents.value || []).length > 0
   );
 
   return {
@@ -112,7 +143,12 @@ export function useTaskTelemetry({
     taskTokensLabel,
     taskTokensTooltip,
     showTaskTelemetry,
-    taskRoundLabel,
     showTaskMeta,
+    activityCounts,
+    roundsSinceEdit,
+    roundsSinceEditLabel,
+    roundsSinceEditLevel: roundsSinceEditLevelValue,
+    taskLastActivityLabel,
+    showActivityCounts,
   };
 }
