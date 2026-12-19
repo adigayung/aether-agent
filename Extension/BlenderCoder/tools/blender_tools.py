@@ -1604,6 +1604,131 @@ class BlenderModifierSetTool(_BlenderCreateTool):
         )
 
 
+class BlenderImportTool(_BlenderCreateTool):
+    name = NAMESPACE + "import"
+    operation = "import"
+    description = (
+        "Import a model file (.fbx/.glb/.gltf/.obj/.blend) in Blender "
+        "headless, optionally normalise its scale (skala), then save it to "
+        "one or more outputs (.blend/.fbx/.glb/.obj). Source file is never "
+        "modified."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "outputs": {"type": "array", "items": {"type": "string"},
+                        "description": "beberapa path keluaran sekaligus"},
+            "skala": {"type": "number",
+                      "description": "faktor skala seragam (default 1.0)"},
+            "file": {"type": "string",
+                     "description": "alias untuk path (file input)"},
+        }
+    )
+
+    def _run(self, service: Any, arguments: Dict[str, Any]) -> Any:
+        return service.import_model(
+            path=arguments.get("path") or arguments.get("file") or "",
+            output_path=arguments.get("output_path", ""),
+            outputs=arguments.get("outputs"),
+            skala=arguments.get("skala"),
+            overwrite=arguments.get("overwrite", False),
+            tool=self.name,
+        )
+
+
+class BlenderRenderPreviewTool(_BlenderCreateTool):
+    name = NAMESPACE + "render_preview"
+    operation = "render_preview"
+    description = (
+        "Render one PNG preview of a model file (.fbx/.glb/.obj/.blend) in "
+        "Blender headless. Camera and lights are created automatically, the "
+        "model is framed fully (not cropped, not too small). Choose camera "
+        "angle (depan/samping/atas/isometrik/belakang), resolution and "
+        "transparent background."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string",
+                     "description": "file model masuk (path)"},
+            "file": {"type": "string",
+                     "description": "alias untuk path (file input)"},
+            "output_path": {"type": "string",
+                            "description": "path file keluaran .png"},
+            "resolusi": {"type": "string",
+                         "description": '"512" atau "800x600"'},
+            "sudut": {"type": "string",
+                      "description": "depan|samping|atas|isometrik|belakang"},
+            "transparan": {"type": "boolean",
+                           "description": "latar transparan (default true)"},
+            "overwrite": {"type": "boolean",
+                          "description": "timpa keluaran (default false)"},
+        },
+        "required": ["file", "output_path"],
+    }
+
+    def _run(self, service: Any, arguments: Dict[str, Any]) -> Any:
+        return service.render_preview(
+            path=arguments.get("path") or arguments.get("file") or "",
+            output_path=arguments.get("output_path", ""),
+            resolusi=arguments.get("resolusi", 512),
+            sudut=arguments.get("sudut", "isometrik"),
+            transparan=arguments.get("transparan", True),
+            overwrite=arguments.get("overwrite", False),
+            tool=self.name,
+        )
+
+
+class BlenderTurntableTool(_BlenderCreateTool):
+    name = NAMESPACE + "turntable"
+    operation = "turntable"
+    description = (
+        "Render a 360 degree turntable of a model file (.fbx/.glb/.obj/"
+        ".blend) as sequential PNG frames (frame_001.png, frame_002.png, ...) "
+        "into an output folder, headless in Blender. Camera + lights are "
+        "created automatically; the model is rotated through 360 degrees."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string",
+                     "description": "file model masuk (path)"},
+            "file": {"type": "string",
+                     "description": "alias untuk path (file input)"},
+            "output_dir": {"type": "string",
+                           "description": "folder keluaran PNG"},
+            "folder": {"type": "string",
+                       "description": "alias untuk output_dir"},
+            "frames": {"type": "integer",
+                       "description": "jumlah frame (default 8)"},
+            "resolusi": {"type": "string",
+                         "description": '"512" atau "800x600"'},
+            "transparan": {"type": "boolean",
+                           "description": "latar transparan (default true)"},
+            "overwrite": {"type": "boolean",
+                          "description": "timpa keluaran (default false)"},
+        },
+        "required": ["file"],
+    }
+
+    def _run(self, service: Any, arguments: Dict[str, Any]) -> Any:
+        return service.turntable(
+            path=arguments.get("path") or arguments.get("file") or "",
+            output_dir=(arguments.get("output_dir")
+                        or arguments.get("folder") or ""),
+            frames=arguments.get("frames", 8),
+            resolusi=arguments.get("resolusi", 512),
+            transparan=arguments.get("transparan", True),
+            overwrite=arguments.get("overwrite", False),
+            tool=self.name,
+        )
+
+
 def build_blender_tools(
     service: "BlenderCoderService", root: "Path | str | None" = None
 ) -> List[BaseTool]:
@@ -1648,10 +1773,16 @@ def build_blender_tools(
         BlenderCreateBuildingTool(service, root=root),
         BlenderBooleanCutTool(service, root=root),
         BlenderModifierSetTool(service, root=root),
+        BlenderImportTool(service, root=root),
+        BlenderRenderPreviewTool(service, root=root),
+        BlenderTurntableTool(service, root=root),
     ]
 
 
 __all__ = [
+    "BlenderImportTool",
+    "BlenderRenderPreviewTool",
+    "BlenderTurntableTool",
     "BlenderRigAutoHumanoidTool",
     "BlenderCreatePrimitiveTool",
     "BlenderCreateBuildingTool",

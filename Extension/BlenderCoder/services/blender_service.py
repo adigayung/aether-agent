@@ -3440,6 +3440,264 @@ class BlenderCoderService:
                    "source_untouched": True},
         )
 
+    # ------------------------------------------------------------------
+    # Group 7: import / render_preview / turntable
+    # ------------------------------------------------------------------
+    def import_model(
+        self,
+        path: Any = "",
+        output_path: Any = "",
+        outputs: Any = None,
+        skala: Any = None,
+        overwrite: Any = False,
+        tool: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Import .fbx/.glb/.obj/.blend lalu simpan ulang ke format lain."""
+        tool = tool or (NAMESPACE + "import")
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+        out_paths = self._create_outputs(output_path, outputs)
+        if not out_paths:
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "import",
+                "file": str(target),
+                "reason": (
+                    "output_path wajib diisi (.blend/.fbx/.glb/.obj). Boleh "
+                    "diberikan beberapa lewat 'outputs'."
+                ),
+            }
+        for out in out_paths:
+            if out == target:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "operation": "import",
+                    "file": str(target),
+                    "output_path": str(out),
+                    "reason": (
+                        "output_path sama dengan file masuk; file asli tidak "
+                        "boleh ditimpa."
+                    ),
+                }
+        args = ["--operasi", "import", "--input", str(target)]
+        if skala not in (None, ""):
+            args.extend(["--skala", str(skala)])
+        return self._run_create_model(
+            tool, "import", args, out_paths,
+            extra={"file": str(target), "format": ext,
+                   "overwrite": overwrite, "source_untouched": True},
+        )
+
+    def _resolve_dir(self, raw: Any, default: str = "") -> Path:
+        text = str(raw or "").strip() or default
+        out_path = Path(text)
+        if self._root is not None and not out_path.is_absolute():
+            out_path = Path(self._root) / out_path
+        try:
+            return out_path.expanduser().resolve()
+        except OSError:  # pragma: no cover
+            return out_path.absolute()
+
+    def render_preview(
+        self,
+        path: Any = "",
+        output_path: Any = "",
+        resolusi: Any = 512,
+        sudut: Any = "isometrik",
+        transparan: Any = True,
+        overwrite: Any = False,
+        tool: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Render satu PNG preview (kamera + lampu otomatis)."""
+        tool = tool or (NAMESPACE + "render_preview")
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+        view = str(sudut or "isometrik").strip().lower()
+        allowed = ("depan", "belakang", "samping", "atas", "isometrik")
+        if view not in allowed:
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "render_preview",
+                "file": str(target),
+                "reason": (
+                    f"sudut '{sudut}' tidak dikenal. Pilihan: "
+                    + ", ".join(allowed)
+                ),
+            }
+        out_path = self._resolve_output_path(output_path)
+        if out_path is None:
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "render_preview",
+                "file": str(target),
+                "reason": "output_path wajib diisi (path file .png).",
+            }
+        if out_path.suffix.lower() != ".png":
+            out_path = Path(str(out_path) + ".png")
+        if out_path.exists() and not self._truthy(overwrite, False):
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "render_preview",
+                "file": str(target),
+                "output_path": str(out_path),
+                "reason": (
+                    f"File keluaran sudah ada: {out_path}. Set overwrite=true "
+                    "untuk menimpanya."
+                ),
+            }
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "render_preview",
+                "file": str(target),
+                "reason": f"Gagal membuat folder keluaran: {exc}",
+            }
+        args = [
+            "--operasi", "render_preview",
+            "--input", str(target),
+            "--output", str(out_path),
+            "--resolusi", str(resolusi if resolusi not in (None, "") else 512),
+            "--sudut", view,
+            "--transparan", "ya" if self._truthy(transparan, True) else "tidak",
+        ]
+        result = self.run_script("render_model.py", arguments=args, tool=tool)
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "operation": "render_preview",
+                "file": str(target),
+                "reason": result.get("reason", "Gagal render preview."),
+            }
+        report = result.get("payload") or {}
+        out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "operation": "render_preview",
+            "file": str(target),
+            "format": ext,
+            "output_path": str(out_path),
+            "sudut": view,
+            "readonly": True,
+        }
+        out.update(report)
+        out["status"] = "ok"
+        out["tool"] = tool
+        out["operation"] = "render_preview"
+        out["file"] = str(target)
+        out["format"] = ext
+        out["output_path"] = str(out_path)
+        out["output_files"] = [{
+            "path": str(out_path),
+            "bytes": out_path.stat().st_size if out_path.exists() else 0,
+        }]
+        return out
+
+    def turntable(
+        self,
+        path: Any = "",
+        output_dir: Any = "",
+        frames: Any = 8,
+        resolusi: Any = 512,
+        transparan: Any = True,
+        overwrite: Any = False,
+        tool: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Render rangkaian PNG model berputar 360 derajat."""
+        tool = tool or (NAMESPACE + "turntable")
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+        try:
+            total = int(frames)
+        except Exception:  # noqa: BLE001
+            total = 8
+        if total <= 0:
+            total = 8
+        out_dir = self._resolve_dir(output_dir, "blender_turntable")
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "turntable",
+                "file": str(target),
+                "reason": f"Gagal membuat folder keluaran: {exc}",
+            }
+        first = out_dir / "frame_001.png"
+        if first.exists() and not self._truthy(overwrite, False):
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "turntable",
+                "file": str(target),
+                "output_dir": str(out_dir),
+                "reason": (
+                    f"File keluaran sudah ada: {first}. Set overwrite=true "
+                    "untuk menimpanya."
+                ),
+            }
+        args = [
+            "--operasi", "turntable",
+            "--input", str(target),
+            "--output", str(out_dir),
+            "--resolusi", str(resolusi if resolusi not in (None, "") else 512),
+            "--frames", str(total),
+            "--transparan", "ya" if self._truthy(transparan, True) else "tidak",
+        ]
+        result = self.run_script("render_model.py", arguments=args, tool=tool)
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "operation": "turntable",
+                "file": str(target),
+                "reason": result.get("reason", "Gagal render turntable."),
+            }
+        report = result.get("payload") or {}
+        images = report.get("images") or []
+        out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "operation": "turntable",
+            "file": str(target),
+            "format": ext,
+            "output_dir": str(out_dir),
+            "frames": total,
+            "readonly": True,
+        }
+        out.update(report)
+        out["status"] = "ok"
+        out["tool"] = tool
+        out["operation"] = "turntable"
+        out["file"] = str(target)
+        out["format"] = ext
+        out["output_dir"] = str(out_dir)
+        out["frames"] = total
+        out["frame_count"] = len(images)
+        out["output_files"] = [
+            {"path": str(out_dir / ("frame_%03d.png" % (i + 1))),
+             "frame": i + 1,
+             "bytes": (out_dir / ("frame_%03d.png" % (i + 1))).stat().st_size
+             if (out_dir / ("frame_%03d.png" % (i + 1))).exists() else 0}
+            for i in range(total)
+        ]
+        return out
+
     def shutdown(self) -> None:
         """Nothing to shut down yet (stateless service)."""
         return None

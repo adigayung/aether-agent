@@ -49,6 +49,10 @@ JSON_END = "<<<BLENDERCODER_JSON_END>>>"
 
 MODIFIER_KINDS = ("bevel", "mirror", "array", "solidify", "subdivision")
 
+# ---------------------------------------------------------------------------
+# (import panduan ditambahkan di bawah)
+# ---------------------------------------------------------------------------
+
 
 def emit(payload):
     """Print a JSON report between markers so the service can parse it."""
@@ -263,8 +267,11 @@ def build_parser():
 
     # ---- boolean_cut / modifier_set -------------------------------------
     p.add_argument("--input", dest="input_file", default=None,
-                   help="file model masuk (.blend/.fbx/.glb) untuk "
-                        "boolean_cut / modifier_set")
+                   help="file model masuk (.blend/.fbx/.glb/.obj) untuk "
+                        "boolean_cut / modifier_set / import")
+    p.add_argument("--skala", type=float, default=None,
+                   help="opsional: faktor skala untuk operasi import "
+                        "(default 1.0 = tidak diubah)")
     p.add_argument("--modifier", default=None,
                    help="jenis modifier: " + "|".join(MODIFIER_KINDS))
     p.add_argument("--apply", default="ya",
@@ -824,7 +831,7 @@ def export_outputs(paths):
 # ---------------------------------------------------------------------------
 
 def load_model_file(path):
-    """Open a .blend or import .fbx/.glb into a clean scene."""
+    """Open a .blend or import .fbx/.glb/.gltf/.obj into a clean scene."""
     full = os.path.abspath(os.path.expanduser(str(path)))
     if not os.path.isfile(full):
         raise ValueError("file input tidak ditemukan: %s" % full)
@@ -832,17 +839,81 @@ def load_model_file(path):
     if ext == ".blend":
         bpy.ops.wm.open_mainfile(filepath=full)
         return full
-    if ext not in (".fbx", ".glb", ".gltf"):
+    if ext not in (".fbx", ".glb", ".gltf", ".obj"):
         raise ValueError(
-            "format input %r tidak didukung (pakai .blend/.fbx/.glb)" % ext)
+            "format input %r tidak didukung (pakai .blend/.fbx/.glb/.obj)"
+            % ext)
     bpy.ops.wm.read_factory_settings(use_empty=True)
     for obj in list(bpy.data.objects):
         bpy.data.objects.remove(obj, do_unlink=True)
     if ext == ".fbx":
         bpy.ops.import_scene.fbx(filepath=full)
+    elif ext == ".obj":
+        bpy.ops.wm.obj_import(filepath=full)
     else:
         bpy.ops.import_scene.gltf(filepath=full)
     return full
+
+
+def import_model(input_file, skala=1.0):
+    """Import .fbx/.glb/.obj/.blend then normalise (optional uniform scale).
+
+    Returns a small report describing the imported scene.
+    """
+    if bpy is None:
+        raise RuntimeError("import_model must run inside Blender")
+    load_model_file(input_file)
+    bpy.context.view_layer.update()
+
+    objects = list(bpy.data.objects)
+    mesh_objects = [o for o in objects if o.type == "MESH"]
+    if not objects:
+        raise ValueError("file %s tidak berisi object apa pun" % input_file)
+
+    factor = 1.0 if skala in (None, "") else float(skala)
+    if factor <= 0.0:
+        raise ValueError("skala harus > 0, dapat %r" % (skala,))
+    if abs(factor - 1.0) > 1e-9:
+        for obj in objects:
+            if obj.type in ("MESH", "EMPTY", "ARMATURE"):
+                obj.scale = tuple(v * factor for v in obj.scale)
+                obj.location = tuple(v * factor for v in obj.location)
+        bpy.context.view_layer.update()
+
+    from mathutils import Vector as _Vector
+    bmin = None
+    bmax = None
+    for obj in mesh_objects:
+        for corner in obj.bound_box:
+            point = obj.matrix_world @ _Vector(corner)
+            vals = [point.x, point.y, point.z]
+            if bmin is None:
+                bmin = list(vals)
+                bmax = list(vals)
+            else:
+                bmin = [min(bmin[i], vals[i]) for i in range(3)]
+                bmax = [max(bmax[i], vals[i]) for i in range(3)]
+
+    report = {
+        "operation": "import",
+        "input": os.path.abspath(os.path.expanduser(str(input_file))),
+        "skala": factor,
+        "objects": [o.name for o in objects],
+        "object_count": len(objects),
+        "mesh_count": len(mesh_objects),
+        "vertices": sum(len(o.data.vertices) for o in mesh_objects),
+        "faces": sum(len(o.data.polygons) for o in mesh_objects),
+    }
+    if bmin is not None:
+        report["bbox"] = {
+            "min": [round(v, 4) for v in bmin],
+            "max": [round(v, 4) for v in bmax],
+            "size": [round(bmax[i] - bmin[i], 4) for i in range(3)],
+        }
+    print("[import] %s objects=%d meshes=%d scale=%s"
+          % (report["input"], report["object_count"],
+             report["mesh_count"], factor))
+    return report
 
 
 def _find_object(nama):
@@ -1104,6 +1175,16 @@ def main(argv=None):
             modifier=kind,
             settings=settings,
             apply=apply_flag,
+        )
+        report["outputs"] = export_outputs(args.output) if args.output else []
+        emit({"ok": True, "report": report})
+        return report
+
+    # ---- operasi import --------------------------------------------------
+    if operasi == "import":
+        report = import_model(
+            input_file=args.input_file,
+            skala=args.skala if args.skala is not None else 1.0,
         )
         report["outputs"] = export_outputs(args.output) if args.output else []
         emit({"ok": True, "report": report})

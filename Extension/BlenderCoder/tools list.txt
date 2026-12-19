@@ -10,7 +10,7 @@ ROADMAP BLENDERCODER - UPDATE
 ✅ blender.coder.validate - cek model rusak: mesh bolong, normal kebalik, scale aneh, origin melayang
 
 2. Import / export / convert
-❌ blender.coder.import - import FBX/OBJ/GLB/PLY/STL, simpan jadi .blend
+✅ blender.coder.import - import FBX/OBJ/GLB/BLEND, simpan jadi .blend/.fbx/.glb (skala opsional)
 ✅ blender.coder.export_fbx_unity - export FBX khusus 【entity-Unity¦canonical_name=Unity】, scale/rotasi/axis sudah dibenerin
 ✅ blender.coder.export_glb - export GLB
 ✅ blender.coder.convert - convert format, misal GLB jadi FBX, OBJ jadi FBX
@@ -64,13 +64,12 @@ ROADMAP BLENDERCODER - UPDATE
 ❌ blender.coder.pose_set - atur pose T-Pose / A-Pose sebelum export
 
 9. Render / preview
-❌ blender.coder.render_preview - render bagus pakai lighting, buat cover / thumbnail
-❌ blender.coder.turntable - render muter 360 derajat
+✅ blender.coder.render_preview - render 1 PNG preview (kamera + lampu otomatis, sudut, resolusi, latar transparan)
+✅ blender.coder.turntable - render muter 360 derajat jadi deretan frame_001.png dst
 
 RINGKASAN
-Sudah: 39 tool
-Belum: 7 tool
-- import
+Sudah: 42 tool
+Belum: 4 tool
 - bind_weights
 - anim_bake, anim_retarget, pose_set
-- render_preview, turntable
+- (render_preview & turntable sudah selesai)
