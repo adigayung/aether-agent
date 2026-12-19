@@ -296,6 +296,41 @@ def test_new_task_records_sandbox_owner(gateway):
     """Task baru mencatat pemilik sandbox (internal) + response task TANPA
     sandbox_id mentah; list task dipisah per sandbox (TAHAP 2)."""
     client, _store, _clock, service = gateway
+    # TAHAP 3: sandbox WAJIB memilih project dulu; tanpa project -> ditolak.
+    resp = client.post(
+        "/api/tasks",
+        data=json.dumps({"task": "task milik tab A"}),
+        content_type="application/json",
+        HTTP_X_AETHER_TAB_ID="tab-a",
+    )
+    assert resp.status_code == 400, resp.content
+
+    # Pilih project (dibuat dari project_store test) untuk tab A dan tab B.
+    from api.project_store import ProjectStore  # noqa: F401 - tipe saja
+    import tempfile
+    from pathlib import Path as _Path
+
+    root = _Path(tempfile.mkdtemp(prefix="sbx_identity_proj_"))
+    svc = gateway[3]
+    from api.project_store import ProjectStore as _PS
+
+    ps = None
+    for attr in ("project_store",):
+        cand = getattr(svc, attr, None)
+        if cand is not None:
+            ps = cand
+    if ps is None:
+        ps = getattr(svc, "_project_store", None)
+    ps.add_project_with_id("proj-1", "Proj 1", str(root))
+    for tab in ("tab-a", "tab-b"):
+        r = client.post(
+            "/api/active-project",
+            data=json.dumps({"project_id": "proj-1"}),
+            content_type="application/json",
+            HTTP_X_AETHER_TAB_ID=tab,
+        )
+        assert r.status_code == 200, r.content
+
     resp = client.post(
         "/api/tasks",
         data=json.dumps({"task": "task milik tab A"}),

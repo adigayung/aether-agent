@@ -38,8 +38,27 @@ _current_task_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar
 
 
 def set_current_task_id(task_id: Optional[str]):
-    """Set owner task_id untuk context saat ini (opsional, best-effort)."""
+    """Set owner task_id untuk context saat ini (opsional, best-effort).
+
+    Nilai ini di-set oleh thread eksekusi task (bukan thread request HTTP)
+    dari identitas ``sandbox + task`` sehingga lock tercatat milik sandbox +
+    task yang benar, bukan thread id. Returns token untuk reset.
+    """
     return _current_task_id.set(task_id)
+
+
+def reset_current_task_id(token) -> None:
+    """Reset ContextVar owner ke nilai sebelumnya (pasangan ``set_current_task_id``).
+
+    Accepts the token returned by :func:`set_current_task_id`; safe no-op bila
+    token None (mismatched reset diabaikan oleh contextvars).
+    """
+    if token is None:
+        return
+    try:
+        _current_task_id.reset(token)
+    except Exception:  # noqa: BLE001 - reset tidak boleh crash eksekusi
+        pass
 
 
 def get_current_owner() -> str:

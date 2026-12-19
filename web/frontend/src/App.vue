@@ -1170,6 +1170,10 @@ const { editorOpen, editorFile, openFileInEditor, closeCodeEditor, onEditorError
           @update:mode="selectedMode = $event"
           @update:execution-mode="selectedExecutionMode = $event"
         />
+        <!-- TAHAP 3: penolakan task (mis. tab belum pilih project) harus
+             TERLIHAT. Banner error global tertutup backdrop modal composer,
+             sehingga pesan error juga dirender di dalam modal ini. -->
+        <div v-if="error" class="wb-error">{{ error }}</div>
       </div>
     </div>
 

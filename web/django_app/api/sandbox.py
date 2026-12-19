@@ -157,6 +157,11 @@ class SandboxStore:
         #: prune record karena heartbeat berhenti TIDAK menghapus pilihan
         #: project sandbox. Tab yang aktif kembali memakai sandbox_id sama.)
         self._active_projects: Dict[str, str] = {}
+        #: sandbox_id -> timestamp aktivitas TERAKHIR sandbox itu (dipakai
+        #: untuk mengadaluarsakan active_projects setelah ttl_seconds, TAHAP 3).
+        #: Dipisah dari record hidup karena record bisa hilang lebih dulu
+        #: akibat grace period heartbeat.
+        self._active_project_seen: Dict[str, float] = {}
         #: timestamp penulisan terakhir (untuk throttle update non-heartbeat).
         self._last_save_at: float = 0.0
         if not self._ephemeral:
@@ -193,6 +198,23 @@ class SandboxStore:
             for sid, pid in active_map.items():
                 if isinstance(sid, str) and isinstance(pid, str) and pid:
                     self._active_projects[sid] = pid
+        # TAHAP 3: timestamp aktivitas terakhir untuk mengadaluarsakan active
+        # project (2 jam). Entri lama tanpa timestamp di-backfill dari record
+        # sandbox (bila ada) atau dianggap baru dimuat (bukan langsung dibuang).
+        seen_map = data.get("active_project_seen")
+        if isinstance(seen_map, dict):
+            for sid, ts in seen_map.items():
+                if isinstance(sid, str) and isinstance(ts, (int, float)):
+                    self._active_project_seen[sid] = float(ts)
+        for sid in self._active_projects:
+            if sid in self._active_project_seen:
+                continue
+            record = self._sandboxes.get(sid) or {}
+            last_activity = record.get("last_activity_at")
+            if isinstance(last_activity, (int, float)):
+                self._active_project_seen[sid] = float(last_activity)
+            else:
+                self._active_project_seen[sid] = float(self._clock())
 
     def _save_locked(self, now: Optional[float] = None) -> None:
         """Persist seluruh catatan ke JSON (atomic write). Wajib di dalam lock."""
@@ -208,6 +230,7 @@ class SandboxStore:
                     {
                         "sandboxes": list(self._sandboxes.values()),
                         "active_projects": dict(self._active_projects),
+                        "active_project_seen": dict(self._active_project_seen),
                     },
                     f,
                     ensure_ascii=False,
@@ -272,6 +295,10 @@ class SandboxStore:
             record["last_activity_at"] = ts
             record["expires_at"] = ts + self.ttl_seconds
             record["request_count"] = int(record.get("request_count", 0)) + 1
+            # TAHAP 3: aktivitas sandbox memperpanjang umur active project-nya
+            # (sliding 2 jam, sama seperti umur cookie).
+            if sandbox_id in self._active_projects:
+                self._active_project_seen[sandbox_id] = ts
             if heartbeat:
                 record["last_heartbeat_at"] = ts
                 record["heartbeat_count"] = int(record.get("heartbeat_count", 0)) + 1
@@ -337,6 +364,10 @@ class SandboxStore:
             record = self._sandboxes.get(sandbox_id)
             if record is not None:
                 record["active_project_id"] = pid
+            if pid:
+                self._active_project_seen[sandbox_id] = ts
+            else:
+                self._active_project_seen.pop(sandbox_id, None)
             self._save_locked(ts)
         return pid
 
@@ -344,22 +375,20 @@ class SandboxStore:
         """Ambil active project milik sandbox (None bila belum dipilih)."""
         if not isinstance(sandbox_id, str) or not sandbox_id:
             return None
+        ts = float(self._clock())
         with self._lock:
+            # TAHAP 3: active project ikut kadaluarsa 2 jam setelah aktivitas
+            # terakhir sandbox. Setelah lewat -> dianggap tidak ada.
+            if self._active_project_expired_locked(sandbox_id, ts):
+                self._drop_active_project_locked(sandbox_id)
+                self._save_locked(ts)
+                return None
             record = self._sandboxes.get(sandbox_id)
             if record is not None and "active_project_id" in record:
                 pid = record.get("active_project_id")
                 if pid:
                     return str(pid)
             return self._active_projects.get(sandbox_id)
-
-    def _prune_locked(self, now: float) -> int:
-        """Hapus semua record mati. Wajib dipanggil di dalam lock.
-
-        CATATAN TAHAP 2: pilihan active project per sandbox TIDAK ikut
-        dihapus di sini. Record hidup hanya tracking heartbeat; tab yang
-        kembali aktif memakai sandbox_id sama sehingga task & project-nya
-        kembali terlihat.
-        """
 
     # ------------------------------------------------------------------ #
     # Helpers
@@ -378,15 +407,53 @@ class SandboxStore:
             return True
         return False
 
+    def _active_project_expired_locked(self, sandbox_id: str, now: float) -> bool:
+        """True bila active project sandbox sudah lewat TTL (2 jam) sejak aktif."""
+        seen = self._active_project_seen.get(sandbox_id)
+        if seen is None:
+            record = self._sandboxes.get(sandbox_id) or {}
+            last_activity = record.get("last_activity_at")
+            if not isinstance(last_activity, (int, float)):
+                return False
+            seen = float(last_activity)
+        return (now - float(seen)) > self.ttl_seconds
+
+    def _drop_active_project_locked(self, sandbox_id: str) -> None:
+        """Buang active project (dan timestamp-nya) milik satu sandbox."""
+        self._active_projects.pop(sandbox_id, None)
+        self._active_project_seen.pop(sandbox_id, None)
+        record = self._sandboxes.get(sandbox_id)
+        if record is not None and "active_project_id" in record:
+            record["active_project_id"] = None
+
     def _prune_locked(self, now: float) -> int:
-        """Hapus semua record mati. Wajib dipanggil di dalam lock."""
+        """Hapus semua record mati. Wajib dipanggil di dalam lock.
+
+        CATATAN TAHAP 2 (tetap berlaku): pilihan active project per sandbox
+        TIDAK dihapus karena grace period heartbeat. Record hidup hanya
+        tracking heartbeat; tab yang kembali aktif memakai sandbox_id sama
+        sehingga task & project-nya kembali terlihat.
+
+        TAHAP 3: active project punya umur sendiri — kadaluarsa
+        ``ttl_seconds`` (2 jam) setelah aktivitas TERAKHIR sandbox, sama
+        seperti umur cookie. Entri yang lewat umur dibuang supaya file JSON
+        tidak menumpuk selamanya.
+        """
+        removed = 0
         dead = [sid for sid, rec in self._sandboxes.items() if self._is_dead(rec, now)]
-        if not dead:
-            return 0
         for sid in dead:
             self._sandboxes.pop(sid, None)
-        self._save_locked(now)
-        return len(dead)
+        removed += len(dead)
+
+        expired_projects = [
+            sid for sid in self._active_projects if self._active_project_expired_locked(sid, now)
+        ]
+        for sid in expired_projects:
+            self._drop_active_project_locked(sid)
+
+        if removed or expired_projects:
+            self._save_locked(now)
+        return removed
 
 
 # --------------------------------------------------------------------------- #

@@ -1382,6 +1382,228 @@ class BlenderRigAutoHumanoidTool(_BlenderMeshTool):
         )
 
 
+class _BlenderCreateTool(_BlenderTool):
+    """Base for the group 6 (procedural modeling) tools."""
+
+    operation = ""
+    input_schema: Dict[str, Any] = {
+        "type": "object",
+        "properties": {},
+        "required": [],
+    }
+
+    def execute(self, **arguments: Any) -> Any:
+        service = self._service
+        if self._root is not None and hasattr(service, "with_root"):
+            service = service.with_root(self._root)
+        return self._run(service, arguments)
+
+    def _run(self, service: Any, arguments: Dict[str, Any]) -> Any:
+        raise NotImplementedError
+
+
+class BlenderCreatePrimitiveTool(_BlenderCreateTool):
+    name = NAMESPACE + "create_primitive"
+    operation = "create_primitive"
+    description = (
+        "Create one procedural primitive mesh in Blender headless (balok, "
+        "silinder, bola, kerucut, papan, tiang) at a given size/position/"
+        "rotation and export it to .blend/.fbx/.glb. Bukan membuka file; "
+        "scene dikosongkan dulu lalu object dibuat."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "jenis": {"type": "string",
+                      "description": "balok|silinder|bola|kerucut|papan|tiang"},
+            "ukuran": {"type": "string",
+                       "description": '"X,Y,Z" ukuran penuh (meter)'},
+            "posisi": {"type": "string", "description": '"X,Y,Z" lokasi'},
+            "rotasi": {"type": "string",
+                       "description": '"RX,RY,RZ" derajat'},
+            "nama": {"type": "string", "description": "nama object"},
+            "warna": {"type": "string",
+                      "description": '"R,G,B" atau "#RRGGBB"'},
+            "segments": {"type": "integer",
+                         "description": "jumlah segmen (default 32)"},
+            "output_path": {"type": "string",
+                            "description": "path keluaran (.blend/.fbx/.glb)"},
+            "outputs": {"type": "array", "items": {"type": "string"},
+                        "description": "beberapa path keluaran sekaligus"},
+            "overwrite": {"type": "boolean",
+                          "description": "timpa keluaran (default false)"},
+        },
+        "required": ["output_path"],
+    }
+
+    def _run(self, service: Any, arguments: Dict[str, Any]) -> Any:
+        return service.create_primitive(
+            jenis=arguments.get("jenis", "balok"),
+            ukuran=arguments.get("ukuran"),
+            posisi=arguments.get("posisi"),
+            rotasi=arguments.get("rotasi"),
+            nama=arguments.get("nama"),
+            warna=arguments.get("warna"),
+            segments=arguments.get("segments", 32),
+            output_path=arguments.get("output_path", ""),
+            outputs=arguments.get("outputs"),
+            overwrite=arguments.get("overwrite", False),
+            tool=self.name,
+        )
+
+
+class BlenderCreateBuildingTool(_BlenderCreateTool):
+    name = NAMESPACE + "create_building"
+    operation = "create_building"
+    description = (
+        "Create a simple building (rumah|warung) out of boxes in Blender "
+        "headless: walls with door/window openings, floor and roof. Export "
+        "to .blend/.fbx/.glb. Reports every created object with dimensions."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "jenis": {"type": "string", "description": "rumah|warung"},
+            "lebar": {"type": "number", "description": "ukuran sumbu X (m)"},
+            "panjang": {"type": "number", "description": "ukuran sumbu Y (m)"},
+            "tinggi_tembok": {"type": "number", "description": "tinggi tembok"},
+            "tebal_tembok": {"type": "number", "description": "tebal tembok"},
+            "tebal_lantai": {"type": "number", "description": "tebal lantai"},
+            "ada_atap": {"type": "string", "description": "ya|tidak"},
+            "bentuk_atap": {"type": "string", "description": "pelana|datar"},
+            "tinggi_atap": {"type": "number", "description": "tinggi atap"},
+            "overstek": {"type": "number", "description": "overstek atap"},
+            "pintu": {"type": "array", "items": {"type": "string"},
+                      "description": "lubang pintu 'SISI:LEBAR:TINGGI:POSISI'"},
+            "jendela": {"type": "array", "items": {"type": "string"},
+                        "description": "lubang jendela 'SISI:LEBAR:TINGGI:POSISI[:Z]'"},
+            "warna_tembok": {"type": "string"},
+            "warna_atap": {"type": "string"},
+            "warna_lantai": {"type": "string"},
+            "output_path": {"type": "string",
+                            "description": "path keluaran (.blend/.fbx/.glb)"},
+            "outputs": {"type": "array", "items": {"type": "string"},
+                        "description": "beberapa path keluaran sekaligus"},
+            "overwrite": {"type": "boolean",
+                          "description": "timpa keluaran (default false)"},
+        },
+        "required": ["output_path"],
+    }
+
+    def _run(self, service: Any, arguments: Dict[str, Any]) -> Any:
+        return service.create_building(
+            jenis=arguments.get("jenis", "warung"),
+            lebar=arguments.get("lebar"),
+            panjang=arguments.get("panjang"),
+            tinggi_tembok=arguments.get("tinggi_tembok"),
+            tebal_tembok=arguments.get("tebal_tembok"),
+            tebal_lantai=arguments.get("tebal_lantai"),
+            ada_atap=arguments.get("ada_atap", "ya"),
+            bentuk_atap=arguments.get("bentuk_atap"),
+            tinggi_atap=arguments.get("tinggi_atap"),
+            overstek=arguments.get("overstek"),
+            pintu=arguments.get("pintu"),
+            jendela=arguments.get("jendela"),
+            warna_tembok=arguments.get("warna_tembok"),
+            warna_atap=arguments.get("warna_atap"),
+            warna_lantai=arguments.get("warna_lantai"),
+            output_path=arguments.get("output_path", ""),
+            outputs=arguments.get("outputs"),
+            overwrite=arguments.get("overwrite", False),
+            tool=self.name,
+        )
+
+
+class BlenderBooleanCutTool(_BlenderCreateTool):
+    name = NAMESPACE + "boolean_cut"
+    operation = "boolean_cut"
+    description = (
+        "Open an existing model (.blend/.fbx/.glb), cut a real through hole "
+        "in the named object with a box boolean DIFFERENCE (applied), then "
+        "export to one or more output files. The cutter object is deleted and "
+        "never exported. Unknown object name reports the available objects."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "nama": {"type": "string",
+                     "description": "nama object yang akan dipotong"},
+            "ukuran": {"type": "string",
+                       "description": '"X,Y,Z" ukuran lubang (meter)'},
+            "posisi": {"type": "string",
+                       "description": '"X,Y,Z" posisi pusat lubang'},
+            "rotasi": {"type": "string",
+                       "description": '"RX,RY,RZ" rotasi lubang (derajat)'},
+            "outputs": {"type": "array", "items": {"type": "string"},
+                        "description": "beberapa path keluaran sekaligus"},
+        }
+    )
+
+    def _run(self, service: Any, arguments: Dict[str, Any]) -> Any:
+        return service.boolean_cut(
+            path=arguments.get("path", ""),
+            nama=arguments.get("nama", ""),
+            ukuran=arguments.get("ukuran"),
+            posisi=arguments.get("posisi"),
+            rotasi=arguments.get("rotasi"),
+            output_path=arguments.get("output_path", ""),
+            outputs=arguments.get("outputs"),
+            overwrite=arguments.get("overwrite", False),
+            tool=self.name,
+        )
+
+
+class BlenderModifierSetTool(_BlenderCreateTool):
+    name = NAMESPACE + "modifier_set"
+    operation = "modifier_set"
+    description = (
+        "Open an existing model (.blend/.fbx/.glb) and add a modifier to the "
+        "named object: bevel, mirror, array, solidify or subdivision. apply=true "
+        "bakes it into the mesh; apply=false keeps the modifier, so the output "
+        "must be .blend (FBX/GLB cannot store modifiers)."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "nama": {"type": "string",
+                     "description": "nama object yang diberi modifier"},
+            "modifier": {"type": "string",
+                         "description": "bevel|mirror|array|solidify|subdivision"},
+            "settings": {
+                "type": "object",
+                "description": (
+                    "setting modifier: width/segments (bevel), axis (mirror), "
+                    "count/offset (array), thickness/offset (solidify), "
+                    "levels (subdivision)"
+                ),
+            },
+            "apply": {"type": "boolean",
+                      "description": "apply ke mesh (default true)"},
+            "outputs": {"type": "array", "items": {"type": "string"},
+                        "description": "beberapa path keluaran sekaligus"},
+        }
+    )
+
+    def _run(self, service: Any, arguments: Dict[str, Any]) -> Any:
+        return service.modifier_set(
+            path=arguments.get("path", ""),
+            nama=arguments.get("nama", ""),
+            modifier=arguments.get("modifier", ""),
+            settings=arguments.get("settings"),
+            apply=arguments.get("apply", True),
+            output_path=arguments.get("output_path", ""),
+            outputs=arguments.get("outputs"),
+            overwrite=arguments.get("overwrite", False),
+            tool=self.name,
+        )
+
+
 def build_blender_tools(
     service: "BlenderCoderService", root: "Path | str | None" = None
 ) -> List[BaseTool]:
@@ -1422,11 +1644,19 @@ def build_blender_tools(
         BlenderAnimationScaleTimeTool(service, root=root),
         BlenderAnimationTrimTool(service, root=root),
         BlenderRigAutoHumanoidTool(service, root=root),
+        BlenderCreatePrimitiveTool(service, root=root),
+        BlenderCreateBuildingTool(service, root=root),
+        BlenderBooleanCutTool(service, root=root),
+        BlenderModifierSetTool(service, root=root),
     ]
 
 
 __all__ = [
     "BlenderRigAutoHumanoidTool",
+    "BlenderCreatePrimitiveTool",
+    "BlenderCreateBuildingTool",
+    "BlenderBooleanCutTool",
+    "BlenderModifierSetTool",
     "BlenderAnimationInspectTool",
     "BlenderAnimationRenameTool",
     "BlenderAnimationScaleTimeTool",

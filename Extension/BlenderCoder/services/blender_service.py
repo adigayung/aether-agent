@@ -3057,6 +3057,389 @@ class BlenderCoderService:
         out["source_untouched"] = True
         return out
 
+    # ------------------------------------------------------------------
+    # Group 6: procedural modeling (create_model.py)
+    # ------------------------------------------------------------------
+    def _create_outputs(self, output_path: Any, outputs: Any = None) -> List[Path]:
+        """Normalise output_path / outputs (boleh diulang) into Path list."""
+        raw_list: List[Any] = []
+        if isinstance(output_path, (list, tuple)):
+            raw_list.extend(output_path)
+        elif output_path:
+            raw_list.append(output_path)
+        if isinstance(outputs, (list, tuple)):
+            raw_list.extend(outputs)
+        elif outputs:
+            raw_list.append(outputs)
+        resolved: List[Path] = []
+        for raw in raw_list:
+            path = self._resolve_output_path(raw)
+            if path is not None:
+                resolved.append(path)
+        return resolved
+
+    def _run_create_model(
+        self, tool: str, operation: str, script_args: List[str],
+        out_paths: List[Path], extra: Dict[str, Any] = None,
+    ) -> Dict[str, Any]:
+        for path in out_paths:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "operation": operation,
+                    "reason": f"Gagal membuat folder keluaran "
+                              f"'{path.parent}': {exc}",
+                }
+            if path.exists() and not self._truthy(
+                (extra or {}).get("overwrite"), False
+            ):
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "operation": operation,
+                    "output_path": str(path),
+                    "reason": (
+                        f"File keluaran sudah ada: {path}. Set overwrite=true "
+                        "untuk menimpanya."
+                    ),
+                }
+
+        arguments = list(script_args)
+        for path in out_paths:
+            arguments.extend(["--output", str(path)])
+
+        result = self.run_script("create_model.py", arguments=arguments,
+                                 tool=tool)
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "operation": operation,
+                "reason": result.get("reason", f"Gagal menjalankan {operation}."),
+            }
+        report = result.get("payload") or {}
+        out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "operation": operation,
+            "outputs": [str(p) for p in out_paths],
+            "output_files": [
+                {"path": str(p), "bytes": p.stat().st_size if p.exists() else 0}
+                for p in out_paths
+            ],
+        }
+        out.update(extra or {})
+        out.update(report)
+        out["status"] = "ok"
+        out["tool"] = tool
+        out["operation"] = operation
+        out["outputs"] = [str(p) for p in out_paths]
+        out["output_files"] = [
+            {"path": str(p), "bytes": p.stat().st_size if p.exists() else 0}
+            for p in out_paths
+        ]
+        return out
+
+    def create_primitive(
+        self,
+        jenis: Any = "balok",
+        ukuran: Any = None,
+        posisi: Any = None,
+        rotasi: Any = None,
+        nama: Any = None,
+        warna: Any = None,
+        segments: Any = 32,
+        output_path: Any = "",
+        outputs: Any = None,
+        overwrite: Any = False,
+        tool: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Create one primitive object and export it (create_model.py)."""
+        tool = tool or (NAMESPACE + "create_primitive")
+        kind = str(jenis or "balok").strip().lower()
+        if kind not in ("balok", "silinder", "bola", "kerucut", "papan", "tiang"):
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "create_primitive",
+                "reason": (
+                    f"jenis '{jenis}' tidak didukung. Pilihan: balok, "
+                    "silinder, bola, kerucut, papan, tiang."
+                ),
+            }
+        out_paths = self._create_outputs(output_path, outputs)
+        args = ["--operasi", "create_primitive", "--jenis", kind]
+        if ukuran not in (None, ""):
+            args.extend(["--ukuran", str(ukuran)])
+        if posisi not in (None, ""):
+            args.extend(["--posisi", str(posisi)])
+        if rotasi not in (None, ""):
+            args.extend(["--rotasi", str(rotasi)])
+        if nama:
+            args.extend(["--nama", str(nama)])
+        if warna:
+            args.extend(["--warna", str(warna)])
+        if segments not in (None, ""):
+            args.extend(["--segments", str(int(segments))])
+        return self._run_create_model(
+            tool, "create_primitive", args, out_paths,
+            extra={"jenis": kind, "overwrite": overwrite},
+        )
+
+    def create_building(
+        self,
+        jenis: Any = "warung",
+        lebar: Any = None,
+        panjang: Any = None,
+        tinggi_tembok: Any = None,
+        tebal_tembok: Any = None,
+        tebal_lantai: Any = None,
+        ada_atap: Any = "ya",
+        bentuk_atap: Any = None,
+        tinggi_atap: Any = None,
+        overstek: Any = None,
+        pintu: Any = None,
+        jendela: Any = None,
+        warna_tembok: Any = None,
+        warna_atap: Any = None,
+        warna_lantai: Any = None,
+        output_path: Any = "",
+        outputs: Any = None,
+        overwrite: Any = False,
+        tool: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Create a building (rumah/warung) from boxes (create_model.py)."""
+        tool = tool or (NAMESPACE + "create_building")
+        kind = str(jenis or "warung").strip().lower()
+        if kind not in ("rumah", "warung"):
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "create_building",
+                "reason": (
+                    f"jenis bangunan '{jenis}' tidak didukung. Pilihan: "
+                    "rumah, warung."
+                ),
+            }
+        out_paths = self._create_outputs(output_path, outputs)
+        args = ["--operasi", "create_building", "--bangunan", kind]
+        numeric = (
+            ("--lebar", lebar), ("--panjang", panjang),
+            ("--tinggi-tembok", tinggi_tembok),
+            ("--tebal-tembok", tebal_tembok),
+            ("--tebal-lantai", tebal_lantai),
+            ("--tinggi-atap", tinggi_atap), ("--overstek", overstek),
+        )
+        for flag, value in numeric:
+            if value not in (None, ""):
+                args.extend([flag, str(value)])
+        if ada_atap not in (None, ""):
+            args.extend(["--ada-atap", str(ada_atap)])
+        if bentuk_atap:
+            args.extend(["--bentuk-atap", str(bentuk_atap)])
+        for value in (pintu if isinstance(pintu, (list, tuple)) else [pintu]):
+            if value:
+                args.extend(["--pintu", str(value)])
+        for value in (jendela if isinstance(jendela, (list, tuple)) else [jendela]):
+            if value:
+                args.extend(["--jendela", str(value)])
+        colors = (
+            ("--warna-tembok", warna_tembok),
+            ("--warna-atap", warna_atap),
+            ("--warna-lantai", warna_lantai),
+        )
+        for flag, value in colors:
+            if value:
+                args.extend([flag, str(value)])
+        return self._run_create_model(
+            tool, "create_building", args, out_paths,
+            extra={"jenis_bangunan": kind, "overwrite": overwrite},
+        )
+
+    def boolean_cut(
+        self,
+        path: Any = "",
+        nama: Any = "",
+        ukuran: Any = None,
+        posisi: Any = None,
+        rotasi: Any = None,
+        output_path: Any = "",
+        outputs: Any = None,
+        overwrite: Any = False,
+        tool: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Cut a through hole in a named object of a 3D file."""
+        tool = tool or (NAMESPACE + "boolean_cut")
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+        if not str(nama or "").strip():
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "boolean_cut",
+                "file": str(target),
+                "reason": "nama object wajib diisi (data 'nama').",
+            }
+        out_paths = self._create_outputs(output_path, outputs)
+        if not out_paths:
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "boolean_cut",
+                "file": str(target),
+                "reason": (
+                    "output_path wajib diisi (.blend/.fbx/.glb). Boleh "
+                    "diberikan beberapa lewat 'outputs'."
+                ),
+            }
+        for out in out_paths:
+            if out == target:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "operation": "boolean_cut",
+                    "file": str(target),
+                    "output_path": str(out),
+                    "reason": (
+                        "output_path sama dengan file masuk; file asli tidak "
+                        "boleh ditimpa."
+                    ),
+                }
+        args = [
+            "--operasi", "boolean_cut",
+            "--input", str(target),
+            "--nama", str(nama),
+        ]
+        if ukuran not in (None, ""):
+            args.extend(["--ukuran", str(ukuran)])
+        if posisi not in (None, ""):
+            args.extend(["--posisi", str(posisi)])
+        if rotasi not in (None, ""):
+            args.extend(["--rotasi", str(rotasi)])
+        return self._run_create_model(
+            tool, "boolean_cut", args, out_paths,
+            extra={"file": str(target), "format": ext,
+                   "overwrite": overwrite, "source_untouched": True},
+        )
+
+    def modifier_set(
+        self,
+        path: Any = "",
+        nama: Any = "",
+        modifier: Any = "",
+        settings: Any = None,
+        apply: Any = True,
+        output_path: Any = "",
+        outputs: Any = None,
+        overwrite: Any = False,
+        tool: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Add a modifier (bevel/mirror/array/solidify/subdivision)."""
+        tool = tool or (NAMESPACE + "modifier_set")
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+        kind = str(modifier or "").strip().lower()
+        if kind not in ("bevel", "mirror", "array", "solidify", "subdivision"):
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "modifier_set",
+                "file": str(target),
+                "reason": (
+                    f"jenis modifier '{modifier}' tidak didukung. Pilihan: "
+                    "bevel, mirror, array, solidify, subdivision."
+                ),
+            }
+        if not str(nama or "").strip():
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "modifier_set",
+                "file": str(target),
+                "reason": "nama object wajib diisi (data 'nama').",
+            }
+        out_paths = self._create_outputs(output_path, outputs)
+        if not out_paths:
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "modifier_set",
+                "file": str(target),
+                "reason": ("output_path wajib diisi (.blend/.fbx/.glb). Boleh "
+                           "diberikan beberapa lewat 'outputs'."),
+            }
+        apply_flag = self._truthy(apply, True)
+        if not apply_flag:
+            bad = [str(p) for p in out_paths
+                   if p.suffix.lower() not in (".blend", "")]
+            if bad:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "operation": "modifier_set",
+                    "file": str(target),
+                    "output_path": ", ".join(bad),
+                    "reason": (
+                        "apply=false hanya boleh output .blend, karena FBX dan "
+                        "GLB tidak menyimpan modifier. Diminta: "
+                        + ", ".join(bad)
+                    ),
+                }
+        for out in out_paths:
+            if out == target:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "operation": "modifier_set",
+                    "file": str(target),
+                    "output_path": str(out),
+                    "reason": (
+                        "output_path sama dengan file masuk; file asli tidak "
+                        "boleh ditimpa."
+                    ),
+                }
+        cfg = settings if isinstance(settings, dict) else {}
+        args = [
+            "--operasi", "modifier_set",
+            "--input", str(target),
+            "--nama", str(nama),
+            "--modifier", kind,
+            "--apply", "ya" if apply_flag else "tidak",
+        ]
+        mapping = (
+            ("width", "--bevel-width"), ("segments", "--bevel-segments"),
+            ("axis", "--mirror-axis"), ("count", "--array-count"),
+            ("offset", "--array-offset"),
+            ("thickness", "--solidify-thickness"),
+            ("levels", "--subdiv-levels"),
+        )
+        for key, flag in mapping:
+            value = cfg.get(key)
+            if value in (None, ""):
+                continue
+            if key == "offset":
+                if kind == "solidify":
+                    args.extend(["--solidify-offset", str(value)])
+                    continue
+                if isinstance(value, (list, tuple)):
+                    value = ",".join(str(v) for v in value)
+            args.extend([flag, str(value)])
+        return self._run_create_model(
+            tool, "modifier_set", args, out_paths,
+            extra={"file": str(target), "format": ext, "modifier": kind,
+                   "applied": apply_flag, "overwrite": overwrite,
+                   "source_untouched": True},
+        )
+
     def shutdown(self) -> None:
         """Nothing to shut down yet (stateless service)."""
         return None

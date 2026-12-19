@@ -88,6 +88,18 @@ def _sandbox_ref(sandbox_id: Optional[str]) -> Optional[str]:
         return None
 
 
+def _file_lock_owner(sandbox_id: Optional[str], task_id: str) -> str:
+    """Identitas owner lock file (TAHAP 3): sandbox_ref + task, TANPA sandbox_id mentah.
+
+    Sistem lock file existing (FileWriteLockManager) TIDAK berubah; yang berubah
+    hanya nilai owner-nya. sandbox_id tidak pernah ditaruh mentah (berisi
+    browser_id + tab_id asli) — memakai hash pendek seperti sandbox_ref agar
+    error yang muncul ke frontend/log tidak membocorkan identitas mentah.
+    """
+    ref = _sandbox_ref(sandbox_id) or "no-sandbox"
+    return f"sandbox:{ref}:task:{task_id}"
+
+
 class GatewayError(Exception):
     """Base error gateway (dipetakan ke HTTP oleh views)."""
 
@@ -1897,6 +1909,17 @@ class GatewayService:
         if sandbox_id and not project_id:
             project_id = self.sandbox_store.get_active_project_id(sandbox_id) or None
 
+        # TAHAP 3: sandbox yang BELUM memilih active project TIDAK boleh
+        # menjalankan task diam-diam (tidak fallback ke project global /
+        # workspace default / project sandbox lain, dan tidak boleh masuk
+        # queue lalu menggantung). Ditolak eksplisit dengan pesan jelas yang
+        # ditampilkan di UI. Request TANPA identitas sandbox tidak berubah.
+        if sandbox_id and not project_id:
+            raise ValidationError(
+                "Project aktif belum dipilih untuk tab ini. "
+                "Pilih project terlebih dahulu sebelum mengirim task."
+            )
+
         # Validasi project bila diberikan (terhadap record SQLite launcher).
         if project_id:
             if self.project_store.get_project(project_id) is None:
@@ -2243,6 +2266,23 @@ class GatewayService:
             record.project_id, sandbox_id=record.sandbox_id
         )
 
+        # TAHAP 3: identitas owner otoritas file (file lock) untuk SELURUH
+        # eksekusi task ini — bukan thread id. ContextVar file_lock sudah ada;
+        # di sini ia DI-SET dari sandbox + task pemilik, di thread eksekusi
+        # (bukan thread request HTTP). Semua tool yang dipanggil runtime
+        # berjalan di thread ini sehingga mewarisi nilai ContextVar ini.
+        _lock_token = None
+        try:
+            from agent_ai.tools.file_lock import (
+                set_current_task_id as _set_lock_owner,
+            )
+
+            _lock_token = _set_lock_owner(
+                _file_lock_owner(record.sandbox_id, task_id)
+            )
+        except Exception:  # noqa: BLE001 - identitas lock tidak boleh crash task
+            _lock_token = None
+
         # Pilihan provider/model eksplisit dari UI (metadata task). Diteruskan
         # ke runtime agar task benar-benar memakai provider/model yang dipilih,
         # bukan selalu default provider. Bila kosong -> perilaku default.
@@ -2322,6 +2362,18 @@ class GatewayService:
                     error=f"{type(exc).__name__}: {exc}",
                 )
             return
+        finally:
+            # Kembalikan ContextVar owner lock ke nilai sebelumnya (best effort)
+            # agar thread eksekusi tidak meninggalkan identitas basi.
+            if _lock_token is not None:
+                try:
+                    from agent_ai.tools.file_lock import (
+                        reset_current_task_id as _reset_lock_owner,
+                    )
+
+                    _reset_lock_owner(_lock_token)
+                except Exception:  # noqa: BLE001
+                    pass
 
         with self._lock:
             rec = self._tasks.get(task_id)
@@ -2564,19 +2616,72 @@ class GatewayService:
         return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
     def list_approvals(self, task_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Daftar approval yang masih PENDING (opsional difilter task_id)."""
-        return [r.to_dict() for r in self._approvals.pending(task_id)]
+        """Daftar approval yang masih PENDING (opsional difilter task_id).
+
+        TAHAP 3: approval dipisah per sandbox. Hanya approval milik task yang
+        dimiliki sandbox peminta yang ditampilkan. Request tanpa identitas
+        sandbox hanya melihat approval task legacy tanpa pemilik.
+        """
+        sid = get_current_sandbox_id()
+        pending = self._approvals.pending(task_id)
+        out: List[Dict[str, Any]] = []
+        for r in pending:
+            owner = self._approval_task_owner(r)
+            if owner is None:
+                continue
+            if sid:
+                if owner["sandbox_id"] != sid:
+                    continue
+            elif owner["sandbox_id"] is not None:
+                continue
+            out.append(r.to_dict())
+        return out
+
+    def _approval_task_owner(self, record: Any) -> Optional[Dict[str, Any]]:
+        """Pemilik (sandbox_id) task dari sebuah ApprovalRequest.
+
+        Returns:
+            ``{"sandbox_id": str|None}``. Task legacy tanpa sandbox_id (atau
+            task yang tidak dikenal / approval yatim) -> sandbox_id None,
+            sehingga hanya terlihat oleh request tanpa identitas sandbox.
+            None hanya bila approval tidak menyebut task sama sekali.
+        """
+        task_id = getattr(record, "task_id", None)
+        if not task_id:
+            return None
+        with self._lock:
+            task = self._tasks.get(task_id)
+        if task is None:
+            return {"sandbox_id": None}
+        return {"sandbox_id": task.sandbox_id or None}
 
     def resolve_approval(self, request_id: str, allow: bool) -> Dict[str, Any]:
         """Selesaikan approval (Allow/Deny) -> lanjutkan/batalkan action tertahan.
 
+        TAHAP 3: resolve hanya boleh oleh sandbox pemilik task yang meminta
+        approval. Approval milik sandbox lain dianggap TIDAK DITEMUKAN (tidak
+        pernah di-resolve).
+
         Raises:
             ValidationError: bila request_id kosong.
-            NotFoundError: bila approval tidak ditemukan.
+            NotFoundError: bila approval tidak ditemukan / bukan milik sandbox.
         """
         if not request_id or not str(request_id).strip():
             raise ValidationError("Field 'request_id' wajib diisi.")
-        record = self._approvals.resolve(str(request_id).strip(), bool(allow))
+        rid = str(request_id).strip()
+        pending_record = self._approvals.get(rid)
+        if pending_record is None:
+            raise NotFoundError(f"Approval '{request_id}' tidak ditemukan.")
+        owner = self._approval_task_owner(pending_record)
+        sid = get_current_sandbox_id()
+        if owner is None:
+            raise NotFoundError(f"Approval '{request_id}' tidak ditemukan.")
+        if sid:
+            if owner["sandbox_id"] != sid:
+                raise NotFoundError(f"Approval '{request_id}' tidak ditemukan.")
+        elif owner["sandbox_id"] is not None:
+            raise NotFoundError(f"Approval '{request_id}' tidak ditemukan.")
+        record = self._approvals.resolve(rid, bool(allow))
         if record is None:
             raise NotFoundError(f"Approval '{request_id}' tidak ditemukan.")
         return record.to_dict()
@@ -2701,6 +2806,9 @@ class GatewayService:
             record = self._tasks.get(task_id)
             if record is None:
                 raise NotFoundError(f"Task '{task_id}' tidak ditemukan.")
+            # TAHAP 3: hanya sandbox pemilik (atau request tanpa identitas untuk
+            # task legacy tanpa pemilik) yang boleh disable/enable.
+            self._assert_task_sandbox_access(record)
             if record.queue_state == "done":
                 raise _ValidationError(
                     "Task sudah selesai dan tidak dapat diubah di antrian."
@@ -2750,6 +2858,8 @@ class GatewayService:
             record = self._tasks.get(task_id)
             if record is None:
                 raise NotFoundError(f"Task '{task_id}' tidak ditemukan.")
+            # TAHAP 3: hanya sandbox pemilik task yang boleh menggeser urutan.
+            self._assert_task_sandbox_access(record)
             if record.queue_state in ("running", "cancelling", "done"):
                 raise _ValidationError(
                     "Hanya task yang belum berjalan yang dapat digeser di antrian."
@@ -2790,6 +2900,13 @@ class GatewayService:
             record = self._tasks.pop(task_id, None)
             if record is None:
                 raise NotFoundError(f"Task '{task_id}' tidak ditemukan.")
+            # TAHAP 3: hanya sandbox pemilik task yang boleh menghapus task
+            # dari antrian. Kembalikan record bila bukan miliknya.
+            try:
+                self._assert_task_sandbox_access(record)
+            except GatewayError:
+                self._tasks[task_id] = record
+                raise
             if record.queue_state == "running":
                 # Kembalikan: running tidak boleh dihapus.
                 self._tasks[task_id] = record
@@ -3457,6 +3574,12 @@ class GatewayService:
             token = self._cancel_tokens.get(task_id)
         if record is None:
             raise NotFoundError(f"Task '{task_id}' tidak ditemukan.")
+
+        # TAHAP 3: aksi pengubah task hanya boleh dilakukan sandbox PEMILIK
+        # task. Task milik sandbox lain -> dianggap TIDAK DITEMUKAN (tidak
+        # membocorkan keberadaannya). Request tanpa identitas sandbox hanya
+        # boleh mengendalikan task legacy tanpa pemilik (dan sebaliknya).
+        self._assert_task_sandbox_access(record)
 
         # Hanya task yang belum terminal yang bisa dibatalkan. Task yang sudah
         # COMPLETED/FAILED tetap pada statusnya (tidak diubah menjadi CANCELLED).

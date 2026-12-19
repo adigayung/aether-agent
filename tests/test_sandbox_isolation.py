@@ -96,6 +96,19 @@ def _make_project(project_store, tmp_path: Path, project_id: str, name: str) -> 
     return str(root)
 
 
+def _open_project(client, project_store, tmp_path, tab: str, project_id: str):
+    """TAHAP 3: sandbox wajib memilih project sebelum mengirim task."""
+    _make_project(project_store, tmp_path, project_id, project_id.upper())
+    resp = client.post(
+        "/api/active-project",
+        data=json.dumps({"project_id": project_id}),
+        content_type="application/json",
+        HTTP_X_AETHER_TAB_ID=tab,
+    )
+    assert resp.status_code == 200, resp.content
+    return resp
+
+
 def _create_task(client, tab: str, text: str, **extra):
     body = {"task": text}
     body.update(extra)
@@ -113,7 +126,9 @@ def _create_task(client, tab: str, text: str, **extra):
 # 1. List task & queue dipisah per sandbox
 # --------------------------------------------------------------------------- #
 def test_two_sandboxes_only_see_own_tasks_in_list_and_queue(gateway):
-    client, _store, _clock, _service, _ps, _tmp = gateway
+    client, _store, _clock, _service, ps, tmp = gateway
+    _open_project(client, ps, tmp, "tab-a", "proj-a")
+    _open_project(client, ps, tmp, "tab-b", "proj-b")
     a = _create_task(client, "tab-a", "task A")
     b = _create_task(client, "tab-b", "task B")
 
@@ -178,16 +193,26 @@ def test_active_project_is_per_sandbox_and_tasks_use_it(gateway):
     # Request TANPA identitas sandbox tetap memakai active project global.
     assert service._resolve_workspace_root(None) == root_g
 
-    # Sandbox yang belum memilih project -> None (tidak fallback ke global).
-    rec_c = _create_task(client, "tab-c", "task C")
-    assert rec_c["project_id"] is None
+    # Sandbox yang belum memilih project -> TAHAP 3: task DITOLAK eksplisit
+    # (tidak lagi dibuat dengan project_id None lalu jalan diam-diam).
+    resp_c = client.post(
+        "/api/tasks",
+        data=json.dumps({"task": "task C"}),
+        content_type="application/json",
+        HTTP_X_AETHER_TAB_ID="tab-c",
+    )
+    assert resp_c.status_code == 400, resp_c.content
+    assert "pilih project" in (
+        (resp_c.json().get("error") or {}).get("message") or ""
+    ).lower()
 
 
 # --------------------------------------------------------------------------- #
 # 3. Activity / report / history task sandbox lain -> 404
 # --------------------------------------------------------------------------- #
 def test_cannot_open_other_sandbox_task_activity_report_history(gateway):
-    client, _store, _clock, service, _ps, _tmp = gateway
+    client, _store, _clock, service, ps, tmp = gateway
+    _open_project(client, ps, tmp, "tab-a", "proj-a")
     rec_a = _create_task(client, "tab-a", "task A")
     task_a = rec_a["task_id"]
 
@@ -212,7 +237,9 @@ def test_cannot_open_other_sandbox_task_activity_report_history(gateway):
 def test_sse_only_delivers_events_of_own_sandbox(gateway):
     from api.streaming import EventSubscription
 
-    client, store, _clock, service, _ps, _tmp = gateway
+    client, store, _clock, service, ps, tmp = gateway
+    _open_project(client, ps, tmp, "tab-a", "proj-a")
+    _open_project(client, ps, tmp, "tab-b", "proj-b")
     rec_a = _create_task(client, "tab-a", "task A")
     rec_b = _create_task(client, "tab-b", "task B")
 
@@ -289,6 +316,7 @@ def test_legacy_task_without_sandbox_hidden_everywhere_but_log_kept(gateway):
 
     # Tidak tampil di sandbox mana pun.
     for tab in ("tab-a", "tab-b"):
+        _open_project(client, project_store, tmp_path, tab, f"proj-{tab}")
         _create_task(client, tab, f"task {tab}")
     for tab in ("tab-a", "tab-b"):
         listed = client.get("/api/tasks", HTTP_X_AETHER_TAB_ID=tab).json()["tasks"]
@@ -304,7 +332,8 @@ def test_legacy_task_without_sandbox_hidden_everywhere_but_log_kept(gateway):
 # 6. Response task ke frontend TIDAK mengandung sandbox_id mentah
 # --------------------------------------------------------------------------- #
 def test_task_response_has_no_raw_sandbox_id(gateway):
-    client, _store, _clock, _service, _ps, _tmp = gateway
+    client, _store, _clock, _service, ps, tmp = gateway
+    _open_project(client, ps, tmp, "tab-a", "proj-a")
     rec = _create_task(client, "tab-a", "task A")
     assert "sandbox_id" not in rec
     assert "browser_id" not in rec and "tab_id" not in rec

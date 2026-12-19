@@ -37,11 +37,25 @@ import os
 import sys
 import math
 import argparse
+import json
 
 try:
     import bpy
 except ImportError:  # allows `python create_model.py --help` outside Blender
     bpy = None
+
+JSON_BEGIN = "<<<BLENDERCODER_JSON_BEGIN>>>"
+JSON_END = "<<<BLENDERCODER_JSON_END>>>"
+
+MODIFIER_KINDS = ("bevel", "mirror", "array", "solidify", "subdivision")
+
+
+def emit(payload):
+    """Print a JSON report between markers so the service can parse it."""
+    sys.stdout.write("\n" + JSON_BEGIN + "\n")
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.write(JSON_END + "\n")
+    sys.stdout.flush()
 
 
 # ---------------------------------------------------------------------------
@@ -246,6 +260,33 @@ def build_parser():
                    help="warna atap (default mengikuti jenis bangunan)")
     p.add_argument("--warna-lantai", dest="warna_lantai", default=None,
                    help="warna lantai (default mengikuti jenis bangunan)")
+
+    # ---- boolean_cut / modifier_set -------------------------------------
+    p.add_argument("--input", dest="input_file", default=None,
+                   help="file model masuk (.blend/.fbx/.glb) untuk "
+                        "boolean_cut / modifier_set")
+    p.add_argument("--modifier", default=None,
+                   help="jenis modifier: " + "|".join(MODIFIER_KINDS))
+    p.add_argument("--apply", default="ya",
+                   help="ya|tidak: apply modifier ke mesh (default ya). "
+                        "apply=tidak hanya boleh output .blend")
+    p.add_argument("--bevel-width", dest="bevel_width", type=float,
+                   default=None, help="lebar bevel (meter, default 0.02)")
+    p.add_argument("--bevel-segments", dest="bevel_segments", type=int,
+                   default=None, help="segmen bevel (default 2)")
+    p.add_argument("--mirror-axis", dest="mirror_axis", default=None,
+                   help="sumbu mirror: x, y, z, atau 'x,z' (default x)")
+    p.add_argument("--array-count", dest="array_count", type=int,
+                   default=None, help="jumlah copy array (default 2)")
+    p.add_argument("--array-offset", dest="array_offset", default=None,
+                   help='offset tetap antar copy "X,Y,Z" (meter)')
+    p.add_argument("--solidify-thickness", dest="solidify_thickness",
+                   type=float, default=None,
+                   help="tebal solidify (meter, default 0.05)")
+    p.add_argument("--solidify-offset", dest="solidify_offset", type=float,
+                   default=None, help="offset solidify -1..1 (default -1)")
+    p.add_argument("--subdiv-levels", dest="subdiv_levels", type=int,
+                   default=None, help="level subdivision (default 2)")
     return p
 
 
@@ -779,6 +820,221 @@ def export_outputs(paths):
 
 
 # ---------------------------------------------------------------------------
+# model loading (boolean_cut / modifier_set)
+# ---------------------------------------------------------------------------
+
+def load_model_file(path):
+    """Open a .blend or import .fbx/.glb into a clean scene."""
+    full = os.path.abspath(os.path.expanduser(str(path)))
+    if not os.path.isfile(full):
+        raise ValueError("file input tidak ditemukan: %s" % full)
+    ext = os.path.splitext(full)[1].lower()
+    if ext == ".blend":
+        bpy.ops.wm.open_mainfile(filepath=full)
+        return full
+    if ext not in (".fbx", ".glb", ".gltf"):
+        raise ValueError(
+            "format input %r tidak didukung (pakai .blend/.fbx/.glb)" % ext)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj, do_unlink=True)
+    if ext == ".fbx":
+        bpy.ops.import_scene.fbx(filepath=full)
+    else:
+        bpy.ops.import_scene.gltf(filepath=full)
+    return full
+
+
+def _find_object(nama):
+    """Find an object by name; raise a clear error listing available names."""
+    target = str(nama or "").strip()
+    available = [o.name for o in bpy.data.objects]
+    if not target:
+        raise ValueError(
+            "nama object wajib diisi. Object yang ada: %s"
+            % (", ".join(available) or "(kosong)"))
+    obj = bpy.data.objects.get(target)
+    if obj is None:
+        raise ValueError(
+            "object %r tidak ditemukan. Object yang ada: %s"
+            % (target, ", ".join(available) or "(kosong)"))
+    return obj
+
+
+def _set_active(obj):
+    for o in bpy.context.view_layer.objects:
+        o.select_set(False)
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+
+
+def _mesh_stats(obj):
+    mesh = obj.data
+    return {
+        "vertices": len(mesh.vertices),
+        "faces": len(mesh.polygons),
+        "triangles": sum(max(len(p.vertices) - 2, 0) for p in mesh.polygons),
+    }
+
+
+def boolean_cut(input_file, nama, ukuran=(1.0, 1.0, 4.0),
+                posisi=(0.0, 0.0, 0.0), rotasi=(0.0, 0.0, 0.0)):
+    """Cut a through hole in object ``nama`` of ``input_file``.
+
+    A box cutter (size ``ukuran``) at ``posisi`` (rotation ``rotasi`` deg) is
+    used with a boolean DIFFERENCE modifier that is applied. The cutter box
+    is thickened along its thinnest axis so the hole goes all the way through
+    the target object, then the cutter object is deleted (never exported).
+    """
+    if bpy is None:
+        raise RuntimeError("boolean_cut must run inside Blender")
+    load_model_file(input_file)
+    obj = _find_object(nama)
+    if obj.type != "MESH":
+        raise ValueError(
+            "object %r bukan mesh (type=%s); boolean_cut butuh mesh"
+            % (obj.name, obj.type))
+
+    before = _mesh_stats(obj)
+    size = [max(float(v), 1e-6) for v in ukuran]
+    pierce_axis = size.index(min(size))
+    target_max = max(max(float(v), 1e-6) for v in obj.dimensions)
+    size[pierce_axis] = max(size[pierce_axis], target_max * 4.0 + 1.0)
+
+    cutter = create_primitive(
+        jenis="balok",
+        ukuran=tuple(size),
+        posisi=posisi,
+        rotasi=rotasi,
+        nama="__boolean_cutter__",
+    )
+
+    mod = obj.modifiers.new(name="BooleanCut", type="BOOLEAN")
+    mod.operation = "DIFFERENCE"
+    mod.solver = "EXACT"
+    mod.object = cutter
+
+    _set_active(obj)
+    try:
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            "gagal apply boolean modifier pada %r: %s" % (obj.name, exc))
+
+    # delete cutter so it never reaches the exported file
+    bpy.data.objects.remove(cutter, do_unlink=True)
+    for mesh in list(bpy.data.meshes):
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+
+    bpy.context.view_layer.update()
+    after = _mesh_stats(obj)
+    if after["faces"] == before["faces"]:
+        raise RuntimeError(
+            "boolean_cut tidak mengubah mesh %r (cutter tidak memotong); "
+            "periksa posisi/ukuran lubang" % (obj.name,))
+
+    report = {
+        "operation": "boolean_cut",
+        "object": obj.name,
+        "hole_size": [round(v, 4) for v in size],
+        "hole_position": [round(float(v), 4) for v in posisi],
+        "hole_rotation": [round(float(v), 4) for v in rotasi],
+        "pierce_axis": "xyz"[pierce_axis],
+        "before": before,
+        "after": after,
+        "cutter_removed": bpy.data.objects.get("__boolean_cutter__") is None,
+        "objects": [o.name for o in bpy.data.objects],
+    }
+    print("[boolean_cut] %s faces %d -> %d objects=%s"
+          % (obj.name, before["faces"], after["faces"], report["objects"]))
+    return report
+
+
+def modifier_set(input_file, nama, modifier, settings=None, apply=True):
+    """Add a modifier (bevel/mirror/array/solidify/subdivision) to an object."""
+    if bpy is None:
+        raise RuntimeError("modifier_set must run inside Blender")
+    kind = str(modifier or "").strip().lower()
+    if kind not in MODIFIER_KINDS:
+        raise ValueError(
+            "jenis modifier %r tidak didukung. Pilihan: %s"
+            % (modifier, ", ".join(MODIFIER_KINDS)))
+    load_model_file(input_file)
+    obj = _find_object(nama)
+    if obj.type != "MESH":
+        raise ValueError(
+            "object %r bukan mesh (type=%s); modifier_set butuh mesh"
+            % (obj.name, obj.type))
+
+    s = dict(settings or {})
+    before = _mesh_stats(obj)
+    mod = obj.modifiers.new(name="Mod_" + kind, type=kind.upper())
+    applied_detail = {}
+    if kind == "bevel":
+        mod.width = float(s.get("width", 0.02) or 0.02)
+        mod.segments = int(s.get("segments", 2) or 2)
+        applied_detail = {"width": mod.width, "segments": mod.segments}
+    elif kind == "mirror":
+        axis_text = str(s.get("axis", "x") or "x").replace(" ", "")
+        axes = [a for a in axis_text.split(",") if a]
+        mod.use_axis[0] = "x" in axes
+        mod.use_axis[1] = "y" in axes
+        mod.use_axis[2] = "z" in axes
+        if not any(mod.use_axis):
+            mod.use_axis[0] = True
+        applied_detail = {"axis": axis_text or "x"}
+    elif kind == "array":
+        mod.count = max(int(s.get("count", 2) or 2), 1)
+        offset = s.get("offset")
+        if offset is not None:
+            mod.use_relative_offset = False
+            mod.use_constant_offset = True
+            mod.constant_offset_displace = tuple(offset)
+            applied_detail = {"count": mod.count,
+                              "offset": [round(float(v), 4) for v in offset]}
+        else:
+            applied_detail = {"count": mod.count, "offset": "relative default"}
+    elif kind == "solidify":
+        mod.thickness = float(s.get("thickness", 0.05) or 0.05)
+        mod.offset = float(s.get("offset", -1.0))
+        applied_detail = {"thickness": mod.thickness, "offset": mod.offset}
+    else:  # subdivision
+        mod.levels = int(s.get("levels", 2) or 2)
+        mod.render_levels = mod.levels
+        applied_detail = {"levels": mod.levels}
+
+    modifiers_after = [m.name for m in obj.modifiers]
+    if apply:
+        _set_active(obj)
+        try:
+            bpy.ops.object.modifier_apply(modifier=mod.name)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                "gagal apply modifier %s pada %r: %s"
+                % (kind, obj.name, exc))
+        bpy.context.view_layer.update()
+        after = _mesh_stats(obj)
+        modifiers_after = [m.name for m in obj.modifiers]
+    else:
+        after = before
+
+    report = {
+        "operation": "modifier_set",
+        "object": obj.name,
+        "modifier": kind,
+        "settings": applied_detail,
+        "applied": bool(apply),
+        "before": before,
+        "after": after,
+        "modifiers": modifiers_after,
+    }
+    print("[modifier_set] %s %s applied=%s modifiers=%s"
+          % (obj.name, kind, apply, modifiers_after))
+    return report
+
+
+# ---------------------------------------------------------------------------
 # entry point
 # ---------------------------------------------------------------------------
 
@@ -788,6 +1044,70 @@ def main(argv=None):
                            "(blender --background --python create_model.py -- ...)")
 
     args = parse_args(argv)
+    operasi = (args.operasi or "").strip().lower()
+
+    # ---- operasi boolean_cut --------------------------------------------
+    if operasi == "boolean_cut":
+        hole_size = _parse_vec3(args.ukuran, (1.0, 1.0, 4.0))
+        hole_pos = _parse_vec3(args.posisi, (0.0, 0.0, 0.0))
+        hole_rot = _parse_vec3(args.rotasi, (0.0, 0.0, 0.0))
+        report = boolean_cut(
+            input_file=args.input_file,
+            nama=args.nama,
+            ukuran=hole_size,
+            posisi=hole_pos,
+            rotasi=hole_rot,
+        )
+        report["outputs"] = export_outputs(args.output) if args.output else []
+        emit({"ok": True, "report": report})
+        return report
+
+    # ---- operasi modifier_set -------------------------------------------
+    if operasi == "modifier_set":
+        kind = (args.modifier or "").strip().lower()
+        if kind not in MODIFIER_KINDS:
+            raise ValueError(
+                "jenis modifier %r tidak didukung. Pilihan: %s"
+                % (args.modifier, ", ".join(MODIFIER_KINDS)))
+        apply_flag = _parse_bool(args.apply, True)
+        if not apply_flag:
+            bad = []
+            for raw in (args.output or []):
+                ext = os.path.splitext(str(raw))[1].lower()
+                if ext not in ("", ".blend"):
+                    bad.append(str(raw))
+            if bad:
+                raise ValueError(
+                    "apply=tidak hanya boleh output .blend karena FBX/GLB "
+                    "tidak menyimpan modifier: %s" % ", ".join(bad))
+        settings = {}
+        if kind == "bevel":
+            settings = {"width": args.bevel_width,
+                        "segments": args.bevel_segments}
+        elif kind == "mirror":
+            settings = {"axis": args.mirror_axis}
+        elif kind == "array":
+            settings = {"count": args.array_count}
+            if args.array_offset:
+                settings["offset"] = _parse_vec3(args.array_offset,
+                                                (0.0, 0.0, 0.0))
+        elif kind == "solidify":
+            settings = {"thickness": args.solidify_thickness,
+                        "offset": args.solidify_offset}
+        else:  # subdivision
+            settings = {"levels": args.subdiv_levels}
+        for key in [k for k, v in settings.items() if v is None]:
+            settings.pop(key)
+        report = modifier_set(
+            input_file=args.input_file,
+            nama=args.nama,
+            modifier=kind,
+            settings=settings,
+            apply=apply_flag,
+        )
+        report["outputs"] = export_outputs(args.output) if args.output else []
+        emit({"ok": True, "report": report})
+        return report
 
     # ---- operasi create_building ----------------------------------------
     is_building = (args.operasi or "").strip().lower() == "create_building" \
@@ -828,6 +1148,19 @@ def main(argv=None):
 
         if args.output:
             export_outputs(args.output)
+        report = {
+            "operation": "create_building",
+            "jenis": bangunan,
+            "objects": [o.name for o in created],
+            "object_count": len(created),
+            "details": [
+                {"name": o.name,
+                 "dimensions": [round(v, 4) for v in o.dimensions],
+                 "location": [round(v, 4) for v in o.location]}
+                for o in created
+            ],
+        }
+        emit({"ok": True, "report": report})
         return created
 
     ukuran = None
@@ -855,8 +1188,22 @@ def main(argv=None):
     if args.output:
         export_outputs(args.output)
 
+    report = {
+        "operation": "create_primitive",
+        "jenis": args.jenis,
+        "object": obj.name,
+        "dimensions": [round(v, 4) for v in obj.dimensions],
+        "location": [round(v, 4) for v in obj.location],
+        "objects": [o.name for o in bpy.data.objects],
+    }
+    emit({"ok": True, "report": report})
     return obj
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as _exc:  # noqa: BLE001 - always emit a clear message
+        emit({"ok": False, "error_type": type(_exc).__name__,
+              "error": str(_exc)})
+        sys.exit(1)

@@ -39,10 +39,10 @@ ROADMAP BLENDERCODER - UPDATE
 ✅ blender.coder.vertex_color - warna vertex, low-poly tanpa tekstur
 
 6. Bikin mesh dari nol / procedural
-❌ blender.coder.create_primitive - balok, silinder, bola, kerucut, papan, tiang
-❌ blender.coder.create_building - rumah, warung, lapak, rak, tangga dari balok-balok
-❌ blender.coder.modifier_set - bevel, mirror, array, boolean, solidify, subdivision
-❌ blender.coder.boolean_cut - potong lubang pintu / jendela di tembok
+✅ blender.coder.create_primitive - balok, silinder, bola, kerucut, papan, tiang
+✅ blender.coder.create_building - rumah, warung dari balok-balok
+✅ blender.coder.modifier_set - bevel, mirror, array, solidify, subdivision
+✅ blender.coder.boolean_cut - potong lubang tembus di object (boolean cut)
 
 7. Rigging / tulang
 ✅ blender.coder.armature_inspect - cek tulang, daftar bone, manusia atau bukan
@@ -68,10 +68,9 @@ ROADMAP BLENDERCODER - UPDATE
 ❌ blender.coder.turntable - render muter 360 derajat
 
 RINGKASAN
-Sudah: 35 tool
-Belum: 11 tool
+Sudah: 39 tool
+Belum: 7 tool
 - import
-- create_primitive, create_building, modifier_set, boolean_cut
 - bind_weights
 - anim_bake, anim_retarget, pose_set
 - render_preview, turntable
