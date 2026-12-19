@@ -2891,6 +2891,172 @@ class BlenderCoderService:
             tool=NAMESPACE + "animation_trim",
         )
 
+    # ------------------------------------------------------------------
+    # blender.coder.rig_auto_humanoid
+    # ------------------------------------------------------------------
+    def rig_auto_humanoid(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        pose_mode: Any = "auto",
+        forward_axis: Any = "auto",
+        armature_name: Any = "Armature",
+        report_deformation_test: Any = True,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Build a procedural 19 bone humanoid rig with bone-heat weights.
+
+        Runs ``scripts/rig_model.py``. Rejects clearly (no output written)
+        when there is no mesh / several meshes / an armature already, when the
+        forward axis or the pose is ambiguous, when the crotch is not found,
+        when the bounding box is not humanoid-like, or when automatic weights
+        fail. Geometry, materials and UVs are never modified.
+        """
+        tool = NAMESPACE + "rig_auto_humanoid"
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+
+        out_path = self._resolve_output_path(output_path)
+        if out_path is None:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "reason": (
+                    "output_path wajib diisi. Format tujuan didukung: "
+                    + ", ".join(SUPPORTED_OUTPUT_FORMATS)
+                    + "."
+                ),
+            }
+        out_ext = out_path.suffix.lower()
+        if out_ext not in SUPPORTED_OUTPUT_FORMATS:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "format": out_ext,
+                "supported_formats": list(SUPPORTED_OUTPUT_FORMATS),
+                "reason": (
+                    f"Akhiran tujuan '{out_ext or '(tanpa ekstensi)'}' tidak "
+                    "didukung. Format tujuan yang didukung: "
+                    + ", ".join(SUPPORTED_OUTPUT_FORMATS)
+                    + "."
+                ),
+            }
+        if out_path == target:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "reason": (
+                    "output_path sama dengan file masuk; file asli tidak boleh "
+                    "ditimpa. Pilih path keluaran lain."
+                ),
+            }
+        if out_path.exists() and not self._truthy(overwrite, False):
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "reason": (
+                    f"File keluaran sudah ada: {out_path}. Set overwrite=true "
+                    "untuk menimpanya."
+                ),
+            }
+
+        pose_value = str(pose_mode or "auto").strip().lower() or "auto"
+        if pose_value not in ("auto", "t_pose", "a_pose", "arms_down"):
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "reason": (
+                    f"pose_mode '{pose_mode}' tidak didukung. Pilihan: auto, "
+                    "t_pose, a_pose, arms_down."
+                ),
+            }
+
+        axis_value = str(forward_axis or "auto").strip().lower() or "auto"
+        if axis_value != "auto" and axis_value not in ("+y", "-y", "+x", "-x"):
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "reason": (
+                    f"forward_axis '{forward_axis}' tidak didukung. Pilihan: "
+                    "auto, +Y, -Y, +X, -X."
+                ),
+            }
+        axis_arg = "auto" if axis_value == "auto" else axis_value.upper()
+
+        name_value = str(armature_name or "").strip() or "Armature"
+        test_flag = self._truthy(report_deformation_test, True)
+
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "reason": f"Gagal membuat folder keluaran '{out_path.parent}': {exc}",
+            }
+
+        fmt = out_ext.lstrip(".")
+        result = self.run_script(
+            "rig_model.py",
+            arguments=[
+                str(target),
+                str(out_path),
+                fmt,
+                pose_value,
+                axis_arg,
+                name_value,
+                "true" if test_flag else "false",
+            ],
+            tool=tool,
+        )
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "operation": "rig_auto_humanoid",
+                "file": str(target),
+                "format": ext,
+                "output_path": str(out_path),
+                "reason": result.get(
+                    "reason", "Gagal menjalankan rig_auto_humanoid."
+                ),
+            }
+
+        report = result.get("payload") or {}
+        out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "operation": "rig_auto_humanoid",
+            "input": str(target),
+            "output_path": str(out_path),
+            "output_format": out_ext,
+            "source_untouched": True,
+        }
+        out.update(report)
+        out["status"] = "ok"
+        out["tool"] = tool
+        out["operation"] = "rig_auto_humanoid"
+        out["file"] = str(target)
+        out["format"] = ext
+        out["input"] = str(target)
+        out["output_path"] = str(out_path)
+        out["output_format"] = out_ext
+        out["source_untouched"] = True
+        return out
+
     def shutdown(self) -> None:
         """Nothing to shut down yet (stateless service)."""
         return None

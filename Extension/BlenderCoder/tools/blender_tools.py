@@ -1312,6 +1312,76 @@ class BlenderAnimationTrimTool(_BlenderMeshTool):
     ]
 
 
+class BlenderRigAutoHumanoidTool(_BlenderMeshTool):
+    name = NAMESPACE + "rig_auto_humanoid"
+    operation = "rig_auto_humanoid"
+    description = (
+        "Build a procedural 19 bone humanoid rig (Hips..Toe.R) on exactly one "
+        "mesh, using bone-heat automatic weights (no Rigify, no envelope "
+        "fallback), max 4 influences, renormalized, unweighted vertices fixed "
+        "from the nearest deform bone, plus an Armature modifier and parenting "
+        "for FBX Unity export. Landmarks come from geometry (crotch, knee, "
+        "ankle, shoulders) and audit percentages (chest, neck, head base). "
+        "Rejects clearly and writes no output when there is no mesh, more than "
+        "one mesh, an armature already, ambiguous forward_axis or pose, no "
+        "crotch, non-humanoid bounding box, or automatic weights fail. Reports "
+        "detected_pose, arm_angle_deg, forward_axis, left_right_axis, "
+        "landmarks, bone list with head/tail/parent, weight stats, bleed and "
+        "optional deformation test (pose reset before export). Geometry, "
+        "materials and UV untouched. Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "pose_mode": {
+                "type": "string",
+                "enum": ["auto", "t_pose", "a_pose", "arms_down"],
+                "description": (
+                    "Pose sumber; bawaan auto (deteksi dari sudut lengan PCA): "
+                    "t_pose <= 20 derajat, a_pose 20-60, arms_down > 60."
+                ),
+            },
+            "forward_axis": {
+                "type": "string",
+                "enum": ["auto", "+Y", "-Y", "+X", "-X"],
+                "description": (
+                    "Arah depan model; bawaan auto (band kepala + band kaki, "
+                    "ditolak bila bertentangan)."
+                ),
+            },
+            "armature_name": {
+                "type": "string",
+                "description": "Nama armature yang dibuat (bawaan 'Armature').",
+            },
+            "report_deformation_test": {
+                "type": "boolean",
+                "description": (
+                    "Jalankan uji deformasi (ForeArm.L, UpperLeg.L, Head, "
+                    "Spine) lalu kembalikan pose netral sebelum ekspor "
+                    "(bawaan true)."
+                ),
+            },
+        }
+    )
+
+    def execute(self, **arguments: Any) -> Any:
+        service = self._service
+        if self._root is not None and hasattr(service, "with_root"):
+            service = service.with_root(self._root)
+        return service.rig_auto_humanoid(
+            arguments.get("path", ""),
+            arguments.get("output_path", ""),
+            overwrite=arguments.get("overwrite", False),
+            pose_mode=arguments.get("pose_mode", "auto"),
+            forward_axis=arguments.get("forward_axis", "auto"),
+            armature_name=arguments.get("armature_name", "Armature"),
+            report_deformation_test=arguments.get(
+                "report_deformation_test", True
+            ),
+        )
+
+
 def build_blender_tools(
     service: "BlenderCoderService", root: "Path | str | None" = None
 ) -> List[BaseTool]:
@@ -1351,10 +1421,12 @@ def build_blender_tools(
         BlenderAnimationShiftTool(service, root=root),
         BlenderAnimationScaleTimeTool(service, root=root),
         BlenderAnimationTrimTool(service, root=root),
+        BlenderRigAutoHumanoidTool(service, root=root),
     ]
 
 
 __all__ = [
+    "BlenderRigAutoHumanoidTool",
     "BlenderAnimationInspectTool",
     "BlenderAnimationRenameTool",
     "BlenderAnimationScaleTimeTool",

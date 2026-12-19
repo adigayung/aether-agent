@@ -207,6 +207,7 @@ def test_enable_registers_single_namespaced_tool():
         "blender.coder.animation_shift",
         "blender.coder.animation_scale_time",
         "blender.coder.animation_trim",
+        "blender.coder.rig_auto_humanoid",
     }
     tool = ctx.tools.registered[TOOL_NAME]
     assert tool.name.startswith("blender.coder.")
