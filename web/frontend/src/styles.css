@@ -3087,6 +3087,24 @@ tr:hover .q-copy-btn.hist-copy {
 .act-caret {
   font-size: 9px;
 }
+/* Tombol collapsible judul [READ SUMMARY] (default: isi tersembunyi). */
+.act-readsum-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: inherit;
+  cursor: pointer;
+}
+.act-readsum-title:hover {
+  opacity: 0.82;
+}
+.act-readsum-caret {
+  font-size: 9px;
+}
 .act-toggle-label {
   letter-spacing: 0.05em;
 }

@@ -1,0 +1,7 @@
+{
+  "id": "blender.coder",
+  "name": "BlenderCoder",
+  "version": "0.2.0",
+  "description": "Blender headless integration extension for AETHER (status + inspect)",
+  "api_version": "1"
+}

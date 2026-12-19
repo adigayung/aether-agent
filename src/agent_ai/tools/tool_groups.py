@@ -53,6 +53,10 @@ _GROUP_HINTS: Dict[str, str] = {
         "otomasi/debug browser (launch browser, session, page, click, fill, "
         "screenshot, network, console) lewat aether.playwright tools"
     ),
+    "blender": (
+        "Blender headless (deteksi/lokasi Blender, status, lalu operasi "
+        "mesh/rig/ekspor) lewat blender.coder tools"
+    ),
 }
 
 #: Pemetaan prefix nama tool Extension -> nama grup (urutan penting: longest
@@ -61,6 +65,7 @@ _GROUP_HINTS: Dict[str, str] = {
 _GROUP_PREFIXES: Sequence[Tuple[str, str]] = (
     ("unity3d.coder.", "unity"),
     ("aether.playwright.", "playwright"),
+    ("blender.coder.", "blender"),
 )
 
 #: Fallback generik: id Extension ber-titik (mis. "aether.playwright",

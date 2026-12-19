@@ -1,0 +1,1409 @@
+"""BlenderCoder service (v0.2.0) — locate, probe and run scripts headless.
+
+Operations:
+
+* :meth:`BlenderCoderService.status` — locate ``blender.exe`` in a
+  deterministic order (env ``AETHER_BLENDER_EXE`` -> standard "Blender
+  Foundation" install dirs, highest version first -> ``PATH``) and probe it
+  with ``--background --version``;
+* :meth:`BlenderCoderService.run_script` — the shared pattern for **every**
+  future Blender tool: write the script to a temp file, run
+  ``blender --background --python <script> -- <args...>`` with a hard timeout,
+  and read the JSON block the script prints between marker lines;
+* :meth:`BlenderCoderService.inspect` — read a 3D file (FBX/OBJ/GLTF/GLB/
+  BLEND) and report its contents. Never writes to the inspected file.
+
+Hard guarantees:
+
+* importing this module has **no side effects**;
+* the Blender process is always started headless (``--background``) and is
+  killed when it overruns the timeout (pattern of
+  ``Unity3dCoderService._kill_process``);
+* every failure is returned as ``{"status": "error", ...}`` — no raw
+  subprocess traceback reaches the Agent.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+#: Tool namespace used by the payloads.
+NAMESPACE = "blender.coder."
+
+#: Environment variable that overrides the Blender executable path.
+ENV_BLENDER_EXE = "AETHER_BLENDER_EXE"
+
+#: Default timeout (seconds) for a headless Blender call.
+DEFAULT_TIMEOUT = 60
+
+#: Markers the in-Blender script prints around its JSON payload. Must match
+#: ``scripts/inspect_model.py``.
+JSON_BEGIN = "<<<BLENDERCODER_JSON_BEGIN>>>"
+JSON_END = "<<<BLENDERCODER_JSON_END>>>"
+
+#: 3D formats ``blender.coder.inspect`` accepts.
+SUPPORTED_FORMATS = (".fbx", ".obj", ".gltf", ".glb", ".blend")
+
+#: Target formats ``blender.coder.convert`` can write.
+SUPPORTED_OUTPUT_FORMATS = (".fbx", ".glb", ".obj", ".blend")
+
+#: Shorthand target formats for ``blender.coder.batch_convert``.
+TARGET_FORMATS = (".fbx", ".glb", ".obj", ".blend")
+
+#: Directory holding the in-Blender scripts (sibling of ``services/``).
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+
+#: ``Blender 5.3.1`` (or ``Blender 4.2.0 Alpha``) -> version string.
+_VERSION_RE = re.compile(r"Blender\s+([0-9][0-9A-Za-z._+\-]*)")
+
+
+def _run_blender_cli(command: List[str], timeout: int) -> Any:  # noqa: ARG001
+    """Run headless Blender CLI (thin wrapper so tests can mock it)."""
+    return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+
+
+class BlenderCoderService:
+    """Locate + probe the local Blender installation (nothing else yet)."""
+
+    def __init__(
+        self,
+        blender_path: str = "",
+        timeout: int = DEFAULT_TIMEOUT,
+        storage: Any = None,
+        extension_id: str = "",
+        root: Any = None,
+    ) -> None:
+        self._blender_path = str(blender_path or "").strip()
+        try:
+            self._timeout = int(timeout)
+        except Exception:  # noqa: BLE001 - config aneh tidak boleh crash
+            self._timeout = DEFAULT_TIMEOUT
+        if self._timeout <= 0:
+            self._timeout = DEFAULT_TIMEOUT
+        self._storage = storage
+        self._extension_id = extension_id
+        #: Workspace root used to resolve relative paths (set by the tool layer).
+        self._root = Path(root) if root is not None else None
+
+    def with_root(self, root: Any) -> "BlenderCoderService":
+        """Return a copy of this service bound to ``root`` (per-task workspace)."""
+        clone = type(self)(
+            blender_path=self._blender_path,
+            timeout=self._timeout,
+            storage=self._storage,
+            extension_id=self._extension_id,
+            root=root,
+        )
+        return clone
+
+    # ------------------------------------------------------------------
+    # Locating blender.exe
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _version_key(name: str) -> Tuple[int, ...]:
+        """``'Blender 5.3'`` -> ``(5, 3)`` for sorting (highest wins)."""
+        numbers = re.findall(r"\d+", name)
+        return tuple(int(n) for n in numbers[:3]) or (0,)
+
+    def _standard_install_candidates(self) -> List[Path]:
+        """Every ``<Program Files>/Blender Foundation/Blender */blender.exe``."""
+        roots: List[Path] = []
+        for env_key, default in (
+            ("PROGRAMFILES", r"C:\Program Files"),
+            ("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+        ):
+            value = os.environ.get(env_key, "").strip() or default
+            roots.append(Path(value))
+        found: List[Path] = []
+        seen = set()
+        for root in roots:
+            base = root / "Blender Foundation"
+            try:
+                if not base.is_dir():
+                    continue
+                children = [p for p in base.iterdir() if p.is_dir()]
+            except OSError:
+                continue
+            children.sort(key=lambda p: self._version_key(p.name), reverse=True)
+            for folder in children:
+                exe = folder / "blender.exe"
+                key = str(exe).lower()
+                if exe.is_file() and key not in seen:
+                    seen.add(key)
+                    found.append(exe)
+        return found
+
+    def _locate(self) -> Tuple[Optional[Path], str, List[str]]:
+        """Locate the Blender executable.
+
+        Returns ``(path, source, tried)`` where ``tried`` lists every location
+        that was checked (for the "not found" error message).
+        """
+        tried: List[str] = []
+
+        # 1. Explicit override: env AETHER_BLENDER_EXE (and config key).
+        for source, raw in (
+            ("env:" + ENV_BLENDER_EXE, os.environ.get(ENV_BLENDER_EXE, "")),
+            ("config:blender_path", self._blender_path),
+        ):
+            value = str(raw or "").strip()
+            if not value:
+                continue
+            candidate = Path(value)
+            tried.append(f"{source} -> {value}")
+            if candidate.is_file():
+                return candidate, source, tried
+
+        # 2. Standard Blender Foundation install dirs (highest version first).
+        for exe in self._standard_install_candidates():
+            tried.append(f"standard install -> {exe}")
+            return exe, "standard_install", tried
+
+        # 3. PATH.
+        which = shutil.which("blender")
+        if which:
+            tried.append(f"PATH -> {which}")
+            return Path(which), "PATH", tried
+        tried.append("PATH -> blender (tidak ditemukan)")
+
+        return None, "", tried
+
+    # ------------------------------------------------------------------
+    # Probing
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _parse_version(output: str) -> str:
+        match = _VERSION_RE.search(output or "")
+        return match.group(1) if match else ""
+
+    @staticmethod
+    def _kill_process(process: Any) -> None:
+        """Kill a Blender process that overran the timeout (best effort)."""
+        try:
+            process.kill()
+        except Exception:  # pragma: no cover - best effort
+            pass
+        try:
+            process.wait(timeout=10)
+        except Exception:  # pragma: no cover - best effort
+            pass
+
+    def status(self) -> Dict[str, Any]:
+        """Locate Blender and probe it headless (``--background --version``)."""
+        tool = NAMESPACE + "status"
+        exe, source, tried = self._locate()
+
+        if exe is None:
+            return {
+                "status": "error",
+                "tool": tool,
+                "available": False,
+                "blender_path": "",
+                "version": "",
+                "searched": tried,
+                "reason": (
+                    "Blender tidak ditemukan. Jalur yang sudah dicoba: "
+                    + "; ".join(tried)
+                    + ". Set variabel lingkungan "
+                    f"{ENV_BLENDER_EXE}=C:\\\\Program Files\\\\Blender Foundation"
+                    "\\\\Blender 5.3\\\\blender.exe (atau isi config 'blender_path') "
+                    "lalu coba lagi."
+                ),
+            }
+
+        command = [str(exe), "--background", "--version"]
+        try:
+            completed = _run_blender_cli(command, self._timeout)
+        except subprocess.TimeoutExpired:
+            return {
+                "status": "timeout",
+                "tool": tool,
+                "available": False,
+                "blender_path": str(exe),
+                "version": "",
+                "source": source,
+                "timeout": self._timeout,
+                "reason": (
+                    f"Blender tidak menjawab dalam {self._timeout} detik "
+                    f"({exe}); proses dihentikan."
+                ),
+            }
+        except Exception as exc:  # noqa: BLE001 - never leak raw subprocess error
+            return {
+                "status": "error",
+                "tool": tool,
+                "available": False,
+                "blender_path": str(exe),
+                "version": "",
+                "source": source,
+                "reason": (
+                    f"Gagal menjalankan Blender headless ({exe}): "
+                    f"{type(exc).__name__}: {exc}. Periksa apakah file bisa "
+                    f"dijalankan, atau set {ENV_BLENDER_EXE} ke path lain."
+                ),
+            }
+
+        stdout = getattr(completed, "stdout", "") or ""
+        stderr = getattr(completed, "stderr", "") or ""
+        returncode = getattr(completed, "returncode", None)
+        version = self._parse_version(stdout + "\n" + stderr)
+
+        if returncode not in (0, None):
+            return {
+                "status": "error",
+                "tool": tool,
+                "available": False,
+                "blender_path": str(exe),
+                "version": version,
+                "source": source,
+                "exit_code": returncode,
+                "reason": (
+                    f"Blender dijalankan headless tetapi keluar dengan kode "
+                    f"{returncode} ({exe})."
+                ),
+            }
+
+        return {
+            "status": "ok",
+            "tool": tool,
+            "available": True,
+            "blender_path": str(exe),
+            "version": version or "unknown",
+            "version_raw": (stdout or stderr).strip().splitlines()[0]
+            if (stdout or stderr).strip()
+            else "",
+            "source": source,
+            "exit_code": returncode,
+        }
+
+    # ------------------------------------------------------------------
+    # Shared pattern: run a Python script inside headless Blender
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _extract_json_payload(output: str) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Pull the marked JSON block out of Blender's mixed stdout.
+
+        Returns ``(payload, message)``. ``payload`` is ``None`` when no
+        complete, parseable block was found; ``message`` then explains why.
+        """
+        text = output or ""
+        start = text.find(JSON_BEGIN)
+        if start == -1:
+            return None, (
+                "Script tidak mencetak hasil berpenanda (penanda awal "
+                f"'{JSON_BEGIN}' tidak ditemukan)."
+            )
+        end = text.find(JSON_END, start + len(JSON_BEGIN))
+        if end == -1:
+            return None, (
+                "Hasil script terpotong: penanda akhir "
+                f"'{JSON_END}' tidak ditemukan (kemungkinan Blender berhenti "
+                "sebelum script selesai)."
+            )
+        body = text[start + len(JSON_BEGIN) : end].strip()
+        if not body:
+            return None, "Blok JSON dari script kosong."
+        try:
+            payload = json.loads(body)
+        except Exception as exc:  # noqa: BLE001 - never leak raw traceback
+            return None, (
+                "JSON dari script tidak bisa dibaca: "
+                f"{type(exc).__name__}: {exc}"
+            )
+        if not isinstance(payload, dict):
+            return None, "JSON dari script bukan object."
+        return payload, ""
+
+    def _script_path(self, script: str) -> Optional[Path]:
+        """Resolve ``script`` — either a path to an existing file or Python source."""
+        candidate = Path(str(script))
+        if candidate.is_file():
+            return candidate
+        sibling = SCRIPTS_DIR / str(script)
+        if sibling.is_file():
+            return sibling
+        return None
+
+    def run_script(
+        self,
+        script: str,
+        arguments: Optional[Sequence[Any]] = None,
+        timeout: Optional[int] = None,
+        tool: str = "",
+    ) -> Dict[str, Any]:
+        """Run a Python script inside headless Blender and return its JSON.
+
+        ``script`` is either the source code itself or the name/path of a file
+        (e.g. ``"inspect_model.py"``). The source is written to a temp file and
+        Blender is started as::
+
+            blender --background --python <temp script> -- <arguments...>
+
+        The script is expected to print its result as JSON between
+        :data:`JSON_BEGIN` and :data:`JSON_END`, so it can be separated from
+        Blender's own output. Returns ``{"ok": True, "payload": {...}}`` or
+        ``{"ok": False, "status": ..., "reason": ...}`` — never a raw traceback.
+        """
+        tool = tool or (NAMESPACE + "run")
+        limit = self._timeout if timeout is None else int(timeout)
+
+        source = ""
+        resolved = self._script_path(script)
+        if resolved is not None:
+            try:
+                source = resolved.read_text(encoding="utf-8")
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "tool": tool,
+                    "reason": f"Gagal membaca script '{resolved}': {exc}",
+                }
+        else:
+            source = str(script or "")
+        if not source.strip():
+            return {
+                "ok": False,
+                "status": "error",
+                "tool": tool,
+                "reason": "Script Blender kosong / tidak ditemukan.",
+            }
+
+        exe, source_kind, tried = self._locate()
+        if exe is None:
+            return {
+                "ok": False,
+                "status": "error",
+                "tool": tool,
+                "blender_path": "",
+                "searched": tried,
+                "reason": (
+                    "Blender tidak ditemukan. Jalur yang sudah dicoba: "
+                    + "; ".join(tried)
+                    + f". Set variabel lingkungan {ENV_BLENDER_EXE} lalu coba lagi."
+                ),
+            }
+
+        temp_path = ""
+        try:
+            handle = tempfile.NamedTemporaryFile(
+                mode="w", suffix=".py", delete=False, encoding="utf-8"
+            )
+            handle.write(source)
+            handle.close()
+            temp_path = handle.name
+        except OSError as exc:
+            return {
+                "ok": False,
+                "status": "error",
+                "tool": tool,
+                "blender_path": str(exe),
+                "reason": f"Gagal menulis script sementara: {exc}",
+            }
+
+        command = [str(exe), "--background", "--python", temp_path]
+        extra = [str(arg) for arg in (arguments or [])]
+        if extra:
+            command.append("--")
+            command.extend(extra)
+
+        try:
+            completed = _run_blender_cli(command, limit)
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "status": "timeout",
+                "tool": tool,
+                "blender_path": str(exe),
+                "source": source_kind,
+                "timeout": limit,
+                "reason": (
+                    f"Script Blender tidak selesai dalam {limit} detik "
+                    f"({exe}); proses dihentikan."
+                ),
+            }
+        except Exception as exc:  # noqa: BLE001 - never leak raw subprocess error
+            return {
+                "ok": False,
+                "status": "error",
+                "tool": tool,
+                "blender_path": str(exe),
+                "source": source_kind,
+                "reason": (
+                    f"Gagal menjalankan Blender headless ({exe}): "
+                    f"{type(exc).__name__}: {exc}."
+                ),
+            }
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:  # pragma: no cover - best effort
+                    pass
+
+        stdout = getattr(completed, "stdout", "") or ""
+        stderr = getattr(completed, "stderr", "") or ""
+        returncode = getattr(completed, "returncode", None)
+        payload, parse_problem = self._extract_json_payload(stdout + "\n" + stderr)
+
+        if payload is None:
+            return {
+                "ok": False,
+                "status": "error",
+                "tool": tool,
+                "blender_path": str(exe),
+                "source": source_kind,
+                "exit_code": returncode,
+                "reason": (
+                    parse_problem
+                    + " Blender mungkin gagal memulai script atau file 3D "
+                    "bermasalah."
+                ),
+            }
+
+        if payload.get("ok") is False:
+            detail = str(payload.get("error") or "tanpa keterangan")
+            return {
+                "ok": False,
+                "status": "error",
+                "tool": tool,
+                "blender_path": str(exe),
+                "source": source_kind,
+                "exit_code": returncode,
+                "error_type": payload.get("error_type", ""),
+                "where": payload.get("where", ""),
+                "reason": f"Script Blender gagal: {payload.get('error_type') or 'Error'}: {detail}",
+            }
+
+        return {
+            "ok": True,
+            "status": "ok",
+            "tool": tool,
+            "blender_path": str(exe),
+            "source": source_kind,
+            "exit_code": returncode,
+            "payload": payload.get("report", payload),
+        }
+
+    # ------------------------------------------------------------------
+    # blender.coder.inspect
+    # ------------------------------------------------------------------
+    def inspect(self, path: str = "", **_: Any) -> Dict[str, Any]:
+        """Read a 3D file and report its contents (never modifies the file)."""
+        tool = NAMESPACE + "inspect"
+        raw = str(path or "").strip()
+        if not raw:
+            return {
+                "status": "error",
+                "tool": tool,
+                "reason": (
+                    "Path file 3D wajib diisi (mis. 'model.fbx'). Format yang "
+                    "didukung: " + ", ".join(SUPPORTED_FORMATS) + "."
+                ),
+            }
+
+        target = Path(raw)
+        if self._root is not None and not target.is_absolute():
+            target = Path(self._root) / target
+        try:
+            target = target.expanduser().resolve()
+        except OSError:  # pragma: no cover - resolve rarely fails
+            target = target.absolute()
+
+        if not target.exists():
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "reason": (
+                    f"File tidak ditemukan: {target}. Periksa path-nya lalu "
+                    "coba lagi."
+                ),
+            }
+        if not target.is_file():
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "reason": f"Path bukan file: {target}.",
+            }
+
+        ext = target.suffix.lower()
+        if ext not in SUPPORTED_FORMATS:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "format": ext,
+                "supported_formats": list(SUPPORTED_FORMATS),
+                "reason": (
+                    f"Format '{ext or '(tanpa ekstensi)'}' tidak didukung. "
+                    "Format yang didukung: " + ", ".join(SUPPORTED_FORMATS) + "."
+                ),
+            }
+
+        result = self.run_script(
+            "inspect_model.py", arguments=[str(target)], tool=tool
+        )
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "file": str(target),
+                "format": ext,
+                "reason": result.get("reason", "Gagal membaca file 3D."),
+            }
+
+        report = result.get("payload") or {}
+        report_out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "file": str(target),
+            "format": ext,
+            "readonly": True,
+        }
+        report_out.update(report)
+        report_out["file"] = str(target)
+        report_out["format"] = ext
+        return report_out
+
+    # ------------------------------------------------------------------
+    # Shared input validation for the read-only 3D tools
+    # ------------------------------------------------------------------
+    def _resolve_3d_file(self, path: str, tool: str):
+        """Resolve + validate ``path``; returns ``(target, ext, error)``."""
+        raw = str(path or "").strip()
+        if not raw:
+            return None, "", {
+                "status": "error",
+                "tool": tool,
+                "reason": (
+                    "Path file 3D wajib diisi (mis. 'model.fbx'). Format yang "
+                    "didukung: " + ", ".join(SUPPORTED_FORMATS) + "."
+                ),
+            }
+        target = Path(raw)
+        if self._root is not None and not target.is_absolute():
+            target = Path(self._root) / target
+        try:
+            target = target.expanduser().resolve()
+        except OSError:  # pragma: no cover
+            target = target.absolute()
+        if not target.exists():
+            return None, "", {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "reason": (
+                    f"File tidak ditemukan: {target}. Periksa path-nya lalu "
+                    "coba lagi."
+                ),
+            }
+        if not target.is_file():
+            return None, "", {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "reason": f"Path bukan file: {target}.",
+            }
+        ext = target.suffix.lower()
+        if ext not in SUPPORTED_FORMATS:
+            return None, ext, {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "format": ext,
+                "supported_formats": list(SUPPORTED_FORMATS),
+                "reason": (
+                    f"Format '{ext or '(tanpa ekstensi)'}' tidak didukung. "
+                    "Format yang didukung: " + ", ".join(SUPPORTED_FORMATS) + "."
+                ),
+            }
+        return target, ext, None
+
+    # ------------------------------------------------------------------
+    # blender.coder.thumbnail
+    # ------------------------------------------------------------------
+    def thumbnail(
+        self,
+        path: str = "",
+        output_dir: str = "",
+        size: Any = 512,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Render four preview PNGs; never modifies the source 3D file."""
+        tool = NAMESPACE + "thumbnail"
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+
+        try:
+            pixel_size = int(size)
+        except Exception:  # noqa: BLE001 - config aneh -> default
+            pixel_size = 512
+        if pixel_size <= 0:
+            pixel_size = 512
+
+        out_raw = str(output_dir or "").strip() or "blender_thumbnails"
+        out_path = Path(out_raw)
+        if self._root is not None and not out_path.is_absolute():
+            out_path = Path(self._root) / out_path
+        try:
+            out_path = out_path.expanduser().resolve()
+        except OSError:  # pragma: no cover
+            out_path = out_path.absolute()
+
+        result = self.run_script(
+            "thumbnail_model.py",
+            arguments=[str(target), str(out_path), str(pixel_size)],
+            tool=tool,
+        )
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "file": str(target),
+                "format": ext,
+                "output_dir": str(out_path),
+                "reason": result.get("reason", "Gagal membuat thumbnail."),
+            }
+
+        report = result.get("payload") or {}
+        report_out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "file": str(target),
+            "format": ext,
+            "output_dir": str(out_path),
+            "readonly": True,
+        }
+        report_out.update(report)
+        report_out["file"] = str(target)
+        report_out["format"] = ext
+        report_out["output_dir"] = str(out_path)
+        return report_out
+
+    # ------------------------------------------------------------------
+    # blender.coder.validate
+    # ------------------------------------------------------------------
+    def validate(self, path: str = "", **_: Any) -> Dict[str, Any]:
+        """Deeper read-only validation; issues grouped by severity."""
+        tool = NAMESPACE + "validate"
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+
+        result = self.run_script(
+            "validate_model.py", arguments=[str(target)], tool=tool
+        )
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "file": str(target),
+                "format": ext,
+                "reason": result.get("reason", "Gagal memvalidasi file 3D."),
+            }
+
+        report = result.get("payload") or {}
+        report_out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "file": str(target),
+            "format": ext,
+            "readonly": True,
+        }
+        report_out.update(report)
+        report_out["file"] = str(target)
+        report_out["format"] = ext
+        return report_out
+
+    # ------------------------------------------------------------------
+    # Shared output helpers for export / convert
+    # ------------------------------------------------------------------
+    def _resolve_output_path(self, output_path: str) -> Optional[Path]:
+        raw = str(output_path or "").strip()
+        if not raw:
+            return None
+        target = Path(raw)
+        if self._root is not None and not target.is_absolute():
+            target = Path(self._root) / target
+        try:
+            return target.expanduser().resolve()
+        except OSError:  # pragma: no cover
+            return target.absolute()
+
+    @staticmethod
+    def _truthy(value: Any, default: bool = False) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "y", "on"):
+            return True
+        if text in ("0", "false", "no", "n", "off", ""):
+            return False
+        return default
+
+    def _convert_one(
+        self,
+        path: str,
+        output_path: str,
+        overwrite: Any = False,
+        bake_anim: Any = True,
+        selected_only: Any = False,
+        tool: str = "",
+    ) -> Dict[str, Any]:
+        tool = tool or (NAMESPACE + "convert")
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+
+        out_path = self._resolve_output_path(output_path)
+        if out_path is None:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "reason": (
+                    "output_path wajib diisi. Format tujuan didukung: "
+                    + ", ".join(SUPPORTED_OUTPUT_FORMATS)
+                    + "."
+                ),
+            }
+
+        out_ext = out_path.suffix.lower()
+        if out_ext not in SUPPORTED_OUTPUT_FORMATS:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "format": out_ext,
+                "supported_formats": list(SUPPORTED_OUTPUT_FORMATS),
+                "reason": (
+                    f"Akhiran tujuan '{out_ext or '(tanpa ekstensi)'}' tidak "
+                    "didukung. Format tujuan yang didukung: "
+                    + ", ".join(SUPPORTED_OUTPUT_FORMATS)
+                    + "."
+                ),
+            }
+
+        if out_path == target:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "reason": (
+                    "output_path sama dengan file masuk; file asli tidak boleh "
+                    "ditimpa. Pilih path keluaran lain."
+                ),
+            }
+
+        overwrite_flag = self._truthy(overwrite, False)
+        if out_path.exists() and not overwrite_flag:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "reason": (
+                    f"File keluaran sudah ada: {out_path}. Set overwrite=true "
+                    "untuk menimpanya."
+                ),
+            }
+
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "reason": f"Gagal membuat folder keluaran '{out_path.parent}': {exc}",
+            }
+
+        fmt = out_ext.lstrip(".")
+        result = self.run_script(
+            "export_model.py",
+            arguments=[
+                str(target),
+                str(out_path),
+                fmt,
+                "1" if self._truthy(bake_anim, True) else "0",
+                "1" if self._truthy(selected_only, False) else "0",
+            ],
+            tool=tool,
+        )
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "file": str(target),
+                "format": ext,
+                "output_path": str(out_path),
+                "reason": result.get("reason", "Gagal mengekspor file 3D."),
+            }
+
+        report = result.get("payload") or {}
+        out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "file": str(target),
+            "format": ext,
+            "input": str(target),
+            "output_path": str(out_path),
+            "output_format": out_ext,
+        }
+        out.update(report)
+        out["file"] = str(target)
+        out["format"] = ext
+        out["input"] = str(target)
+        out["output_path"] = str(out_path)
+        out["output_format"] = out_ext
+        return out
+
+    # ------------------------------------------------------------------
+    # blender.coder.export_fbx_unity
+    # ------------------------------------------------------------------
+    def export_fbx_unity(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        bake_anim: Any = True,
+        selected_only: Any = False,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Import a 3D file and export FBX tuned for Unity (axes/scale)."""
+        tool = NAMESPACE + "export_fbx_unity"
+        out_path = self._resolve_output_path(output_path)
+        if out_path is None:
+            target, ext, error = self._resolve_3d_file(path, tool)
+            if error is not None:
+                return error
+            out_path = target.with_suffix(".fbx")
+        elif out_path.suffix.lower() != ".fbx":
+            out_path = out_path.with_suffix(".fbx")
+        return self._convert_one(
+            path,
+            str(out_path),
+            overwrite=overwrite,
+            bake_anim=bake_anim,
+            selected_only=selected_only,
+            tool=tool,
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.export_glb
+    # ------------------------------------------------------------------
+    def export_glb(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        bake_anim: Any = True,
+        selected_only: Any = False,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Import a 3D file and export binary glTF (.glb) with textures."""
+        tool = NAMESPACE + "export_glb"
+        out_path = self._resolve_output_path(output_path)
+        if out_path is None:
+            target, ext, error = self._resolve_3d_file(path, tool)
+            if error is not None:
+                return error
+            out_path = target.with_suffix(".glb")
+        elif out_path.suffix.lower() != ".glb":
+            out_path = out_path.with_suffix(".glb")
+        return self._convert_one(
+            path,
+            str(out_path),
+            overwrite=overwrite,
+            bake_anim=bake_anim,
+            selected_only=selected_only,
+            tool=tool,
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.convert
+    # ------------------------------------------------------------------
+    def convert(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        bake_anim: Any = True,
+        selected_only: Any = False,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Convert a 3D file to the format implied by ``output_path``."""
+        tool = NAMESPACE + "convert"
+        return self._convert_one(
+            path,
+            output_path,
+            overwrite=overwrite,
+            bake_anim=bake_anim,
+            selected_only=selected_only,
+            tool=tool,
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.batch_convert
+    # ------------------------------------------------------------------
+    def batch_convert(
+        self,
+        input_dir: str = "",
+        output_dir: str = "",
+        format: str = "",
+        overwrite: Any = False,
+        bake_anim: Any = True,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Convert every supported 3D file in ``input_dir`` one by one."""
+        tool = NAMESPACE + "batch_convert"
+        raw_in = str(input_dir or "").strip()
+        if not raw_in:
+            return {
+                "status": "error",
+                "tool": tool,
+                "reason": "input_dir wajib diisi.",
+            }
+        in_path = Path(raw_in)
+        if self._root is not None and not in_path.is_absolute():
+            in_path = Path(self._root) / in_path
+        try:
+            in_path = in_path.expanduser().resolve()
+        except OSError:  # pragma: no cover
+            in_path = in_path.absolute()
+        if not in_path.is_dir():
+            return {
+                "status": "error",
+                "tool": tool,
+                "input_dir": str(in_path),
+                "reason": f"Folder masuk tidak ditemukan / bukan folder: {in_path}.",
+            }
+
+        out_raw = str(output_dir or "").strip()
+        if not out_raw:
+            return {
+                "status": "error",
+                "tool": tool,
+                "input_dir": str(in_path),
+                "reason": "output_dir wajib diisi.",
+            }
+        out_dir = self._resolve_output_path(out_raw)
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return {
+                "status": "error",
+                "tool": tool,
+                "input_dir": str(in_path),
+                "output_dir": str(out_dir),
+                "reason": f"Gagal membuat folder keluaran '{out_dir}': {exc}",
+            }
+
+        fmt = "." + str(format or "").strip().lower().lstrip(".")
+        if fmt not in TARGET_FORMATS:
+            return {
+                "status": "error",
+                "tool": tool,
+                "input_dir": str(in_path),
+                "output_dir": str(out_dir),
+                "format": fmt or "(kosong)",
+                "supported_formats": list(TARGET_FORMATS),
+                "reason": (
+                    f"Format tujuan '{fmt or '(kosong)'}' tidak didukung. "
+                    "Format tujuan yang didukung: "
+                    + ", ".join(name.lstrip(".") for name in TARGET_FORMATS)
+                    + "."
+                ),
+            }
+
+        files = sorted(
+            item
+            for item in in_path.iterdir()
+            if item.is_file() and item.suffix.lower() in SUPPORTED_FORMATS
+        )
+        results: List[Dict[str, Any]] = []
+        succeeded = 0
+        failed = 0
+        for item in files:
+            dest = out_dir / (item.stem + fmt)
+            outcome = self._convert_one(
+                str(item),
+                str(dest),
+                overwrite=overwrite,
+                bake_anim=bake_anim,
+                tool=tool,
+            )
+            if outcome.get("status") == "ok":
+                succeeded += 1
+                results.append(
+                    {
+                        "input": str(item),
+                        "output": str(dest),
+                        "output_name": dest.name,
+                        "ok": True,
+                        "bytes": outcome.get("output_bytes"),
+                    }
+                )
+            else:
+                failed += 1
+                results.append(
+                    {
+                        "input": str(item),
+                        "output": str(dest),
+                        "output_name": dest.name,
+                        "ok": False,
+                        "error": outcome.get("reason", "Gagal mengonversi file."),
+                    }
+                )
+
+        return {
+            "status": "ok",
+            "tool": tool,
+            "input_dir": str(in_path),
+            "output_dir": str(out_dir),
+            "format": fmt.lstrip("."),
+            "files": results,
+            "summary": {
+                "total": len(files),
+                "succeeded": succeeded,
+                "failed": failed,
+            },
+            "succeeded": succeeded,
+            "failed": failed,
+        }
+
+    # ------------------------------------------------------------------
+    # Shared runner for the transform group
+    # (fix_transform / fix_origin / normalize_size / center_ground)
+    # ------------------------------------------------------------------
+    def _transform_one(
+        self,
+        operation: str,
+        path: str,
+        output_path: str,
+        overwrite: Any = False,
+        target_height_m: Any = None,
+        mode: Any = "",
+        rotation_deg: Any = None,
+        tool: str = "",
+    ) -> Dict[str, Any]:
+        """Run one transform operation in ``scripts/transform_model.py``.
+
+        The source file is only read: the result is exported to the format
+        implied by ``output_path`` using the same exporters as ``convert``.
+        """
+        tool = tool or (NAMESPACE + operation)
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+
+        out_path = self._resolve_output_path(output_path)
+        if out_path is None:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "reason": (
+                    "output_path wajib diisi. Format tujuan didukung: "
+                    + ", ".join(SUPPORTED_OUTPUT_FORMATS)
+                    + "."
+                ),
+            }
+
+        out_ext = out_path.suffix.lower()
+        if out_ext not in SUPPORTED_OUTPUT_FORMATS:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "format": out_ext,
+                "supported_formats": list(SUPPORTED_OUTPUT_FORMATS),
+                "reason": (
+                    f"Akhiran tujuan '{out_ext or '(tanpa ekstensi)'}' tidak "
+                    "didukung. Format tujuan yang didukung: "
+                    + ", ".join(SUPPORTED_OUTPUT_FORMATS)
+                    + "."
+                ),
+            }
+
+        if out_path == target:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "reason": (
+                    "output_path sama dengan file masuk; file asli tidak boleh "
+                    "ditimpa. Pilih path keluaran lain."
+                ),
+            }
+
+        overwrite_flag = self._truthy(overwrite, False)
+        if out_path.exists() and not overwrite_flag:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "reason": (
+                    f"File keluaran sudah ada: {out_path}. Set overwrite=true "
+                    "untuk menimpanya."
+                ),
+            }
+
+        height_target: Optional[float] = None
+        if operation == "normalize_size":
+            if target_height_m is None or (
+                isinstance(target_height_m, str) and not target_height_m.strip()
+            ):
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        "target_height_m wajib diisi untuk normalize_size dan "
+                        "harus lebih besar dari 0 (contoh: 1.75)."
+                    ),
+                }
+            try:
+                height_target = float(target_height_m)
+            except (TypeError, ValueError):
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        f"target_height_m '{target_height_m}' bukan angka yang "
+                        "valid (contoh: 1.75)."
+                    ),
+                }
+            if height_target <= 0:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        "target_height_m harus lebih besar dari 0 (contoh: 1.75)."
+                    ),
+                }
+
+        origin_mode = str(mode or "feet").strip().lower()
+        if operation == "fix_origin" and origin_mode not in ("feet", "center", "bottom"):
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "reason": (
+                    f"mode '{mode}' tidak didukung. Pilihan: feet (bawaan), "
+                    "center, bottom."
+                ),
+            }
+
+        rotation_values = ""
+        if operation == "fix_transform" and rotation_deg is not None:
+            if isinstance(rotation_deg, str):
+                raw_parts = [p.strip() for p in rotation_deg.replace(";", ",").split(",")]
+                if not rotation_deg.strip():
+                    raw_parts = []
+            else:
+                try:
+                    raw_parts = [str(p).strip() for p in rotation_deg]
+                except TypeError:
+                    raw_parts = []
+            if raw_parts:
+                if len(raw_parts) != 3:
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "rotation_deg harus berisi tiga angka derajat X Y Z "
+                            "(contoh: [0, 0, 90])."
+                        ),
+                    }
+                try:
+                    numbers = [float(p) for p in raw_parts]
+                except (TypeError, ValueError):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"rotation_deg '{rotation_deg}' berisi nilai yang "
+                            "bukan angka derajat."
+                        ),
+                    }
+                rotation_values = ",".join(str(v) for v in numbers)
+
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return {
+                "status": "error",
+                "tool": tool,
+                "file": str(target),
+                "output_path": str(out_path),
+                "reason": f"Gagal membuat folder keluaran '{out_path.parent}': {exc}",
+            }
+
+        fmt = out_ext.lstrip(".")
+        script_args = [
+            operation,
+            str(target),
+            str(out_path),
+            fmt,
+            "" if height_target is None else str(height_target),
+            origin_mode,
+            rotation_values,
+        ]
+        result = self.run_script(
+            "transform_model.py",
+            arguments=script_args,
+            tool=tool,
+        )
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "operation": operation,
+                "file": str(target),
+                "format": ext,
+                "output_path": str(out_path),
+                "reason": result.get("reason", "Gagal menjalankan operasi transform."),
+            }
+
+        report = result.get("payload") or {}
+        out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "operation": operation,
+            "file": str(target),
+            "format": ext,
+            "input": str(target),
+            "output_path": str(out_path),
+            "output_format": out_ext,
+            "source_untouched": True,
+        }
+        out.update(report)
+        out["status"] = "ok"
+        out["tool"] = tool
+        out["operation"] = operation
+        out["file"] = str(target)
+        out["format"] = ext
+        out["input"] = str(target)
+        out["output_path"] = str(out_path)
+        out["output_format"] = out_ext
+        out["source_untouched"] = True
+        return out
+
+    # ------------------------------------------------------------------
+    # blender.coder.fix_transform
+    # ------------------------------------------------------------------
+    def fix_transform(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        rotation_deg: Any = None,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Apply scale + rotation so scale becomes 1 and rotation 0.
+
+        ``rotation_deg`` (optional, three degrees X Y Z) is applied to the model
+        first, before scale and rotation are baked.
+        """
+        return self._transform_one(
+            "fix_transform",
+            path,
+            output_path,
+            overwrite=overwrite,
+            rotation_deg=rotation_deg,
+            tool=NAMESPACE + "fix_transform",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.fix_origin
+    # ------------------------------------------------------------------
+    def fix_origin(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        mode: Any = "feet",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Move each mesh origin to an anchor; geometry stays in place.
+
+        ``mode``: ``feet`` (bottom-center, default) | ``center`` (bbox center)
+        | ``bottom`` (lowest point of the model).
+        """
+        return self._transform_one(
+            "fix_origin",
+            path,
+            output_path,
+            overwrite=overwrite,
+            mode=mode,
+            tool=NAMESPACE + "fix_origin",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.normalize_size
+    # ------------------------------------------------------------------
+    def normalize_size(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        target_height_m: Any = None,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Scale uniformly so the model's Z height equals ``target_height_m``."""
+        return self._transform_one(
+            "normalize_size",
+            path,
+            output_path,
+            overwrite=overwrite,
+            target_height_m=target_height_m,
+            tool=NAMESPACE + "normalize_size",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.center_ground
+    # ------------------------------------------------------------------
+    def center_ground(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Move the model so its bottom-center sits on the world origin."""
+        return self._transform_one(
+            "center_ground",
+            path,
+            output_path,
+            overwrite=overwrite,
+            tool=NAMESPACE + "center_ground",
+        )
+
+    def shutdown(self) -> None:
+        """Nothing to shut down yet (stateless service)."""
+        return None

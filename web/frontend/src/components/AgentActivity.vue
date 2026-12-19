@@ -448,11 +448,11 @@ function describeTool(group, status) {
   const running = !failed && group.done === 0 && status === "running";
 
   let state = "ok";
-  let stateText = "completed";
+  let stateText = "";
   let stateIcon = "✓";
   if (failed) {
     state = "err";
-    stateText = "failed";
+    stateText = "";
     stateIcon = "✕";
     visual = activityVisual("failed");
   } else if (running) {
@@ -654,6 +654,11 @@ const readSummaryItems = computed(() => readSummary.value.items);
 // Warna/ikon baris "[READ SUMMARY]" memakai jenis aktivitas "read" (bukan
 // entri baru di tabel warna).
 const readVisual = activityVisual("read");
+// Collapsible: default tersembunyi, klik judul untuk buka/tutup isi ringkasan.
+const readSummaryOpen = ref(false);
+function toggleReadSummary() {
+  readSummaryOpen.value = !readSummaryOpen.value;
+}
 
 // --- Detail opsional (buka/tutup per baris, state lokal di komponen) --------
 const expanded = ref({});
@@ -845,7 +850,7 @@ watch(
         <span v-if="item.testSummary" class="act-tests" :class="{ err: item.testFailed }" :style="{ color: item.testFailed ? '#ff7b72' : '#b6e36a' }">{{ item.testSummary }}</span>
         <span v-if="item.size" class="act-size" :class="{ warn: item.sizeWarn }" :style="{ color: item.sizeWarn ? '#fb923c' : 'var(--text-dim)', fontSize: '10.5px' }" :title="item.sizeWarn ? 'Hasil tool besar (> 10K token)' : item.size">{{ item.size }}</span>
         <span v-if="item.error" class="act-error" :title="item.error">{{ item.error }}</span>
-        <span v-if="item.stateText" class="act-state" :class="item.state">{{ item.stateIcon }} {{ item.stateText }}</span>
+        <span v-if="item.stateIcon" class="act-state" :class="item.state">{{ item.stateIcon }}<template v-if="item.stateText"> {{ item.stateText }}</template></span>
         <button
           v-if="hasDetail(item)"
           type="button"
@@ -856,7 +861,6 @@ watch(
           @click="toggle(item.key)"
         >
           <span class="act-caret">{{ isOpen(item.key) ? "▾" : "▸" }}</span>
-          <span class="act-toggle-label">{{ isOpen(item.key) ? "tutup" : "detail" }}</span>
         </button>
       </div>
 
@@ -904,17 +908,27 @@ watch(
          terbesar, maks 5 file) — di BAWAH log, format sama dengan yang dicopy
          ke chat. Dihitung dari payload observation yang SUDAH ADA. -->
     <div v-if="!empty" class="act-readsum" :style="{ marginTop: '10px', fontFamily: 'var(--mono)', fontSize: '11px' }">
-      <div class="act-readsum-title" :style="{ color: readVisual.color, fontWeight: 600 }">
+      <button
+        type="button"
+        class="act-readsum-title"
+        :style="{ color: readVisual.color, fontWeight: 600 }"
+        :aria-expanded="readSummaryOpen ? 'true' : 'false'"
+        :title="readSummaryOpen ? 'Tutup read summary' : 'Baca read summary'"
+        @click="toggleReadSummary"
+      >
         <span aria-hidden="true">{{ readVisual.icon }}</span> [READ SUMMARY]
-      </div>
-      <template v-if="readSummaryItems.length">
-        <div v-for="(rs, ri) in readSummaryItems" :key="ri" class="act-readsum-item">
-          - {{ rs.path }} · dibaca {{ rs.count }}× · total {{ rs.linesRead }} baris ·
-          <template v-if="rs.fileLines > 0">isi file {{ rs.fileLines }} baris · </template>
-          tumpang tindih {{ rs.overlapLines }} baris
-        </div>
+        <span class="act-readsum-caret" aria-hidden="true">{{ readSummaryOpen ? "▴" : "▾" }}</span>
+      </button>
+      <template v-if="readSummaryOpen">
+        <template v-if="readSummaryItems.length">
+          <div v-for="(rs, ri) in readSummaryItems" :key="ri" class="act-readsum-item">
+            - {{ rs.path }} · dibaca {{ rs.count }}× · total {{ rs.linesRead }} baris ·
+            <template v-if="rs.fileLines > 0">isi file {{ rs.fileLines }} baris · </template>
+            tumpang tindih {{ rs.overlapLines }} baris
+          </div>
+        </template>
+        <div v-else class="act-readsum-empty" :style="{ color: 'var(--text-dim)' }">No read activity.</div>
       </template>
-      <div v-else class="act-readsum-empty" :style="{ color: 'var(--text-dim)' }">No read activity.</div>
     </div>
 
     <!-- Ringkasan repeated activity (khusus read_file, per path + rentang)
