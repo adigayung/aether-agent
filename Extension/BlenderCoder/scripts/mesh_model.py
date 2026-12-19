@@ -7,6 +7,7 @@ Run by ``BlenderCoderService.run_script`` as::
 
 ``op`` is one of ``cleanup_mesh``, ``decimate``, ``triangulate``,
 ``smooth_shade``, ``separate_merge``, ``remesh``, ``uv_unwrap``,
+``material_rename``, ``texture_pack``, ``texture_resize``, ``vertex_color``,
 ``lod_create``.
 
 Per-op trailing arguments:
@@ -18,6 +19,11 @@ Per-op trailing arguments:
 * separate_merge-> arg1 = mode (separate_loose|separate_material|merge_all)
 * remesh        -> arg1 = voxel_size_m (float, empty = hitung otomatis)
 * uv_unwrap     -> arg1 = method (smart|cube), arg2 = margin (float, 0.003)
+* material_rename -> arg1 = from_name, arg2 = to_name
+* texture_pack  -> (none, output must be .blend)
+* texture_resize-> arg1 = max_size (int 64..8192)
+* vertex_color  -> arg1 = mode (fill|clear), arg2 = layer_name,
+                   arg3 = color_hex ternormalisasi (#RRGGBBAA)
 * lod_create    -> <out> = output_dir, arg1 = ratios (koma), arg2 = overwrite
 
 ``fmt`` is one of ``fbx`` (Unity settings), ``glb``, ``obj``, ``blend`` and
@@ -28,7 +34,9 @@ only read, never written.
 import json
 import math
 import os
+import shutil
 import sys
+import tempfile
 
 import bmesh
 import bpy
@@ -45,6 +53,9 @@ TRIANGULATE_OPS = ("triangulate",)
 SMOOTH_MODES = ("auto", "smooth", "flat")
 SEPARATE_MODES = ("separate_loose", "separate_material", "merge_all")
 UV_METHODS = ("smart", "cube")
+VERTEX_COLOR_MODES = ("fill", "clear")
+TEXTURE_RESIZE_MIN = 64
+TEXTURE_RESIZE_MAX = 8192
 
 
 def emit(payload):
@@ -823,6 +834,817 @@ def op_lod_create(in_path, in_ext, out_dir, fmt, ratios, overwrite):
     }
 
 
+def _material_images():
+    """Images referenced by material node trees (order stable, deduped)."""
+    images = []
+    seen = set()
+    for mat in bpy.data.materials:
+        tree = getattr(mat, "node_tree", None)
+        if tree is None:
+            continue
+        for node in tree.nodes:
+            image = getattr(node, "image", None)
+            if image is None:
+                continue
+            if image.name in seen:
+                continue
+            seen.add(image.name)
+            images.append(image)
+    return images
+
+
+def _image_disk_path(image):
+    """Absolute path an image would be loaded from, or '' when not a file."""
+    raw = (image.filepath or "").strip()
+    if not raw:
+        return ""
+    try:
+        return os.path.normpath(bpy.path.abspath(raw))
+    except Exception:  # noqa: BLE001 - weird library paths are reported later
+        return ""
+
+
+def _image_size(image):
+    try:
+        width, height = int(image.size[0]), int(image.size[1])
+    except Exception:  # noqa: BLE001
+        return (0, 0)
+    return (width, height)
+
+
+def op_material_rename(params):
+    """Rename exactly-matching materials; fail before touching anything."""
+    from_name = str(params.get("from_name") or "")
+    to_name = str(params.get("to_name") or "")
+    if not from_name.strip():
+        raise ValueError("from_name tidak boleh kosong.")
+    if not to_name.strip():
+        raise ValueError("to_name tidak boleh kosong.")
+    if from_name == to_name:
+        raise ValueError(
+            "from_name dan to_name sama ('%s'); tidak ada yang bisa diganti."
+            % from_name
+        )
+
+    matches = [m for m in bpy.data.materials if m.name == from_name]
+    if not matches:
+        available = sorted(m.name for m in bpy.data.materials)
+        raise ValueError(
+            "Material bernama '%s' tidak ditemukan. Material yang ada: %s"
+            % (from_name, ", ".join(available) or "(tidak ada)")
+        )
+    clash = [m for m in bpy.data.materials if m.name == to_name]
+    if clash:
+        raise ValueError(
+            "Nama material '%s' sudah dipakai material lain; tidak ada yang "
+            "diubah." % to_name
+        )
+
+    renamed = 0
+    for mat in matches:
+        mat.name = to_name
+        renamed += 1
+
+    return {
+        "renamed_count": renamed,
+        "from_name": from_name,
+        "to_name": to_name,
+        "material_names": sorted(m.name for m in bpy.data.materials),
+    }
+
+
+def op_texture_pack(params):
+    """Pack every external image used by a material into the .blend."""
+    packed = []
+    already = []
+    missing = []
+    names = []
+    warnings = []
+
+    for image in _material_images():
+        names.append(image.name)
+        if image.packed_file is not None:
+            already.append(image.name)
+            continue
+        disk = _image_disk_path(image)
+        if not disk:
+            if image.source == "GENERATED":
+                missing.append(image.name)
+                warnings.append(
+                    "Image '%s' tidak punya file di disk dan tidak packed; "
+                    "dilaporkan sebagai texture hilang." % image.name
+                )
+            else:
+                missing.append(image.name)
+                warnings.append(
+                    "Image '%s' tidak punya path file; dilaporkan sebagai "
+                    "texture hilang." % image.name
+                )
+            continue
+        if not os.path.isfile(disk):
+            missing.append(image.name)
+            warnings.append(
+                "Texture hilang untuk image '%s': file tidak ada di %s."
+                % (image.name, disk)
+            )
+            continue
+        try:
+            image.pack()
+        except Exception as exc:  # noqa: BLE001 - report, never fake success
+            missing.append(image.name)
+            warnings.append(
+                "Gagal pack image '%s': %s" % (image.name, exc)
+            )
+            continue
+        if image.packed_file is None:
+            missing.append(image.name)
+            warnings.append(
+                "Image '%s' masih belum packed setelah pack() dipanggil."
+                % image.name
+            )
+            continue
+        packed.append(image.name)
+
+    return {
+        "packed_count": len(packed),
+        "already_packed_count": len(already),
+        "missing_textures": missing,
+        "packed_textures": packed,
+        "already_packed_textures": already,
+        "texture_names": names,
+        "warnings": warnings,
+    }
+
+
+def _pack_resized_image(image, rgba_bytes_path):
+    """Embed resized pixels into the image without touching the source file."""
+    with open(rgba_bytes_path, "rb") as handle:
+        data = handle.read()
+    image.pack(data=data, data_len=len(data))
+
+
+def op_texture_resize(params):
+    """Downscale textures whose longest side exceeds max_size, embedded."""
+    max_size = params.get("max_size")
+    if not isinstance(max_size, int) or max_size < TEXTURE_RESIZE_MIN or max_size > TEXTURE_RESIZE_MAX:
+        raise ValueError(
+            "max_size harus bilangan bulat %s sampai %s."
+            % (TEXTURE_RESIZE_MIN, TEXTURE_RESIZE_MAX)
+        )
+
+    resized = []
+    skipped = []
+    missing = []
+    warnings = []
+
+    for image in _material_images():
+        width, height = _image_size(image)
+        if width <= 0 or height <= 0:
+            skipped.append(
+                {
+                    "name": image.name,
+                    "width": width,
+                    "height": height,
+                    "reason": "ukuran texture tidak diketahui (gagal dibaca).",
+                }
+            )
+            continue
+        longest = max(width, height)
+        if longest <= max_size:
+            skipped.append(
+                {
+                    "name": image.name,
+                    "width": width,
+                    "height": height,
+                    "reason": "sisi terpanjang %s <= max_size %s."
+                    % (longest, max_size),
+                }
+            )
+            continue
+
+        was_packed = image.packed_file is not None
+        orig_filepath = image.filepath
+        if not was_packed:
+            disk = _image_disk_path(image)
+            if not disk or not os.path.isfile(disk):
+                missing.append(image.name)
+                skipped.append(
+                    {
+                        "name": image.name,
+                        "width": width,
+                        "height": height,
+                        "reason": "file texture hilang di disk: %s"
+                        % (disk or "(tanpa path)"),
+                    }
+                )
+                warnings.append(
+                    "Texture '%s' dilewati karena file aslinya hilang (%s)."
+                    % (image.name, disk or "tanpa path")
+                )
+                continue
+
+        scale = float(max_size) / float(longest)
+        new_w = max(1, int(round(width * scale)))
+        new_h = max(1, int(round(height * scale)))
+
+        tmp_dir = tempfile.mkdtemp(prefix="bc_tex_")
+        try:
+            try:
+                image.scale(new_w, new_h)
+            except Exception as exc:  # noqa: BLE001
+                skipped.append(
+                    {
+                        "name": image.name,
+                        "width": width,
+                        "height": height,
+                        "reason": "gagal scale di memori: %s" % exc,
+                    }
+                )
+                warnings.append(
+                    "Gagal scale image '%s': %s" % (image.name, exc)
+                )
+                continue
+
+            ext = ".png"
+            fmt = (image.file_format or "PNG").upper()
+            if fmt in ("JPEG", "JPG"):
+                ext = ".jpg"
+            elif fmt == "TARGA":
+                ext = ".tga"
+            elif fmt == "TIFF":
+                ext = ".tif"
+            elif fmt == "BMP":
+                ext = ".bmp"
+            elif fmt == "WEBP":
+                ext = ".webp"
+            tmp_file = os.path.join(tmp_dir, "resized" + ext)
+            try:
+                image.save(filepath=tmp_file, quality=100)
+            except TypeError:
+                image.filepath_raw = tmp_file
+                image.save()
+            except Exception as exc:  # noqa: BLE001
+                image.filepath = orig_filepath
+                skipped.append(
+                    {
+                        "name": image.name,
+                        "width": width,
+                        "height": height,
+                        "reason": "gagal menulis texture sementara: %s" % exc,
+                    }
+                )
+                warnings.append(
+                    "Gagal menyimpan texture sementara untuk '%s': %s"
+                    % (image.name, exc)
+                )
+                continue
+
+            if not os.path.isfile(tmp_file):
+                image.filepath = orig_filepath
+                skipped.append(
+                    {
+                        "name": image.name,
+                        "width": width,
+                        "height": height,
+                        "reason": "file texture sementara tidak terbentuk.",
+                    }
+                )
+                warnings.append(
+                    "File texture sementara untuk '%s' tidak terbentuk."
+                    % image.name
+                )
+                continue
+
+            # Make sure the disk reference is untouched BEFORE packing:
+            # assigning filepath after pack() would reload the original file
+            # and discard the resized pixels.
+            if image.filepath != orig_filepath:
+                image.filepath = orig_filepath
+
+            try:
+                _pack_resized_image(image, tmp_file)
+            except Exception as exc:  # noqa: BLE001
+                skipped.append(
+                    {
+                        "name": image.name,
+                        "width": width,
+                        "height": height,
+                        "reason": "gagal pack hasil resize: %s" % exc,
+                    }
+                )
+                warnings.append(
+                    "Gagal pack hasil resize '%s': %s" % (image.name, exc)
+                )
+                continue
+
+            # Path already points at the original file; packed pixels win.
+            resized.append(
+                {
+                    "name": image.name,
+                    "old_width": width,
+                    "old_height": height,
+                    "new_width": new_w,
+                    "new_height": new_h,
+                    "was_packed": was_packed,
+                }
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return {
+        "max_size": max_size,
+        "resized_count": len(resized),
+        "skipped_count": len(skipped),
+        "resized": resized,
+        "skipped": skipped,
+        "missing_textures": missing,
+        "textures": resized + [
+            {
+                "name": item["name"],
+                "old_width": item["width"],
+                "old_height": item["height"],
+                "new_width": item["width"],
+                "new_height": item["height"],
+                "status": "skipped",
+            }
+            for item in skipped
+        ],
+        "warnings": warnings,
+    }
+
+
+def _hex_to_rgba(color_hex):
+    text = str(color_hex or "").strip().lstrip("#")
+    if len(text) == 6:
+        text += "FF"
+    if len(text) != 8:
+        raise ValueError(
+            "color_hex harus '#RRGGBB' atau '#RRGGBBAA' (contoh '#FF8800')."
+        )
+    try:
+        values = [int(text[i : i + 2], 16) for i in range(0, 8, 2)]
+    except ValueError:
+        raise ValueError(
+            "color_hex '%s' bukan hex yang valid (contoh '#FF8800')." % color_hex
+        )
+    return tuple(v / 255.0 for v in values)
+
+
+def op_vertex_color(params):
+    """Fill or clear a color attribute on every mesh (geometry untouched)."""
+    mode = str(params.get("mode") or "").strip().lower()
+    if mode not in VERTEX_COLOR_MODES:
+        raise ValueError(
+            "mode vertex_color '%s' tidak didukung. Pilihan: fill, clear."
+            % params.get("mode")
+        )
+    layer_name = str(params.get("layer_name") or "Color").strip() or "Color"
+
+    rgba = None
+    hex_normalized = ""
+    if mode == "fill":
+        raw_hex = str(params.get("color_hex") or "").strip()
+        if not raw_hex:
+            raise ValueError(
+                "color_hex wajib diisi saat mode fill (contoh '#FF8800')."
+            )
+        rgba = _hex_to_rgba(raw_hex)
+        digits = raw_hex.lstrip("#").upper()
+        if len(digits) == 6:
+            digits += "FF"
+        hex_normalized = "#" + digits
+
+    meshes = _mesh_objects()
+    changed = 0
+    changed_meshes = []
+    warnings = []
+
+    for obj in meshes:
+        mesh = obj.data
+        if mode == "fill":
+            if len(mesh.loops) == 0:
+                warnings.append(
+                    "Mesh '%s' tidak punya loop; color attribute tidak dibuat."
+                    % obj.name
+                )
+                continue
+            existing = mesh.color_attributes.get(layer_name)
+            if existing is not None:
+                mesh.color_attributes.remove(existing)
+            attr = mesh.color_attributes.new(
+                name=layer_name, type="BYTE_COLOR", domain="CORNER"
+            )
+            count = len(mesh.loops)
+            try:
+                attr.data.foreach_set("color", list(rgba) * count)
+            except Exception:  # noqa: BLE001 - fallback to per-item assign
+                for index in range(count):
+                    attr.data[index].color = rgba
+            try:
+                mesh.color_attributes.active_color = attr
+                mesh.color_attributes.render_color_index = (
+                    list(mesh.color_attributes).index(attr)
+                )
+            except Exception:  # noqa: BLE001 - active hint is best effort
+                pass
+            mesh.update()
+            changed += 1
+            changed_meshes.append(obj.name)
+        else:
+            existing = mesh.color_attributes.get(layer_name)
+            if existing is None:
+                continue
+            mesh.color_attributes.remove(existing)
+            mesh.update()
+            changed += 1
+            changed_meshes.append(obj.name)
+
+    detail = {
+        "mode": mode,
+        "layer_name": layer_name,
+        "mesh_count": len(meshes),
+        "changed_mesh_count": changed,
+        "changed_meshes": changed_meshes,
+        "warnings": warnings,
+    }
+    if mode == "fill":
+        detail["color_hex"] = hex_normalized
+    return detail
+
+
+# --------------------------------------------------------------------------- #
+# Armature / vertex weight group (Task 7)
+# --------------------------------------------------------------------------- #
+def _armature_objects():
+    return [obj for obj in bpy.context.scene.objects if obj.type == "ARMATURE"]
+
+
+def _deform_bone_names(armatures=None):
+    names = set()
+    for arm_obj in armatures if armatures is not None else _armature_objects():
+        for bone in arm_obj.data.bones:
+            if bone.use_deform:
+                names.add(bone.name)
+    return names
+
+
+def _vertex_weight_snapshot(obj):
+    """Per-vertex list of (group_index, weight) as currently stored."""
+    snapshot = []
+    for vertex in obj.data.vertices:
+        snapshot.append([(g.group, float(g.weight)) for g in vertex.groups])
+    return snapshot
+
+
+def _nonzero(entries):
+    return [(gi, w) for gi, w in entries if w > 0.0]
+
+
+def _round4(value):
+    return round(float(value), 4)
+
+
+def op_armature_inspect(params):
+    """Read-only report of armatures, bones, vertex groups and weights."""
+    armatures = _armature_objects()
+    armature_reports = []
+    all_bone_names = []
+    deform_names = set()
+    for arm_obj in armatures:
+        bones = []
+        for bone in arm_obj.data.bones:
+            entry = {
+                "name": bone.name,
+                "parent": bone.parent.name if bone.parent is not None else None,
+                "use_deform": bool(bone.use_deform),
+                "head": [_round4(v) for v in bone.head_local],
+                "tail": [_round4(v) for v in bone.tail_local],
+                "length": _round4(bone.length),
+            }
+            bones.append(entry)
+            all_bone_names.append(bone.name)
+            if bone.use_deform:
+                deform_names.add(bone.name)
+        armature_reports.append(
+            {
+                "name": arm_obj.name,
+                "bone_count": len(bones),
+                "bones": bones,
+            }
+        )
+
+    meshes = _mesh_objects()
+    mesh_reports = []
+    unweighted_by_mesh = {}
+    max_influences_by_mesh = {}
+    all_group_names = set()
+    groups_without_bone = set()
+    for obj in meshes:
+        group_names = [g.name for g in obj.vertex_groups]
+        all_group_names.update(group_names)
+        arm_mods = [
+            mod.object.name
+            for mod in obj.modifiers
+            if mod.type == "ARMATURE" and mod.object is not None
+        ]
+        snapshot = _vertex_weight_snapshot(obj)
+        unweighted = 0
+        max_influences = 0
+        for entries in snapshot:
+            weights = _nonzero(entries)
+            if not weights:
+                unweighted += 1
+            max_influences = max(max_influences, len(weights))
+        mesh_reports.append(
+            {
+                "name": obj.name,
+                "vertex_group_count": len(group_names),
+                "vertex_group_names": group_names,
+                "modifier_armature_names": arm_mods,
+                "unweighted_vertex_count": unweighted,
+                "max_influences": max_influences,
+            }
+        )
+        unweighted_by_mesh[obj.name] = unweighted
+        max_influences_by_mesh[obj.name] = max_influences
+        for group_name in group_names:
+            if group_name not in deform_names:
+                groups_without_bone.add(group_name)
+
+    return {
+        "armature_count": len(armatures),
+        "armature_names": [item["name"] for item in armature_reports],
+        "bone_count": sum(item["bone_count"] for item in armature_reports),
+        "armatures": armature_reports,
+        "bones": [bone for item in armature_reports for bone in item["bones"]],
+        "mesh_count": len(mesh_reports),
+        "meshes": mesh_reports,
+        "unweighted_vertex_count_by_mesh": unweighted_by_mesh,
+        "max_influences_by_mesh": max_influences_by_mesh,
+        "bones_without_vertex_group": sorted(deform_names - all_group_names),
+        "vertex_groups_without_bone": sorted(groups_without_bone),
+        "warnings": [],
+    }
+
+
+def op_bone_rename(params):
+    """Rename an exactly-matching bone and its matching vertex groups."""
+    from_name = str(params.get("from_name") or "").strip()
+    to_name = str(params.get("to_name") or "").strip()
+    if not from_name:
+        raise ValueError("from_name tidak boleh kosong.")
+    if not to_name:
+        raise ValueError("to_name tidak boleh kosong.")
+    if from_name == to_name:
+        raise ValueError(
+            "from_name dan to_name sama ('%s'); tidak ada yang bisa diganti."
+            % from_name
+        )
+
+    armatures = _armature_objects()
+    matches = []  # (armature_obj, bone)
+    for arm_obj in armatures:
+        for bone in arm_obj.data.bones:
+            if bone.name == from_name:
+                matches.append((arm_obj, bone))
+    if not matches:
+        available = sorted(
+            bone.name for arm_obj in armatures for bone in arm_obj.data.bones
+        )
+        raise ValueError(
+            "Bone bernama '%s' tidak ditemukan. Bone yang ada: %s"
+            % (from_name, ", ".join(available) or "(tidak ada)")
+        )
+
+    # Conflict with an existing bone: fail before changing anything.
+    for arm_obj, _bone in matches:
+        for other in arm_obj.data.bones:
+            if other.name == to_name:
+                raise ValueError(
+                    "Nama bone '%s' sudah dipakai bone lain di armature '%s'; "
+                    "tidak ada yang diubah." % (to_name, arm_obj.name)
+                )
+
+    meshes = _mesh_objects()
+    # Conflict with an existing destination vertex group: fail first.
+    for obj in meshes:
+        group_names = {g.name for g in obj.vertex_groups}
+        if to_name in group_names:
+            raise ValueError(
+                "Vertex group '%s' sudah ada di mesh '%s', sehingga rename "
+                "'%s' -> '%s' akan menimpa weight-nya; tidak ada yang diubah."
+                % (to_name, obj.name, from_name, to_name)
+            )
+
+    # Remember the matching groups BEFORE renaming: Blender itself may
+    # auto-sync a vertex group name when the bone is renamed.
+    matched_groups = []
+    for obj in meshes:
+        for group in obj.vertex_groups:
+            if group.name == from_name:
+                matched_groups.append(group)
+
+    renamed_bones = 0
+    for _arm_obj, bone in matches:
+        bone.name = to_name
+        renamed_bones += 1
+
+    renamed_groups = 0
+    for group in matched_groups:
+        if group.name != to_name:
+            try:
+                group.name = to_name
+            except Exception:  # noqa: BLE001 - invalid rename skipped
+                continue
+        if group.name == to_name:
+            renamed_groups += 1
+
+    bone_names = sorted(
+        bone.name for arm_obj in armatures for bone in arm_obj.data.bones
+    )
+    return {
+        "renamed_bone_count": renamed_bones,
+        "renamed_vertex_group_count": renamed_groups,
+        "from_name": from_name,
+        "to_name": to_name,
+        "bone_names": bone_names,
+    }
+
+
+def _apply_weight_changes(obj, snapshot, plans):
+    """Write planned per-vertex weights back to ``obj``.
+
+    ``plans`` is a list of (vertex_index, remove_group_indices, add_list)
+    where add_list holds (group_index, weight) pairs applied with REPLACE.
+    """
+    remove_map = {}
+    add_map = {}
+    for vidx, remove_groups, add_list in plans:
+        for gi in remove_groups:
+            remove_map.setdefault(gi, []).append(vidx)
+        for gi, weight in add_list:
+            add_map.setdefault(gi, []).append((vidx, weight))
+
+    groups = obj.vertex_groups
+    for gi, indices in remove_map.items():
+        if 0 <= gi < len(groups):
+            groups[gi].remove(indices)
+    for gi, pairs in add_map.items():
+        if not (0 <= gi < len(groups)):
+            continue
+        for vidx, weight in pairs:
+            groups[gi].add([vidx], weight, "REPLACE")
+    obj.data.update()
+
+
+def op_weight_normalize(params):
+    """Normalize every vertex's vertex-group weights to total 1."""
+    changed_vertices = 0
+    zero_weight_vertices = 0
+    max_before = 0.0
+    max_after = 0.0
+    mesh_count = 0
+    for obj in _mesh_objects():
+        mesh_count += 1
+        snapshot = _vertex_weight_snapshot(obj)
+        plans = []
+        for vidx, entries in enumerate(snapshot):
+            weights = _nonzero(entries)
+            zero_groups = [gi for gi, w in entries if w <= 0.0]
+            total = sum(w for _gi, w in weights)
+            if total > max_before:
+                max_before = total
+            if not weights:
+                # No weight at all: total stays 0 (counted, never invented).
+                zero_weight_vertices += 1
+                if zero_groups:
+                    plans.append((vidx, zero_groups, []))
+                    changed_vertices += 1
+                continue
+            normalized = [(gi, w / total) for gi, w in weights]
+            # Total after normalization is the sum of the weights actually
+            # written, measured per vertex (never a hardcoded constant).
+            after_total = sum(w for _gi, w in normalized)
+            if after_total > max_after:
+                max_after = after_total
+            changed = abs(total - 1.0) > 1e-6 or bool(zero_groups)
+            if changed:
+                changed_vertices += 1
+                plans.append((vidx, zero_groups, normalized))
+        if plans:
+            _apply_weight_changes(obj, snapshot, plans)
+    return {
+        "mesh_count": mesh_count,
+        "changed_vertex_count": changed_vertices,
+        "zero_weight_vertex_count": zero_weight_vertices,
+        "max_total_weight_before": _round4(max_before),
+        "max_total_weight_after": _round4(max_after),
+    }
+
+
+def op_weight_limit(params):
+    """Keep only the N largest weights per vertex, then renormalize to 1."""
+    max_influences = int(params["max_influences"])
+    changed_vertices = 0
+    removed_influences = 0
+    zero_weight_vertices = 0
+    max_before = 0
+    max_after = 0
+    mesh_count = 0
+    for obj in _mesh_objects():
+        mesh_count += 1
+        snapshot = _vertex_weight_snapshot(obj)
+        plans = []
+        for vidx, entries in enumerate(snapshot):
+            weights = _nonzero(entries)
+            zero_groups = [gi for gi, w in entries if w <= 0.0]
+            if len(weights) > max_before:
+                max_before = len(weights)
+            if not weights:
+                zero_weight_vertices += 1
+                if zero_groups:
+                    plans.append((vidx, zero_groups, []))
+                    changed_vertices += 1
+                continue
+            ordered = sorted(weights, key=lambda item: (-item[1], item[0]))
+            kept = ordered[:max_influences]
+            dropped = ordered[max_influences:]
+            dropped_groups = [gi for gi, _w in dropped]
+            removed_influences += len(dropped)
+            total = sum(w for _gi, w in kept)
+            normalized = [(gi, w / total) for gi, w in kept]
+            if len(normalized) > max_after:
+                max_after = len(normalized)
+            original_total = sum(w for _gi, w in weights)
+            changed = (
+                bool(dropped)
+                or bool(zero_groups)
+                or abs(original_total - 1.0) > 1e-6
+            )
+            if changed:
+                changed_vertices += 1
+                plans.append(
+                    (vidx, zero_groups + dropped_groups, normalized)
+                )
+        if plans:
+            _apply_weight_changes(obj, snapshot, plans)
+    return {
+        "max_influences": max_influences,
+        "mesh_count": mesh_count,
+        "changed_vertex_count": changed_vertices,
+        "removed_influence_count": removed_influences,
+        "zero_weight_vertex_count": zero_weight_vertices,
+        "max_influences_before": max_before,
+        "max_influences_after": max_after,
+    }
+
+
+def op_vertex_group_cleanup(params):
+    """Remove empty vertex groups and (optionally) groups without a bone."""
+    remove_empty = bool(params.get("remove_empty", True))
+    remove_without_bone = bool(params.get("remove_without_bone", False))
+    armatures = _armature_objects()
+    if remove_without_bone and not armatures:
+        raise ValueError(
+            "remove_without_bone=true tetapi file ini tidak punya armature; "
+            "tidak ada grup yang dihapus supaya grup non-rigging tidak "
+            "hilang membabi buta."
+        )
+    deform_names = _deform_bone_names(armatures) if armatures else set()
+
+    removed_names = []
+    remaining_by_mesh = {}
+    for obj in _mesh_objects():
+        snapshot = _vertex_weight_snapshot(obj)
+        used_groups = set()
+        for entries in snapshot:
+            for gi, weight in entries:
+                if weight > 0.0:
+                    used_groups.add(gi)
+        removals = []
+        for group in obj.vertex_groups:
+            drop = False
+            if remove_empty and group.index not in used_groups:
+                drop = True
+            if remove_without_bone and group.name not in deform_names:
+                drop = True
+            if drop:
+                removals.append(group)
+        for group in reversed(removals):
+            removed_names.append(group.name)
+            obj.vertex_groups.remove(group)
+        remaining_by_mesh[obj.name] = [g.name for g in obj.vertex_groups]
+
+    return {
+        "removed_group_count": len(removed_names),
+        "removed_group_names": sorted(set(removed_names)),
+        "remaining_group_names": remaining_by_mesh,
+        "remove_empty": remove_empty,
+        "remove_without_bone": remove_without_bone,
+        "armature_count": len(armatures),
+    }
+
+
 OPERATIONS = {
     "cleanup_mesh": op_cleanup_mesh,
     "decimate": op_decimate,
@@ -831,10 +1653,32 @@ OPERATIONS = {
     "separate_merge": op_separate_merge,
     "remesh": op_remesh,
     "uv_unwrap": op_uv_unwrap,
+    "material_rename": op_material_rename,
+    "texture_pack": op_texture_pack,
+    "texture_resize": op_texture_resize,
+    "vertex_color": op_vertex_color,
+    "bone_rename": op_bone_rename,
+    "weight_normalize": op_weight_normalize,
+    "weight_limit": op_weight_limit,
+    "vertex_group_cleanup": op_vertex_group_cleanup,
 }
 
 # Ops with their own multi-file flow (handled directly in main()).
 MULTI_FILE_OPS = ("lod_create",)
+
+
+def _parse_optional_bool(raw, default):
+    """'1'/'true'/'yes' -> True, '0'/'false'/'no' -> False, '' -> default."""
+    if raw is None:
+        return default
+    text = str(raw).strip().lower()
+    if not text:
+        return default
+    if text in ("1", "true", "yes", "y", "on"):
+        return True
+    if text in ("0", "false", "no", "n", "off"):
+        return False
+    return default
 
 
 def _parse_optional_float(raw):
@@ -958,6 +1802,101 @@ def main():
                 % (raw1, ", ".join(SEPARATE_MODES))
             )
         params["mode"] = mode
+    elif op == "material_rename":
+        from_name = (raw1 or "").strip()
+        to_name = (raw2 or "").strip()
+        if not from_name:
+            raise ValueError("from_name tidak boleh kosong.")
+        if not to_name:
+            raise ValueError("to_name tidak boleh kosong.")
+        if from_name == to_name:
+            raise ValueError(
+                "from_name dan to_name sama ('%s'); tidak ada yang bisa "
+                "diganti." % from_name
+            )
+        params["from_name"] = from_name
+        params["to_name"] = to_name
+    elif op == "texture_pack":
+        if fmt != "blend":
+            raise ValueError(
+                "texture_pack hanya menerima output .blend, karena texture "
+                "yang dipack disimpan di dalam file blend (diminta: '%s')." % fmt
+            )
+    elif op == "texture_resize":
+        if fmt != "blend":
+            raise ValueError(
+                "texture_resize hanya menerima output .blend: hasil resize "
+                "dipack ke file blend agar file texture asli tidak tersentuh "
+                "(diminta: '%s')." % fmt
+            )
+        text = str(raw1 or "").strip()
+        if not text:
+            raise ValueError(
+                "max_size wajib diisi; bilangan bulat %s sampai %s."
+                % (TEXTURE_RESIZE_MIN, TEXTURE_RESIZE_MAX)
+            )
+        try:
+            max_size = int(text)
+        except ValueError:
+            raise ValueError(
+                "max_size '%s' bukan bilangan bulat (contoh: 1024)." % raw1
+            )
+        if max_size < TEXTURE_RESIZE_MIN or max_size > TEXTURE_RESIZE_MAX:
+            raise ValueError(
+                "max_size harus bilangan bulat %s sampai %s (diminta: %s)."
+                % (TEXTURE_RESIZE_MIN, TEXTURE_RESIZE_MAX, max_size)
+            )
+        params["max_size"] = max_size
+    elif op == "vertex_color":
+        vc_mode = (raw1 or "").strip().lower()
+        if vc_mode not in VERTEX_COLOR_MODES:
+            raise ValueError(
+                "mode vertex_color '%s' tidak didukung. Didukung: %s"
+                % (raw1, ", ".join(VERTEX_COLOR_MODES))
+            )
+        params["mode"] = vc_mode
+        params["layer_name"] = (raw2 or "").strip() or "Color"
+        if vc_mode == "fill":
+            params["color_hex"] = (raw3 or "").strip()
+            if not params["color_hex"]:
+                raise ValueError(
+                    "color_hex wajib diisi saat mode fill (contoh '#FF8800')."
+                )
+    elif op == "bone_rename":
+        from_name = (raw1 or "").strip()
+        to_name = (raw2 or "").strip()
+        if not from_name:
+            raise ValueError("from_name tidak boleh kosong.")
+        if not to_name:
+            raise ValueError("to_name tidak boleh kosong.")
+        if from_name == to_name:
+            raise ValueError(
+                "from_name dan to_name sama ('%s'); tidak ada yang bisa "
+                "diganti." % from_name
+            )
+        params["from_name"] = from_name
+        params["to_name"] = to_name
+    elif op == "weight_limit":
+        text = str(raw1 or "").strip()
+        if not text:
+            raise ValueError(
+                "max_influences wajib diisi; bilangan bulat 1 sampai 8."
+            )
+        try:
+            max_influences = int(text)
+        except ValueError:
+            raise ValueError(
+                "max_influences '%s' bukan bilangan bulat (contoh: 4)." % raw1
+            )
+        if max_influences < 1 or max_influences > 8:
+            raise ValueError(
+                "max_influences harus bilangan bulat 1 sampai 8 (diminta: %s)."
+                % max_influences
+            )
+        params["max_influences"] = max_influences
+    elif op == "vertex_group_cleanup":
+        params["remove_empty"] = _parse_optional_bool(raw1, True)
+        params["remove_without_bone"] = _parse_optional_bool(raw2, False)
 
     if op == "lod_create":
         # arg2 is the output DIRECTORY; each LOD gets its own file.

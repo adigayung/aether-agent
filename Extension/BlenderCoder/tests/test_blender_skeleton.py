@@ -170,6 +170,8 @@ def test_enable_registers_single_namespaced_tool():
     # + transform group (fix_transform, fix_origin, normalize_size, center_ground)
     # + mesh group (cleanup_mesh, decimate, triangulate, smooth_shade, separate_merge)
     # + remesh / lod_create / uv_unwrap
+    # + material/texture group (material_rename, texture_pack, texture_resize,
+    #   vertex_color)
     assert set(ctx.tools.registered) == {
         TOOL_NAME,
         "blender.coder.inspect",
@@ -191,6 +193,15 @@ def test_enable_registers_single_namespaced_tool():
         "blender.coder.remesh",
         "blender.coder.lod_create",
         "blender.coder.uv_unwrap",
+        "blender.coder.material_rename",
+        "blender.coder.texture_pack",
+        "blender.coder.texture_resize",
+        "blender.coder.vertex_color",
+        "blender.coder.armature_inspect",
+        "blender.coder.bone_rename",
+        "blender.coder.weight_normalize",
+        "blender.coder.weight_limit",
+        "blender.coder.vertex_group_cleanup",
     }
     tool = ctx.tools.registered[TOOL_NAME]
     assert tool.name.startswith("blender.coder.")

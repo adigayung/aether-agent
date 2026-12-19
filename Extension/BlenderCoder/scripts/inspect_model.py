@@ -290,11 +290,122 @@ def build_report(path, ext):
     }
 
 
+def _round4(value):
+    return round(float(value), 4)
+
+
+def _armature_objects():
+    return [obj for obj in bpy.context.scene.objects if obj.type == "ARMATURE"]
+
+
+def _mesh_objects():
+    shapes = set()
+    for obj in bpy.context.scene.objects:
+        if obj.type != "ARMATURE":
+            continue
+        for pbone in obj.pose.bones:
+            if pbone.custom_shape is not None:
+                shapes.add(pbone.custom_shape.name)
+    return [
+        obj
+        for obj in bpy.context.scene.objects
+        if obj.type == "MESH" and obj.name not in shapes
+    ]
+
+
+def build_armature_report(path, ext):
+    """Read-only report of armatures, bones, vertex groups and weights."""
+    armatures = _armature_objects()
+    armature_reports = []
+    deform_names = set()
+    for arm_obj in armatures:
+        bones = []
+        for bone in arm_obj.data.bones:
+            parent = bone.parent.name if bone.parent is not None else None
+            bones.append(
+                {
+                    "name": bone.name,
+                    "parent": parent,
+                    "use_deform": bool(bone.use_deform),
+                    "head": _round4_list(bone.head_local),
+                    "tail": _round4_list(bone.tail_local),
+                    "length": round(float(bone.length), 4),
+                }
+            )
+            if bone.use_deform:
+                deform_names.add(bone.name)
+        armature_reports.append(
+            {"name": arm_obj.name, "bone_count": len(bones), "bones": bones}
+        )
+
+    meshes = _mesh_objects()
+    mesh_reports = []
+    all_group_names = set()
+    groups_without_bone = set()
+    unweighted_by_mesh = {}
+    max_influences_by_mesh = {}
+    for obj in meshes:
+        group_names = [g.name for g in obj.vertex_groups]
+        all_group_names.update(group_names)
+        arm_mods = [
+            mod.object.name
+            for mod in obj.modifiers
+            if mod.type == "ARMATURE" and mod.object is not None
+        ]
+        unweighted = 0
+        max_influences = 0
+        for vertex in obj.data.vertices:
+            count = sum(1 for g in vertex.groups if g.weight > 0.0)
+            if count == 0:
+                unweighted += 1
+            if count > max_influences:
+                max_influences = count
+        mesh_reports.append(
+            {
+                "name": obj.name,
+                "vertex_group_count": len(group_names),
+                "vertex_group_names": group_names,
+                "modifier_armature_names": arm_mods,
+                "unweighted_vertex_count": unweighted,
+                "max_influences": max_influences,
+            }
+        )
+        unweighted_by_mesh[obj.name] = unweighted
+        max_influences_by_mesh[obj.name] = max_influences
+        for group_name in group_names:
+            if group_name not in deform_names:
+                groups_without_bone.add(group_name)
+
+    return {
+        "file": path,
+        "format": ext,
+        "readonly": True,
+        "armature_count": len(armatures),
+        "armature_names": [item["name"] for item in armature_reports],
+        "bone_count": sum(item["bone_count"] for item in armature_reports),
+        "armatures": armature_reports,
+        "bones": [bone for item in armature_reports for bone in item["bones"]],
+        "mesh_count": len(mesh_reports),
+        "meshes": mesh_reports,
+        "unweighted_vertex_count_by_mesh": unweighted_by_mesh,
+        "max_influences_by_mesh": max_influences_by_mesh,
+        "bones_without_vertex_group": sorted(deform_names - all_group_names),
+        "vertex_groups_without_bone": sorted(groups_without_bone),
+        "warnings": [],
+    }
+
+
+def _round4_list(values):
+    return [round(float(value), 4) for value in values]
+
+
 def main():
     args = _take_argv()
     if not args or not args[0].strip():
         raise ValueError("Path file 3D tidak diberikan ke script inspect")
-    path = os.path.abspath(args[0])
+    armature_mode = len(args) >= 2 and args[0].strip().lower() == "armature"
+    raw_path = args[1] if armature_mode else args[0]
+    path = os.path.abspath(raw_path)
     ext = os.path.splitext(path)[1].lower()
     if ext not in SUPPORTED_FORMATS:
         raise ValueError(
@@ -302,6 +413,8 @@ def main():
             % (ext or "(tanpa ekstensi)", ", ".join(SUPPORTED_FORMATS))
         )
     load_file(path, ext)
+    if armature_mode:
+        return build_armature_report(path, ext)
     return build_report(path, ext)
 
 

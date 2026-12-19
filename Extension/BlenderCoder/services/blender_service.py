@@ -1422,6 +1422,14 @@ class BlenderCoderService:
         voxel_size_m: Any = None,
         method: Any = "",
         margin: Any = None,
+        from_name: Any = "",
+        to_name: Any = "",
+        max_size: Any = None,
+        layer_name: Any = "",
+        color_hex: Any = "",
+        max_influences: Any = None,
+        remove_empty: Any = None,
+        remove_without_bone: Any = None,
         tool: str = "",
     ) -> Dict[str, Any]:
         """Run one mesh operation in ``scripts/mesh_model.py``.
@@ -1707,6 +1715,231 @@ class BlenderCoderService:
             arg2 = str(mg)
             validated["method"] = uv_method
             validated["margin"] = mg
+        elif operation in ("texture_pack", "texture_resize"):
+            if out_ext != ".blend":
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "output_path": str(out_path),
+                    "format": out_ext,
+                    "reason": (
+                        f"{operation} hanya menerima output .blend "
+                        f"(diminta: '{out_ext or '(tanpa ekstensi)'}'). "
+                        "Tekstur yang dipack/di-resize disimpan di dalam file "
+                        "blend supaya file texture asli di disk tidak diubah."
+                    ),
+                }
+            if operation == "texture_resize":
+                if _blank(max_size):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "max_size wajib diisi: bilangan bulat 64 sampai "
+                            "8192 (sisi terpanjang dalam pixel)."
+                        ),
+                    }
+                if isinstance(max_size, bool):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": "max_size harus bilangan bulat 64 sampai 8192.",
+                    }
+                try:
+                    if isinstance(max_size, float) and not float(max_size).is_integer():
+                        raise ValueError
+                    ms = int(str(max_size).strip())
+                except (TypeError, ValueError):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"max_size '{max_size}' bukan bilangan bulat "
+                            "(contoh: 1024)."
+                        ),
+                    }
+                if ms < 64 or ms > 8192:
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "max_size harus bilangan bulat 64 sampai 8192 "
+                            f"(diminta: {ms})."
+                        ),
+                    }
+                arg1 = str(ms)
+                validated["max_size"] = ms
+        elif operation == "material_rename":
+            fn = str(from_name or "").strip()
+            tn = str(to_name or "").strip()
+            if not fn:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        "from_name wajib diisi (nama material yang mau "
+                        "diganti, harus cocok persis)."
+                    ),
+                }
+            if not tn:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        "to_name wajib diisi (nama material yang baru)."
+                    ),
+                }
+            if fn == tn:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        f"from_name dan to_name sama ('{fn}'); tidak ada yang "
+                        "bisa diganti."
+                    ),
+                }
+            arg1 = fn
+            arg2 = tn
+            validated["from_name"] = fn
+            validated["to_name"] = tn
+        elif operation == "vertex_color":
+            vc_mode = str(mode or "").strip().lower()
+            if vc_mode not in ("fill", "clear"):
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        f"mode '{mode}' tidak didukung. Pilihan: fill, clear."
+                    ),
+                }
+            ln = str(layer_name or "").strip() or "Color"
+            arg1 = vc_mode
+            arg2 = ln
+            validated["mode"] = vc_mode
+            validated["layer_name"] = ln
+            if vc_mode == "fill":
+                raw_hex = str(color_hex or "").strip()
+                if not raw_hex:
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "color_hex wajib diisi saat mode fill "
+                            "(contoh: '#FF8800' atau '#FF8800FF')."
+                        ),
+                    }
+                digits = raw_hex.lstrip("#").upper()
+                if len(digits) == 6:
+                    digits += "FF"
+                ok_hex = len(digits) == 8 and all(
+                    ch in "0123456789ABCDEF" for ch in digits
+                )
+                if not ok_hex:
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"color_hex '{color_hex}' tidak valid. Pakai "
+                            "'#RRGGBB' atau '#RRGGBBAA' (contoh: '#FF8800')."
+                        ),
+                    }
+                arg3 = "#" + digits
+                validated["color_hex"] = "#" + digits
+        elif operation == "bone_rename":
+            fn = str(from_name or "").strip()
+            tn = str(to_name or "").strip()
+            if not fn:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        "from_name wajib diisi (nama bone yang mau diganti, "
+                        "harus cocok persis)."
+                    ),
+                }
+            if not tn:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": "to_name wajib diisi (nama bone yang baru).",
+                }
+            if fn == tn:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        f"from_name dan to_name sama ('{fn}'); tidak ada yang "
+                        "bisa diganti."
+                    ),
+                }
+            arg1 = fn
+            arg2 = tn
+            validated["from_name"] = fn
+            validated["to_name"] = tn
+        elif operation == "weight_limit":
+            if _blank(max_influences):
+                mi = 4
+            else:
+                if isinstance(max_influences, bool):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "max_influences harus bilangan bulat 1 sampai 8 "
+                            "(contoh: 4)."
+                        ),
+                    }
+                try:
+                    if (
+                        isinstance(max_influences, float)
+                        and not float(max_influences).is_integer()
+                    ):
+                        raise ValueError
+                    mi = int(str(max_influences).strip())
+                except (TypeError, ValueError):
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            f"max_influences '{max_influences}' bukan bilangan "
+                            "bulat 1 sampai 8 (contoh: 4)."
+                        ),
+                    }
+            if mi < 1 or mi > 8:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        "max_influences harus bilangan bulat 1 sampai 8 "
+                        f"(diminta: {mi})."
+                    ),
+                }
+            arg1 = str(mi)
+            validated["max_influences"] = mi
+        elif operation == "vertex_group_cleanup":
+            re_flag = self._truthy(remove_empty, True)
+            rwb_flag = self._truthy(remove_without_bone, False)
+            arg1 = "true" if re_flag else "false"
+            arg2 = "true" if rwb_flag else "false"
+            validated["remove_empty"] = re_flag
+            validated["remove_without_bone"] = rwb_flag
 
         try:
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1768,6 +2001,12 @@ class BlenderCoderService:
         out["output_format"] = out_ext
         out["source_untouched"] = True
         out.update(validated)
+        # Surface the operation detail fields (renamed_count, packed_count,
+        # ...) at the top level too; the nested 'detail' block stays as-is.
+        detail = out.get("detail")
+        if isinstance(detail, dict):
+            for key, value in detail.items():
+                out.setdefault(key, value)
         return out
 
     # ------------------------------------------------------------------
@@ -1919,6 +2158,216 @@ class BlenderCoderService:
             method=method,
             margin=margin,
             tool=NAMESPACE + "uv_unwrap",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.material_rename
+    # ------------------------------------------------------------------
+    def material_rename(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        from_name: Any = "",
+        to_name: Any = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Rename materials matching ``from_name`` exactly to ``to_name``."""
+        return self._mesh_one(
+            "material_rename",
+            path,
+            output_path,
+            overwrite=overwrite,
+            from_name=from_name,
+            to_name=to_name,
+            tool=NAMESPACE + "material_rename",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.texture_pack
+    # ------------------------------------------------------------------
+    def texture_pack(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Pack every external material texture into a .blend output."""
+        return self._mesh_one(
+            "texture_pack",
+            path,
+            output_path,
+            overwrite=overwrite,
+            tool=NAMESPACE + "texture_pack",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.texture_resize
+    # ------------------------------------------------------------------
+    def texture_resize(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        max_size: Any = None,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Shrink textures longer than ``max_size``; packed into the .blend."""
+        return self._mesh_one(
+            "texture_resize",
+            path,
+            output_path,
+            overwrite=overwrite,
+            max_size=max_size,
+            tool=NAMESPACE + "texture_resize",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.vertex_color
+    # ------------------------------------------------------------------
+    def vertex_color(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        mode: Any = "",
+        layer_name: Any = "Color",
+        color_hex: Any = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Fill or clear a color attribute named ``layer_name`` on every mesh."""
+        return self._mesh_one(
+            "vertex_color",
+            path,
+            output_path,
+            overwrite=overwrite,
+            mode=mode,
+            layer_name=layer_name,
+            color_hex=color_hex,
+            tool=NAMESPACE + "vertex_color",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.armature_inspect
+    # ------------------------------------------------------------------
+    def armature_inspect(self, path: str = "", **_: Any) -> Dict[str, Any]:
+        """Read-only report of armatures, bones, vertex groups and weights."""
+        tool = NAMESPACE + "armature_inspect"
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+        result = self.run_script(
+            "inspect_model.py", arguments=["armature", str(target)], tool=tool
+        )
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "file": str(target),
+                "format": ext,
+                "reason": result.get("reason", "Gagal membaca armature file 3D."),
+            }
+        report = result.get("payload") or {}
+        out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "file": str(target),
+            "format": ext,
+            "readonly": True,
+        }
+        out.update(report)
+        out["status"] = "ok"
+        out["tool"] = tool
+        out["file"] = str(target)
+        out["format"] = ext
+        out["readonly"] = True
+        return out
+
+    # ------------------------------------------------------------------
+    # blender.coder.bone_rename
+    # ------------------------------------------------------------------
+    def bone_rename(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        from_name: Any = "",
+        to_name: Any = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Rename an exactly-matching bone and its matching vertex groups."""
+        return self._mesh_one(
+            "bone_rename",
+            path,
+            output_path,
+            overwrite=overwrite,
+            from_name=from_name,
+            to_name=to_name,
+            tool=NAMESPACE + "bone_rename",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.weight_normalize
+    # ------------------------------------------------------------------
+    def weight_normalize(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Normalize every vertex's vertex-group weights to total 1."""
+        return self._mesh_one(
+            "weight_normalize",
+            path,
+            output_path,
+            overwrite=overwrite,
+            tool=NAMESPACE + "weight_normalize",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.weight_limit
+    # ------------------------------------------------------------------
+    def weight_limit(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        max_influences: Any = 4,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Keep the N largest weights per vertex, then renormalize to 1."""
+        return self._mesh_one(
+            "weight_limit",
+            path,
+            output_path,
+            overwrite=overwrite,
+            max_influences=max_influences,
+            tool=NAMESPACE + "weight_limit",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.vertex_group_cleanup
+    # ------------------------------------------------------------------
+    def vertex_group_cleanup(
+        self,
+        path: str = "",
+        output_path: str = "",
+        overwrite: Any = False,
+        remove_empty: Any = True,
+        remove_without_bone: Any = False,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Remove empty vertex groups and optionally groups without a bone."""
+        return self._mesh_one(
+            "vertex_group_cleanup",
+            path,
+            output_path,
+            overwrite=overwrite,
+            remove_empty=remove_empty,
+            remove_without_bone=remove_without_bone,
+            tool=NAMESPACE + "vertex_group_cleanup",
         )
 
     # ------------------------------------------------------------------

@@ -590,6 +590,14 @@ class _BlenderMeshTool(_BlenderTool):
             voxel_size_m=arguments.get("voxel_size_m"),
             method=arguments.get("method", ""),
             margin=arguments.get("margin"),
+            from_name=arguments.get("from_name", ""),
+            to_name=arguments.get("to_name", ""),
+            max_size=arguments.get("max_size"),
+            layer_name=arguments.get("layer_name", ""),
+            color_hex=arguments.get("color_hex", ""),
+            max_influences=arguments.get("max_influences"),
+            remove_empty=arguments.get("remove_empty"),
+            remove_without_bone=arguments.get("remove_without_bone"),
             tool=self.name,
         )
 
@@ -852,6 +860,267 @@ class BlenderLodCreateTool(_BlenderTool):
         )
 
 
+class BlenderMaterialRenameTool(_BlenderMeshTool):
+    name = NAMESPACE + "material_rename"
+    operation = "material_rename"
+    description = (
+        "Rename materials whose name matches from_name EXACTLY to to_name. "
+        "Fails with a clear message (and writes nothing) when no material "
+        "matches, and fails before changing anything when to_name is already "
+        "used by another material. Geometry and UV are untouched. Reports "
+        "renamed_count, from_name, to_name, the material_names after rename, "
+        "and whether materials/UV/triangles changed. Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "from_name": {
+                "type": "string",
+                "description": (
+                    "Nama material lama yang harus cocok persis "
+                    "(mis. 'Material.001')."
+                ),
+            },
+            "to_name": {
+                "type": "string",
+                "description": (
+                    "Nama material baru; harus belum dipakai material lain."
+                ),
+            },
+        }
+    )
+    input_schema["required"] = ["path", "output_path", "from_name", "to_name"]
+
+
+class BlenderTexturePackTool(_BlenderMeshTool):
+    name = NAMESPACE + "texture_pack"
+    operation = "texture_pack"
+    description = (
+        "Pack every external image used by a material into the output .blend "
+        "(only .blend output accepted, because packed textures live inside "
+        "the blend). Original texture files on disk are never modified, and "
+        "images already packed are not packed again. Reports packed_count, "
+        "already_packed_count, missing_textures (clearly listed, never faked) "
+        "and texture_names. Materials/UV/triangles unchanged. Source never "
+        "overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema()
+
+
+class BlenderTextureResizeTool(_BlenderMeshTool):
+    name = NAMESPACE + "texture_resize"
+    operation = "texture_resize"
+    description = (
+        "Downscale textures whose longest side exceeds max_size (integer 64.."
+        "8192, validated before Blender runs). Aspect ratio kept, smaller "
+        "textures never enlarged, original texture files on disk never "
+        "overwritten: the resized pixels are packed into the output .blend, "
+        "so only .blend output is accepted (other formats are rejected with a "
+        "clear message). Reports resized_count, skipped_count and each "
+        "texture's old/new size. Materials/UV/triangles unchanged. Source "
+        "never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "max_size": {
+                "type": "integer",
+                "description": (
+                    "Ukuran sisi terpanjang maksimum dalam pixel; bilangan "
+                    "bulat 64 sampai 8192 (contoh: 1024)."
+                ),
+            }
+        }
+    )
+    input_schema["required"] = ["path", "output_path", "max_size"]
+
+
+class BlenderVertexColorTool(_BlenderMeshTool):
+    name = NAMESPACE + "vertex_color"
+    operation = "vertex_color"
+    description = (
+        "Fill or clear a color attribute named layer_name (default 'Color') "
+        "on every mesh. mode fill creates/replaces the attribute and writes "
+        "color_hex ('#FF8800' or '#FF8800FF', validated before Blender runs) "
+        "on every loop; mode clear removes the attribute and reports 0 removed "
+        "when it is absent (not an error). Materials, UV and geometry are "
+        "untouched. Reports mode, layer_name, mesh_count, changed_mesh_count "
+        "and the normalized color_hex. Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "mode": {
+                "type": "string",
+                "enum": ["fill", "clear"],
+                "description": "fill (isi warna) atau clear (hapus layer).",
+            },
+            "layer_name": {
+                "type": "string",
+                "description": "Nama color attribute (bawaan 'Color').",
+            },
+            "color_hex": {
+                "type": "string",
+                "description": (
+                    "Warna hex saat mode fill: '#RRGGBB' atau '#RRGGBBAA' "
+                    "(contoh: '#FF8800')."
+                ),
+            },
+        }
+    )
+
+
+class BlenderArmatureInspectTool(_BlenderTool):
+    name = NAMESPACE + "armature_inspect"
+    description = (
+        "Read-only inspection of rigging data: armatures (names, bone count, "
+        "each bone's name/parent/use_deform/head/tail/length), meshes with "
+        "vertex group counts/names, armature modifier names, unweighted "
+        "vertex count and max bone influences per mesh, plus mismatches "
+        "(bones without a matching vertex group and vertex groups without a "
+        "matching deform bone). When there is no armature it still reports "
+        "ok with armature_count 0 and readable mesh/weight info. Writes "
+        "nothing."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": (
+                    "Path file 3D relatif workspace atau absolut. "
+                    "Format: .fbx, .obj, .gltf, .glb, .blend."
+                ),
+            }
+        },
+        "required": ["path"],
+    }
+
+    def execute(self, **arguments: Any) -> Any:
+        service = self._service
+        if self._root is not None and hasattr(service, "with_root"):
+            service = service.with_root(self._root)
+        return service.armature_inspect(path=arguments.get("path", ""))
+
+
+class BlenderBoneRenameTool(_BlenderMeshTool):
+    name = NAMESPACE + "bone_rename"
+    operation = "bone_rename"
+    description = (
+        "Rename a bone matching from_name EXACTLY to to_name, and rename the "
+        "matching vertex groups on every mesh so weights stay connected. "
+        "Fails clearly (writes nothing) when the bone is not found, and fails "
+        "before changing anything when to_name is already used by another "
+        "bone or when a destination vertex group already exists. Reports "
+        "renamed_bone_count, renamed_vertex_group_count, from_name, to_name "
+        "and bone_names after the rename. Geometry/material/UV untouched. "
+        "Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "from_name": {
+                "type": "string",
+                "description": "Nama bone lama yang harus cocok persis.",
+            },
+            "to_name": {
+                "type": "string",
+                "description": (
+                    "Nama bone baru; harus belum dipakai bone/vertex group lain."
+                ),
+            },
+        }
+    )
+    input_schema["required"] = ["path", "output_path", "from_name", "to_name"]
+
+
+class BlenderWeightNormalizeTool(_BlenderMeshTool):
+    name = NAMESPACE + "weight_normalize"
+    operation = "weight_normalize"
+    description = (
+        "Normalize every vertex's vertex-group weights so their total is 1 "
+        "on all meshes. Vertices with zero total weight are left at zero "
+        "(never given invented weights) and counted. Zero-valued weight "
+        "assignments are removed. Geometry, materials, UV, armature and bone "
+        "names are untouched. Reports mesh_count, changed_vertex_count, "
+        "zero_weight_vertex_count, max_total_weight_before and after. "
+        "Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema()
+
+
+class BlenderWeightLimitTool(_BlenderMeshTool):
+    name = NAMESPACE + "weight_limit"
+    operation = "weight_limit"
+    description = (
+        "Limit bone influences per vertex to max_influences (integer 1..8, "
+        "default 4; validated before Blender runs) — Unity commonly uses 4. "
+        "Keeps only the largest weights, drops the rest, then renormalizes "
+        "the remaining weights to total 1. Vertices without weights are left "
+        "alone and counted. Geometry/material/UV/armature untouched. Reports "
+        "max_influences, changed_vertex_count, removed_influence_count, "
+        "zero_weight_vertex_count and max influences before/after. Source "
+        "never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "max_influences": {
+                "type": "integer",
+                "description": (
+                    "Jumlah maksimum bone influence per vertex; bilangan bulat "
+                    "1 sampai 8 (bawaan 4 untuk Unity)."
+                ),
+            }
+        }
+    )
+
+
+class BlenderVertexGroupCleanupTool(_BlenderMeshTool):
+    name = NAMESPACE + "vertex_group_cleanup"
+    operation = "vertex_group_cleanup"
+    description = (
+        "Clean vertex groups on all meshes. remove_empty (default true) drops "
+        "groups with no vertex weighted above 0. remove_without_bone (default "
+        "false) additionally drops groups whose name matches no deform bone — "
+        "kept false by default so non-rigging groups are not lost. When "
+        "remove_without_bone is true but the file has no armature, the tool "
+        "fails clearly instead of deleting every group. Reports "
+        "removed_group_count, removed_group_names and remaining_group_names "
+        "per mesh. Geometry/material/UV untouched. Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "remove_empty": {
+                "type": "boolean",
+                "description": (
+                    "Hapus vertex group tanpa vertex ber-weight > 0 (bawaan true)."
+                ),
+            },
+            "remove_without_bone": {
+                "type": "boolean",
+                "description": (
+                    "Hapus vertex group yang tidak cocok dengan bone deform mana "
+                    "pun (bawaan false)."
+                ),
+            },
+        }
+    )
+
+
 def build_blender_tools(
     service: "BlenderCoderService", root: "Path | str | None" = None
 ) -> List[BaseTool]:
@@ -877,11 +1146,22 @@ def build_blender_tools(
         BlenderRemeshTool(service, root=root),
         BlenderLodCreateTool(service, root=root),
         BlenderUvUnwrapTool(service, root=root),
+        BlenderMaterialRenameTool(service, root=root),
+        BlenderTexturePackTool(service, root=root),
+        BlenderTextureResizeTool(service, root=root),
+        BlenderVertexColorTool(service, root=root),
+        BlenderArmatureInspectTool(service, root=root),
+        BlenderBoneRenameTool(service, root=root),
+        BlenderWeightNormalizeTool(service, root=root),
+        BlenderWeightLimitTool(service, root=root),
+        BlenderVertexGroupCleanupTool(service, root=root),
     ]
 
 
 __all__ = [
+    "BlenderArmatureInspectTool",
     "BlenderBatchConvertTool",
+    "BlenderBoneRenameTool",
     "BlenderCenterGroundTool",
     "BlenderCleanupMeshTool",
     "BlenderConvertTool",
@@ -892,15 +1172,22 @@ __all__ = [
     "BlenderFixTransformTool",
     "BlenderInspectTool",
     "BlenderLodCreateTool",
+    "BlenderMaterialRenameTool",
     "BlenderNormalizeSizeTool",
     "BlenderRemeshTool",
     "BlenderSeparateMergeTool",
     "BlenderSmoothShadeTool",
     "BlenderStatusTool",
+    "BlenderTexturePackTool",
+    "BlenderTextureResizeTool",
     "BlenderThumbnailTool",
     "BlenderTriangulateTool",
     "BlenderUvUnwrapTool",
     "BlenderValidateTool",
+    "BlenderVertexColorTool",
+    "BlenderVertexGroupCleanupTool",
+    "BlenderWeightLimitTool",
+    "BlenderWeightNormalizeTool",
     "NAMESPACE",
     "build_blender_tools",
 ]
