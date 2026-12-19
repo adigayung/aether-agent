@@ -448,6 +448,7 @@ class GatewayService:
             self._sandbox_store = get_sandbox_store()
         return self._sandbox_store
 
+    @property
     def task_executor(self) -> Any:
         """TaskExecutor (execution bridge) lazy — dibuat saat pertama dipakai."""
         if self._task_executor is None:
