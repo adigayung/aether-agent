@@ -374,8 +374,9 @@ class ReadFileTool(BaseTool):
     Pola penggunaan yang disarankan (hemat context):
 
         search_code  -> locate (file + line + symbol)
-        read_file(symbol=...) / read_file(start_line/end_line) -> inspect bagian yg tepat
-        read_file(mode="structure") -> outline file tanpa body source
+        read_file(symbol=...)            -> DEFAULT: baca satu fungsi/class utuh
+        read_file(mode="structure")      -> outline file tanpa body source
+        read_file(start_line, end_line)  -> HANYA bila butuh potongan bukan satu fungsi
         edit_file    -> modify
 
     Backward compatible:
@@ -386,20 +387,20 @@ class ReadFileTool(BaseTool):
 
     name = "read_file"
     description = (
-        "Membaca isi sebuah file. Ini cara utama membaca file (bukan cat/type). "
-        "PILIH yang paling hemat: "
-        "(1) read_file(path, symbol='nama') -> HANYA function/class/method itu "
-        "(pakai hasil search_code/atlas_query); error jelas bila symbol tak ada. "
-        "(2) read_file(path, start_line, end_line) -> rentang baris 1-based, "
-        "inklusif; tanpa keduanya membaca SELURUH file. "
-        "(3) read_file(path, mode='structure') -> outline (class/function + line) "
-        "tanpa body source, lalu pilih symbol untuk dibaca. "
+        "Membaca isi sebuah file (read-only). Urutan pilih: "
+        "(1) Baca FUNGSI/DEF/CLASS tertentu: read_file(path, symbol='nama'); "
+        "cukup nama pendek (mis. '_completion_gate') atau 'Class.method'. "
+        "INI DEFAULT untuk kode — jangan pakai rentang baris untuk satu fungsi utuh. "
+        "(2) File besar/belum dikenal: read_file(path, mode='structure') -> outline "
+        "(symbol + nomor baris) tanpa body, lalu baca symbol yang dituju. "
+        "(3) start_line/end_line HANYA bila butuh potongan yang BUKAN satu fungsi "
+        "utuh (mis. beberapa symbol sekaligus, atau blok data/config). "
+        "Tanpa start/end/symbol = SELURUH file (boros; hindari). "
         "context_lines=N menambah N baris sebelum/sesudah symbol/range. "
-        "mode='raw' -> hanya 'content'; mode='numbered' -> sertakan "
-        "'content_numbered' (prefix nomor baris). "
-        "Rentang yang sama (atau yang sudah tercakup) dalam satu task diringkas "
-        "menjadi penanda 'already_available'/'already_read'; force=true memaksa "
-        "kirim ulang. Isi directory: list_files. Mencari teks: search_code."
+        "mode='raw' -> hanya 'content'; mode='numbered' -> + 'content_numbered'. "
+        "Rentang yang sudah tercakup diringkas jadi 'already_available'; "
+        "force=true memaksa kirim ulang. Isi directory: list_files. "
+        "Cari teks: search_code (lalu baca symbol hasilnya)."
     )
     input_schema = {
         "type": "object",
@@ -420,9 +421,10 @@ class ReadFileTool(BaseTool):
             "symbol": {
                 "type": "string",
                 "description": (
-                    "Baca HANYA symbol (function/class/method) ini. Gunakan "
-                    "'Class.method' bila ambigu. Tidak dapat digabung dengan "
-                    "start_line/end_line."
+                    "Baca HANYA symbol ini (function/class/method/computed). "
+                    "Pilihan UTAMA untuk membaca satu fungsi. Nama pendek cukup "
+                    "(mis. '_completion_gate'); gunakan 'Class.method' bila ambigu. "
+                    "Tidak dapat digabung dengan start_line/end_line."
                 ),
             },
             "context_lines": {

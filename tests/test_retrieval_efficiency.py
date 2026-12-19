@@ -164,6 +164,43 @@ def test_read_file_structure_outline_without_body(tmp_path: Path) -> None:
     assert "import os" not in out["outline"]
 
 
+def test_read_file_symbol_partial_name(tmp_path: Path) -> None:
+    """Nama sebagian (tanpa prefix '_') tetap menemukan satu symbol tunggal."""
+    source = "def _completion_gate(self):\n    return True\n"
+    _write(tmp_path, "gate.py", source)
+    tool = ReadFileTool(root=tmp_path)
+    out = tool.execute(path="gate.py", symbol="completion_gate")
+    assert out["symbol"]["name"] == "_completion_gate"
+    assert "return True" in out["content"]
+
+
+def test_read_file_symbol_vue_script_setup(tmp_path: Path) -> None:
+    """Vue/JS: function + computed di <script setup> bisa dibaca via symbol."""
+    source = (
+        "const count = ref(0)\n"
+        "const total = computed(() => {\n"
+        "  return count.value * 2\n"
+        "})\n"
+        "function reset() {\n"
+        "  count.value = 0\n"
+        "}\n"
+        "const bump = (n) => {\n"
+        "  count.value += n\n"
+        "}\n"
+    )
+    _write(tmp_path, "Comp.vue", source)
+    tool = ReadFileTool(root=tmp_path)
+    computed = tool.execute(path="Comp.vue", symbol="total")
+    assert computed["symbol"]["kind"] == "computed"
+    assert "count.value * 2" in computed["content"]
+    arrow = tool.execute(path="Comp.vue", symbol="bump")
+    assert arrow["symbol"]["name"] == "bump"
+    assert "count.value += n" in arrow["content"]
+    assert "count.value = 0" not in arrow["content"]
+    outline = tool.execute(path="Comp.vue", mode="structure")
+    assert "total" in outline["outline"] and "bump" in outline["outline"]
+
+
 # --------------------------------------------------------------------------- #
 # 5. duplicate read terdeteksi (registry = scope task)
 # --------------------------------------------------------------------------- #

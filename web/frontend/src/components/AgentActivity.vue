@@ -704,10 +704,31 @@ function lineRange(obj) {
 }
 
 // Label target: `path:1200-1450` (baca rentang), `path (outline)` (mode
-// structure), `path:1-4495` (baca file utuh), atau `path` saja.
+// structure), `path:1-4495` (baca file utuh), `path · nama (N baris)` untuk
+// baca per symbol, atau `path` saja.
+function symbolInfo(obj) {
+  const sym = obj && obj.symbol;
+  if (!sym || typeof sym !== "object") return null;
+  const name = String(sym.qualified_name || sym.name || "").trim();
+  if (!name) return null;
+  const start = Number(sym.start_line != null ? sym.start_line : obj.start_line);
+  const end = Number(sym.end_line != null ? sym.end_line : obj.end_line);
+  const lines =
+    Number.isFinite(start) && Number.isFinite(end) && end >= start
+      ? end - start + 1
+      : 0;
+  return { name, lines };
+}
+
 function targetLabel(obj, fallbackPath) {
   const path = String((obj && obj.path) || fallbackPath || "");
   if (!path) return "";
+  const sym = symbolInfo(obj);
+  if (sym) {
+    return sym.lines > 0
+      ? `${path} · ${sym.name} (${sym.lines} baris)`
+      : `${path} · ${sym.name}`;
+  }
   const range = lineRange(obj);
   if (range) return `${path}:${range}`;
   if (obj && typeof obj.outline === "string") return `${path} (outline)`;
@@ -898,19 +919,16 @@ watch(
 
     <!-- Ringkasan repeated activity (khusus read_file, per path + rentang)
          ditampilkan di BAWAH log, format sama dengan yang dicopy ke chat. -->
-    <div v-if="!empty" class="act-repeated" :style="{ marginTop: '10px', fontFamily: 'var(--mono)', fontSize: '11px' }">
+    <div v-if="!empty && repeats.length" class="act-repeated" :style="{ marginTop: '10px', fontFamily: 'var(--mono)', fontSize: '11px' }">
       <div class="act-repeated-title" :style="{ color: repeatedVisual.color, fontWeight: 600 }">
         <span aria-hidden="true">{{ repeatedVisual.icon }}</span> [REPEATED ACTIVITY]
       </div>
-      <template v-if="repeats.length">
-        <div v-for="(rep, ri) in repeats" :key="ri" class="act-repeat-item" :style="{ color: repeatedVisual.color }">
-          - {{ rep.label || rep.path }} × {{ rep.count }}
-        </div>
-        <div class="act-repeated-total" :style="{ color: repeatedVisual.color }">
-          Total repeated activity: {{ repeatedTotal }}
-        </div>
-      </template>
-      <div v-else class="act-repeated-empty" :style="{ color: 'var(--text-dim)' }">No repeated activity.</div>
+      <div v-for="(rep, ri) in repeats" :key="ri" class="act-repeat-item" :style="{ color: repeatedVisual.color }">
+        - {{ rep.label || rep.path }} × {{ rep.count }}
+      </div>
+      <div class="act-repeated-total" :style="{ color: repeatedVisual.color }">
+        Total repeated activity: {{ repeatedTotal }}
+      </div>
     </div>
 
     <!-- Live "Agent reasoning." — SATU elemen yang sama selama AETHER menunggu

@@ -255,12 +255,23 @@ export function extractTestSummary(content) {
 // structure_payload di src/agent_ai/tools/source_symbols.py:195-207).
 //   - Baca outline (mode structure) TIDAK dihitung sebagai baris isi, tetapi
 //     tetap dihitung sebagai satu pembacaan (`dibaca N×`).
+//   - Baca per SYMBOL dihitung seperti baca rentang: baris symbol
+//     (`symbol.start_line`..`symbol.end_line`) masuk total baris dibaca dan
+//     tumpang tindih.
 //   - Baca file utuh (tanpa start/end) dihitung 1..total_lines.
 //   - Tumpang tindih = jumlah baris (distinct) yang dibaca lebih dari sekali.
 // ---------------------------------------------------------------------------
 function readRangesFor(obj, total) {
   if (!obj) return [];
   if (typeof obj.outline === "string") return []; // outline bukan baris isi
+  const sym = obj.symbol && typeof obj.symbol === "object" ? obj.symbol : null;
+  if (sym) {
+    const s = Number(sym.start_line);
+    const e2 = Number(sym.end_line);
+    if (Number.isFinite(s) && Number.isFinite(e2) && s >= 1 && e2 >= s) {
+      return [[s, e2]];
+    }
+  }
   const range = lineRange(obj);
   if (range) {
     const [start, end] = range.split("-").map(Number);
@@ -370,9 +381,32 @@ function lineRange(obj) {
 // Label target activity: `path:start-end` (baca rentang), `path (outline)`
 // (mode structure), `path:1-total` (baca file utuh), atau `path` saja bila
 // data rentang tidak tersedia.
+// Baca per SYMBOL (payload membawa `symbol` = SymbolSpan.to_dict()):
+// `path · nama_symbol (N baris)` — nama symbol lebih informatif daripada
+// rentang barisnya.
+function symbolInfo(obj) {
+  const sym = obj && obj.symbol;
+  if (!sym || typeof sym !== "object") return null;
+  const name = String(sym.qualified_name || sym.name || "").trim();
+  if (!name) return null;
+  const start = Number(sym.start_line != null ? sym.start_line : obj.start_line);
+  const end = Number(sym.end_line != null ? sym.end_line : obj.end_line);
+  const lines =
+    Number.isFinite(start) && Number.isFinite(end) && end >= start
+      ? end - start + 1
+      : 0;
+  return { name, lines };
+}
+
 function targetLabel(obj, fallbackPath) {
   const path = String((obj && obj.path) || fallbackPath || "");
   if (!path) return "";
+  const sym = symbolInfo(obj);
+  if (sym) {
+    return sym.lines > 0
+      ? `${path} · ${sym.name} (${sym.lines} baris)`
+      : `${path} · ${sym.name}`;
+  }
   const range = lineRange(obj);
   if (range) return `${path}:${range}`;
   if (obj && typeof obj.outline === "string") return `${path} (outline)`;
@@ -601,9 +635,10 @@ export function countRepeatedActivity(events) {
 
 function buildRepeatedSection(events) {
   const { items, total } = countRepeatedActivity(events);
-  const body = items.length
-    ? `${items.map((i) => `- ${i.label || i.path} × ${i.count}`).join("\n")}\n\nTotal repeated activity: ${total}`
-    : "No repeated activity.";
+  // Tanpa repeated activity: section TIDAK dirender sama sekali (tidak ada
+  // "[REPEATED ACTIVITY]" maupun "No repeated activity." di hasil copy).
+  if (!items.length) return null;
+  const body = `${items.map((i) => `- ${i.label || i.path} × ${i.count}`).join("\n")}\n\nTotal repeated activity: ${total}`;
   return `[REPEATED ACTIVITY]\n\n${body}`;
 }
 

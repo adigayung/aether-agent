@@ -90,11 +90,16 @@ const idxRepeated = text.indexOf("[REPEATED ACTIVITY]");
 const idxFinalReport = text.indexOf("[FINAL REPORT]");
 assert.ok(idxAgent !== -1, "ada section [AGENT]");
 assert.ok(idxActivity !== -1, "ada section [ACTIVITY]");
-assert.ok(idxRepeated !== -1, "ada section [REPEATED ACTIVITY]");
 assert.ok(idxFinalReport !== -1, "ada section [FINAL REPORT]");
+// Fixture dasar TIDAK punya read_file berulang -> blok repeated tidak disalin.
+assert.equal(idxRepeated, -1, "repeated kosong: [REPEATED ACTIVITY] tidak ada di hasil copy");
 assert.ok(
-  idxAgent < idxActivity && idxActivity < idxFinalReport && idxFinalReport < idxRepeated,
-  "urutan section: [AGENT] < [ACTIVITY] < [FINAL REPORT] < [REPEATED ACTIVITY]"
+  !text.includes("No repeated activity."),
+  "repeated kosong: teks 'No repeated activity.' tidak ikut ter-copy"
+);
+assert.ok(
+  idxAgent < idxActivity && idxActivity < idxFinalReport,
+  "urutan section: [AGENT] < [ACTIVITY] < [FINAL REPORT]"
 );
 
 // Metadata agent tercantum dengan nilai benar.
@@ -110,17 +115,19 @@ assert.ok(text.includes("Tool Calls: 1"));
 // lebih dari satu baris activity (truncation per-baris, bukan per-karakter).
 assert.ok(text.length <= MAX, `hasil copy <= ${MAX} (got ${text.length})`);
 // Event task_completed di fixture hanya membawa { result: "ok" } -> laporan
-// pendek ikut disalin utuh, di antara [ACTIVITY] dan [REPEATED ACTIVITY].
-const finalBlock = text.slice(idxFinalReport, idxRepeated);
+// pendek ikut disalin utuh, setelah [ACTIVITY] (tanpa blok repeated).
+const finalBlock = text.slice(idxFinalReport);
 assert.ok(finalBlock.includes("ok"), "laporan akhir pendek ikut disalin");
 
-// Repeated activity selalu di posisi paling bawah -> tidak ada teks setelahnya.
-// Tanpa file yang dibaca >1x, section menampilkan "No repeated activity."
+// Repeated activity kosong -> blok repeated TIDAK ada sama sekali (tidak ada
+// "[REPEATED ACTIVITY]" maupun "No repeated activity."), jadi hasil copy
+// berakhir di section terakhir yang berisi ([READ SUMMARY]).
 assert.ok(
-  text.slice(idxRepeated).includes("Total repeated activity:") ||
-    text.slice(idxRepeated).includes("No repeated activity."),
-  "REPEATED ACTIVITY ada bersama ringkasannya"
+  !text.includes("[REPEATED ACTIVITY]") && !text.includes("No repeated activity."),
+  "repeated kosong: bagian REPEATED beserta fallback-nya tidak ikut ter-copy"
 );
+// [READ SUMMARY] tidak berubah: tetap dirender walau daftar bacaan kosong.
+assert.ok(text.includes("[READ SUMMARY]"), "[READ SUMMARY] tetap seperti sebelumnya");
 assert.ok(
   text.indexOf("\n\n[ACTIVITY]") > idxAgent,
   "section ACTIVITY dipisahkan blok dari AGENT"
@@ -128,7 +135,7 @@ assert.ok(
 
 // --- Urutan kronologis -------------------------------------------------------
 // Baris activity harus mengikuti urutan events (tidak diacak).
-const actBody = text.slice(idxActivity, idxRepeated);
+const actBody = text.slice(idxActivity, idxFinalReport);
 const order = [
   "Agent started task.",
   "Reading src/agent_ai/core/orchestrator.py",
@@ -178,22 +185,17 @@ assert.ok(
   "aktivitas besar menampilkan penanda truncation"
 );
 assert.ok(
-  bigText.indexOf("[REPEATED ACTIVITY]") > bigText.indexOf("[ACTIVITY]"),
-  "REPEATED ACTIVITY tetap di bawah ACTIVITY saat truncation (paling bawah)"
-);
-assert.ok(
-  bigText.includes("Total repeated activity:") ||
-    bigText.includes("No repeated activity."),
-  "repeated summary tetap ada saat truncation"
+  !bigText.includes("[REPEATED ACTIVITY]") && !bigText.includes("No repeated activity."),
+  "repeated kosong saat truncation: blok repeated tidak ikut ter-copy"
 );
 
 // Aktivitas TERBARU (akhir daftar) harus tetap ada; yang lama hilang.
 // Diperiksa pada BARIS LOG ACTIVITY saja (baris berawalan timestamp):
-// bagian ringkasan di bawahnya ([READ SUMMARY]/[REPEATED ACTIVITY]) memang
-// boleh menyebut path yang sama, jadi tidak boleh dicek lintas-bagian.
+// bagian ringkasan di bawahnya ([READ SUMMARY]) memang boleh menyebut path yang
+// sama, jadi tidak boleh dicek lintas-bagian.
 const bigActivityBlock = bigText.slice(
   bigText.indexOf("[ACTIVITY]"),
-  bigText.indexOf("[REPEATED ACTIVITY]")
+  bigText.indexOf("[READ SUMMARY]")
 );
 const bigActivityLines = bigActivityBlock
   .split("\n")
@@ -231,7 +233,11 @@ assert.ok(
 const emptyText = buildAgentActivityCopy({ events: [], meta: { taskId: "", status: "" } });
 assert.ok(emptyText.includes("[AGENT]"), "bagian AGENT tetap ada walau tanpa event");
 assert.ok(emptyText.includes("[ACTIVITY]"), "bagian ACTIVITY tetap ada walau tanpa event");
-assert.ok(emptyText.includes("[REPEATED ACTIVITY]"), "bagian REPEATED tetap ada walau tanpa event");
+assert.ok(
+  !emptyText.includes("[REPEATED ACTIVITY]") && !emptyText.includes("No repeated activity."),
+  "tanpa event: blok REPEATED tidak ikut ter-copy"
+);
+assert.ok(emptyText.includes("[READ SUMMARY]"), "[READ SUMMARY] tetap ada walau tanpa event");
 assert.ok(emptyText.length <= MAX, "empty juga <= batas");
 
 // --- countRepeatedActivity ---------------------------------------------------
@@ -310,8 +316,17 @@ const idxReport = withReport.indexOf("[FINAL REPORT]");
 assert.ok(idxReport !== -1, "section [FINAL REPORT] ada");
 assert.ok(idxReport > withReport.indexOf("[ACTIVITY]"), "[FINAL REPORT] setelah [ACTIVITY]");
 assert.ok(
-  idxReport < withReport.indexOf("[REPEATED ACTIVITY]"),
-  "[FINAL REPORT] sebelum [REPEATED ACTIVITY]"
+  withReport.indexOf("[READ SUMMARY]") !== -1 && idxReport < withReport.indexOf("[READ SUMMARY]"),
+  "[FINAL REPORT] sebelum [READ SUMMARY]"
+);
+assert.equal(
+  withReport.indexOf("[REPEATED ACTIVITY]"),
+  -1,
+  "repeated kosong: [REPEATED ACTIVITY] tidak ikut ter-copy"
+);
+assert.ok(
+  !withReport.includes("No repeated activity."),
+  "repeated kosong: teks 'No repeated activity.' tidak ikut ter-copy"
 );
 
 // --- 2. Laporan panjang dengan Markdown/tabel/code block tetap utuh ----------
@@ -396,10 +411,13 @@ assert.ok(bigWithReport.includes(mediumReport), "laporan akhir identik utuh saat
 // di bawah pada baris LOG [ACTIVITY] saja — [READ SUMMARY] di bawahnya memang
 // menyebut path yang sama (ringkasan bacaan per file), jadi cek lintas-bagian
 // akan memberi false negative.
-const idxRep3 = bigWithReport.indexOf("[REPEATED ACTIVITY]");
+// hugeActivity membaca tiap path tepat 1x -> tidak ada repeated: blok repeated
+// tidak dirender, section terakhir adalah [READ SUMMARY].
 const idxFinal3 = bigWithReport.indexOf("[FINAL REPORT]");
-assert.ok(idxFinal3 !== -1 && idxRep3 !== -1 && idxFinal3 < idxRep3, "[FINAL REPORT] sebelum [REPEATED ACTIVITY]");
-const finalBlock3 = bigWithReport.slice(idxFinal3, idxRep3);
+const idxReadSum3 = bigWithReport.indexOf("[READ SUMMARY]");
+assert.ok(idxFinal3 !== -1 && idxReadSum3 !== -1 && idxFinal3 < idxReadSum3, "[FINAL REPORT] sebelum [READ SUMMARY]");
+assert.equal(bigWithReport.indexOf("[REPEATED ACTIVITY]"), -1, "repeated kosong: tanpa blok [REPEATED ACTIVITY]");
+const finalBlock3 = bigWithReport.slice(idxFinal3, idxReadSum3);
 assert.ok(
   finalBlock3.includes(END_SENTINEL) && finalBlock3.includes("baris terakhir laporan."),
   "isi laporan (termasuk bagian paling akhir) berada di dalam section [FINAL REPORT]"
@@ -445,9 +463,13 @@ assert.ok(
   `total output boleh > ${MAX} demi laporan utuh (got ${giantText.length})`
 );
 assert.ok(
-  giantText.endsWith("[REPEATED ACTIVITY]\n\nNo repeated activity.") ||
-    giantText.includes(END_SENTINEL),
+  giantText.includes(END_SENTINEL) && giantText.includes(giantReport),
   "bagian akhir laporan tetap ada di output"
+);
+assert.equal(
+  giantText.indexOf("[REPEATED ACTIVITY]"),
+  -1,
+  "laporan raksasa tanpa repeated: tidak ada blok [REPEATED ACTIVITY]"
 );
 
 // --- 5. Metadata + urutan log + penanda truncation tetap sesuai --------------
@@ -520,7 +542,10 @@ assert.ok(doubleCompleted.includes(END_SENTINEL), "laporan akhir terbaru yang te
 // --- 7. Tanpa laporan akhir -> formatter tetap benar (tanpa laporan palsu) ---
 const noReport = buildAgentActivityCopy({ events, meta });
 assert.ok(noReport.includes("[ACTIVITY]"), "tanpa laporan: ACTIVITY tetap ada");
-assert.ok(noReport.includes("[REPEATED ACTIVITY]"), "tanpa laporan: REPEATED tetap ada");
+assert.ok(
+  !noReport.includes("[REPEATED ACTIVITY]") && !noReport.includes("No repeated activity."),
+  "tanpa laporan & repeated kosong: blok REPEATED tidak ikut ter-copy"
+);
 assert.ok(noReport.includes("Task ID: 78d18acc14194456b4791b86c651fd48"), "tanpa laporan: metadata tetap ada");
 const bodyOnly = buildAgentActivityCopy({
   events: [{ event_type: "task_failed", timestamp: 1700000002, payload: {} }],

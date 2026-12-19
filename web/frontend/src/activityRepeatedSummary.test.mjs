@@ -6,7 +6,7 @@
 //       [REPEATED ACTIVITY]
 //       - path:start-end × N
 //       Total repeated activity: N
-//     dan "No repeated activity." bila tidak ada yang berulang.
+//     dan blok TIDAK dirender sama sekali bila tidak ada yang berulang.
 //   - Hitungan per path + RENTANG read_file memakai countRepeatedActivity
 //     (fungsi yang sama dengan copy clipboard) -> search tidak ikut dicampur.
 //   - Badge/state "repeated" inline di baris aktivitas sudah TIDAK ada.
@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { countRepeatedActivity } from "./activityCopy.js";
+import { countRepeatedActivity, buildAgentActivityCopy } from "./activityCopy.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const src = readFileSync(join(here, "components", "AgentActivity.vue"), "utf8");
@@ -28,11 +28,21 @@ assert.ok(
   src.includes("- {{ rep.label || rep.path }} × {{ rep.count }}"),
   "baris ringkasan berformat `- path:start-end × N`"
 );
+assert.ok(src.includes("Total repeated activity: {{ repeatedTotal }}"), "baris total `Total repeated activity: N`");
+// Blok repeated HANYA dirender saat daftar repeated TIDAK kosong.
+// Fallback "No repeated activity." dihapus supaya blok tidak tampil saat bersih.
 assert.ok(
-  src.includes("Total repeated activity: {{ repeatedTotal }}"),
-  "baris total `Total repeated activity: N`"
+  !src.includes("No repeated activity."),
+  "fallback `No repeated activity.` sudah dihapus dari UI"
 );
-assert.ok(src.includes("No repeated activity."), "fallback `No repeated activity.` dipertahankan");
+assert.ok(
+  src.includes('v-if="!empty && repeats.length"'),
+  "blok [REPEATED ACTIVITY] dirender hanya bila repeats tidak kosong"
+);
+assert.ok(
+  !src.includes("act-repeated-empty"),
+  "elemen kosong `act-repeated-empty` sudah tidak ada"
+);
 
 // Urutan tempat: blok ringkasan dirender SETELAH timeline (di bawah log).
 const tpl = src.slice(src.indexOf("<template>"));
@@ -86,4 +96,34 @@ assert.equal(mixed.items.length, 1, "hanya read_file yang masuk ringkasan");
 assert.equal(mixed.items[0].label, `${PATH}:10-20`);
 assert.equal(mixed.total, 2);
 
-console.log("[OK] activityRepeatedSummary: ringkasan repeated di bawah log (format copy, oranye+⚠ di judul), badge inline dihapus.");
+// --- 5. Repeated kosong vs ada: UI + copy log --------------------------------
+// (a) Repeated KOSONG -> tidak tampil di UI, dan tidak ada di hasil copy.
+const emptyCopy = buildAgentActivityCopy({
+  events: [{ event_type: "task_started", timestamp: 1700000001, payload: {} }],
+  meta: { taskId: "t-empty", status: "completed" },
+});
+assert.equal(
+  emptyCopy.indexOf("[REPEATED ACTIVITY]"),
+  -1,
+  "repeated kosong: [REPEATED ACTIVITY] tidak ada di hasil copy"
+);
+assert.ok(
+  !emptyCopy.includes("No repeated activity."),
+  "repeated kosong: 'No repeated activity.' tidak ada di hasil copy"
+);
+assert.ok(emptyCopy.includes("[READ SUMMARY]"), "repeated kosong: [READ SUMMARY] tetap ada (tidak diubah)");
+
+// (b) Repeated ADA -> tetap tampil di UI maupun di hasil copy, format sama.
+const filledCopy = buildAgentActivityCopy({
+  events: [
+    obs({ start_line: 10, end_line: 20 }),
+    obs({ start_line: 10, end_line: 20 }),
+  ],
+  meta: { taskId: "t-filled", status: "completed" },
+});
+assert.ok(filledCopy.includes("[REPEATED ACTIVITY]"), "repeated ada: section [REPEATED ACTIVITY] ada di copy");
+assert.ok(filledCopy.includes(`- ${PATH}:10-20 × 2`), "repeated ada: baris ringkasan sama seperti UI");
+assert.ok(filledCopy.includes("Total repeated activity: 2"), "repeated ada: baris total sama seperti UI");
+assert.ok(filledCopy.includes("[READ SUMMARY]"), "repeated ada: [READ SUMMARY] tetap ada (tidak diubah)");
+
+console.log("[OK] activityRepeatedSummary: ringkasan repeated di bawah log (format copy, oranye+⚠ di judul), badge inline dihapus, blok hanya dirender saat ada isinya (UI + copy).");

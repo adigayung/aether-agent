@@ -87,6 +87,26 @@ assert.equal(withOutline.items[0].overlapLines, 0, "outline tidak membuat tumpan
 const fullRead = summarizeReadActivity([readEvent({ path: "a.py", total_lines: 300 })]);
 assert.equal(fullRead.items[0].linesRead, 300, "baca utuh dihitung 1 sampai total baris");
 
+// Baca per SYMBOL dihitung seperti baca rentang: baris symbol masuk total
+// baris dibaca dan tumpang tindih (format READ SUMMARY tidak berubah).
+const symSummary = summarizeReadActivity([
+  readEvent({
+    path: TRACKER,
+    total_lines: 1261,
+    symbol: { name: "_gate", qualified_name: "_gate", start_line: 100, end_line: 199 },
+  }),
+  readEvent({
+    path: TRACKER,
+    total_lines: 1261,
+    symbol: { name: "_gate", qualified_name: "_gate", start_line: 100, end_line: 199 },
+  }),
+  readEvent({ path: TRACKER, start_line: 150, end_line: 249, total_lines: 1261 }),
+]);
+assert.equal(symSummary.items[0].linesRead, 100 + 100 + 100, "baris symbol masuk total baris dibaca");
+assert.equal(symSummary.items[0].count, 3, "baca symbol tetap dihitung sebagai pembacaan");
+// Tumpang tindih: 100..199 (2x) + 150..249 -> baris 100..199 tertutup >=2x (100 baris).
+assert.equal(symSummary.items[0].overlapLines, 100, "baris symbol ikut dihitung tumpang tindih");
+
 // Urutan: total baris dibaca TERBESAR dulu; maksimal 5 file.
 const multi = [];
 for (const [path, lines] of [

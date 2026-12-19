@@ -181,4 +181,27 @@ assert.ok(
 // Baris ACTIVITY juga memuat rentang masing-masing bacaan.
 assert.ok(copyText.includes(`${PATH}:1200-1450`), "ACTIVITY memuat rentang bacaan");
 
+// --- 8. Baca per SYMBOL: `path · nama (N baris)`, bukan rentang baris -------
+const symText = activityFor([
+  obsRead(PATH, {
+    total_lines: 4495,
+    start_line: 880,
+    end_line: 999,
+    symbol: { name: "_completion_gate", qualified_name: "_completion_gate", start_line: 880, end_line: 999 },
+  }),
+]);
+assert.ok(
+  symText.includes(`${PATH} · _completion_gate (120 baris)`),
+  `baca symbol menampilkan nama symbol + jumlah baris (got: ${symText})`
+);
+assert.ok(!symText.includes(`${PATH}:880-999`), "baca symbol TIDAK menampilkan rentang baris");
+
+// Label symbol juga dipakai di daftar repeated (kunci = label symbol).
+const symRepeated = countRepeatedActivity([
+  obsRead(PATH, { total_lines: 4495, symbol: { qualified_name: "_completion_gate", start_line: 880, end_line: 999 } }),
+  obsRead(PATH, { total_lines: 4495, symbol: { qualified_name: "_completion_gate", start_line: 880, end_line: 999 } }),
+]);
+assert.equal(symRepeated.items.length, 1, "baca symbol yang sama 2x = repeated");
+assert.equal(symRepeated.items[0].label, `${PATH} · _completion_gate (120 baris)`);
+
 console.log("[OK] activityRange: rentang read_file/edit_file ditampilkan + repeated dihitung per path+rentang.");
