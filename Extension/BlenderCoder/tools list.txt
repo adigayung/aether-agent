@@ -34,6 +34,8 @@ ROADMAP BLENDERCODER - UPDATE
 5. UV / material / tekstur
 ✅ blender.coder.uv_unwrap - UV unwrap otomatis, smart UV project
 ✅ blender.coder.material_rename - rapihin nama material
+✅ blender.coder.texture_assign - pasang file gambar ke material object (base_color, roughness, metallic, normal, emission)
+✅ blender.coder.object_rename - ganti nama object, daftar nama_lama=nama_baru atau cari-ganti massal
 ✅ blender.coder.texture_pack - kumpulin tekstur jadi 1 folder
 ✅ blender.coder.texture_resize - tekstur 4K dikecilin jadi 1K / 512
 ✅ blender.coder.vertex_color - warna vertex, low-poly tanpa tekstur
@@ -68,6 +70,6 @@ ROADMAP BLENDERCODER - UPDATE
 ✅ blender.coder.turntable - render muter 360 derajat jadi deretan frame_001.png dst
 
 RINGKASAN
-Sudah: 46 tool
+Sudah: 48 tool
 Belum: 0 tool
 - (semua tool roadmap sudah terdaftar)

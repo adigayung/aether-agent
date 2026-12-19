@@ -512,6 +512,44 @@ except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
     globals().update({_n: getattr(_set_mod, _n) for _n in _SET_PUBLIC_NAMES})
 
 
+# --- Tahap 11: 2 tool tambahan (additive, modul terpisah) -------------------
+# ``lod_group_set`` (pasangan blender.coder.lod_create) + ``animator_create``
+# (bikin AnimatorController BARU dari clip yang ada). Modul ini berdiri sendiri
+# (tools/lod_animator_tools.py); nama di sini hanya di re-export supaya
+# extension.py bisa mendaftarkannya lewat ``getattr(module, builder_name)``
+# tanpa mengubah kontrak tool lama.
+_LOD_ANIMATOR_PUBLIC_NAMES = (
+    "LodGroupSetTool",
+    "AnimatorCreateTool",
+    "build_lod_group_set_tool",
+    "build_animator_create_tool",
+)
+
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from lod_animator_tools import (  # noqa: E402,F401
+        LodGroupSetTool,
+        AnimatorCreateTool,
+        build_lod_group_set_tool,
+        build_animator_create_tool,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu11
+    import sys as _sys11
+
+    _lod_mod = _sys11.modules.get("lod_animator_tools")
+    if _lod_mod is None:
+        _spec = _ilu11.spec_from_file_location(
+            "lod_animator_tools",
+            str(Path(__file__).resolve().parent / "lod_animator_tools.py"),
+        )
+        if _spec is None or _spec.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load lod_animator_tools.py")
+        _lod_mod = _ilu11.module_from_spec(_spec)
+        _sys11.modules["lod_animator_tools"] = _lod_mod
+        _spec.loader.exec_module(_lod_mod)
+    globals().update({_n: getattr(_lod_mod, _n) for _n in _LOD_ANIMATOR_PUBLIC_NAMES})
+
+
 # --- Tahap 8 pemecahan unity_tools.py ---------------------------------------
 # Sisa tool yang BELUM dipecah di Tahap 1-6 sekarang tinggal di
 # ``remaining_tools.py``: kelompok Scan/utility (ProjectScanTool, ScriptScanTool,
@@ -924,6 +962,8 @@ __all__ = [
     "build_import_set_tool",
     "build_animator_set_tool",
     "build_physics_set_tool",
+    "build_lod_group_set_tool",
+    "build_animator_create_tool",
     "build_setting_tools",
     "ADDABLE_COMPONENTS",
     "AssetImportTool",
@@ -941,6 +981,8 @@ __all__ = [
     "ImportSetTool",
     "AnimatorSetTool",
     "PhysicsSetTool",
+    "LodGroupSetTool",
+    "AnimatorCreateTool",
     "SETTING_TOOL_CLASSES",
     "IMPORT_PROFILES",
     "IMPORT_MODEL_SUFFIXES",

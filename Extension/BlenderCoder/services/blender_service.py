@@ -57,6 +57,15 @@ SUPPORTED_OUTPUT_FORMATS = (".fbx", ".glb", ".obj", ".blend")
 #: Shorthand target formats for ``blender.coder.batch_convert``.
 TARGET_FORMATS = (".fbx", ".glb", ".obj", ".blend")
 
+#: Map types accepted by ``blender.coder.texture_assign``.
+TEXTURE_ASSIGN_MAPS = (
+    "base_color",
+    "roughness",
+    "metallic",
+    "normal",
+    "emission",
+)
+
 #: Directory holding the in-Blender scripts (sibling of ``services/``).
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 
@@ -1436,20 +1445,28 @@ class BlenderCoderService:
         anchor_frame: Any = None,
         frame_start: Any = None,
         frame_end: Any = None,
+        assign_target: Any = "",
+        image_path: Any = "",
+        map_type: Any = "base_color",
+        pairs: Any = None,
+        find_text: Any = "",
+        replace_text: Any = "",
+        outputs: Any = None,
         tool: str = "",
     ) -> Dict[str, Any]:
         """Run one mesh operation in ``scripts/mesh_model.py``.
 
         The source file is only read: the result is exported to the format
         implied by ``output_path`` using the same exporters as ``convert``.
+        Extra outputs may be given through ``outputs`` (list or single path).
         """
         tool = tool or (NAMESPACE + operation)
         target, ext, error = self._resolve_3d_file(path, tool)
         if error is not None:
             return error
 
-        out_path = self._resolve_output_path(output_path)
-        if out_path is None:
+        out_list = self._create_outputs(output_path, outputs)
+        if not out_list:
             return {
                 "status": "error",
                 "tool": tool,
@@ -1461,47 +1478,47 @@ class BlenderCoderService:
                 ),
             }
 
-        out_ext = out_path.suffix.lower()
-        if out_ext not in SUPPORTED_OUTPUT_FORMATS:
-            return {
-                "status": "error",
-                "tool": tool,
-                "file": str(target),
-                "output_path": str(out_path),
-                "format": out_ext,
-                "supported_formats": list(SUPPORTED_OUTPUT_FORMATS),
-                "reason": (
-                    f"Akhiran tujuan '{out_ext or '(tanpa ekstensi)'}' tidak "
-                    "didukung. Format tujuan yang didukung: "
-                    + ", ".join(SUPPORTED_OUTPUT_FORMATS)
-                    + "."
-                ),
-            }
-
-        if out_path == target:
-            return {
-                "status": "error",
-                "tool": tool,
-                "file": str(target),
-                "output_path": str(out_path),
-                "reason": (
-                    "output_path sama dengan file masuk; file asli tidak boleh "
-                    "ditimpa. Pilih path keluaran lain."
-                ),
-            }
-
         overwrite_flag = self._truthy(overwrite, False)
-        if out_path.exists() and not overwrite_flag:
-            return {
-                "status": "error",
-                "tool": tool,
-                "file": str(target),
-                "output_path": str(out_path),
-                "reason": (
-                    f"File keluaran sudah ada: {out_path}. Set overwrite=true "
-                    "untuk menimpanya."
-                ),
-            }
+        for candidate in out_list:
+            cand_ext = candidate.suffix.lower()
+            if cand_ext not in SUPPORTED_OUTPUT_FORMATS:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "output_path": str(candidate),
+                    "format": cand_ext,
+                    "supported_formats": list(SUPPORTED_OUTPUT_FORMATS),
+                    "reason": (
+                        f"Akhiran tujuan "
+                        f"'{cand_ext or '(tanpa ekstensi)'}' tidak "
+                        "didukung. Format tujuan yang didukung: "
+                        + ", ".join(SUPPORTED_OUTPUT_FORMATS)
+                        + "."
+                    ),
+                }
+            if candidate == target:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "output_path": str(candidate),
+                    "reason": (
+                        "output_path sama dengan file masuk; file asli tidak "
+                        "boleh ditimpa. Pilih path keluaran lain."
+                    ),
+                }
+            if candidate.exists() and not overwrite_flag:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "output_path": str(candidate),
+                    "reason": (
+                        f"File keluaran sudah ada: {candidate}. Set "
+                        "overwrite=true untuk menimpanya."
+                    ),
+                }
 
         def _blank(value: Any) -> bool:
             return value is None or (isinstance(value, str) and not value.strip())
@@ -1722,16 +1739,21 @@ class BlenderCoderService:
             validated["method"] = uv_method
             validated["margin"] = mg
         elif operation in ("texture_pack", "texture_resize"):
-            if out_ext != ".blend":
+            bad_outs = [
+                str(p) for p in out_list if p.suffix.lower() != ".blend"
+            ]
+            if bad_outs:
                 return {
                     "status": "error",
                     "tool": tool,
                     "file": str(target),
-                    "output_path": str(out_path),
-                    "format": out_ext,
+                    "output_path": ", ".join(bad_outs),
+                    "format": ", ".join(
+                        sorted({Path(b).suffix.lower() for b in bad_outs})
+                    ),
                     "reason": (
                         f"{operation} hanya menerima output .blend "
-                        f"(diminta: '{out_ext or '(tanpa ekstensi)'}'). "
+                        f"(diminta: {', '.join(bad_outs)}). "
                         "Tekstur yang dipack/di-resize disimpan di dalam file "
                         "blend supaya file texture asli di disk tidak diubah."
                     ),
@@ -1816,6 +1838,139 @@ class BlenderCoderService:
             arg2 = tn
             validated["from_name"] = fn
             validated["to_name"] = tn
+        elif operation == "texture_assign":
+            tgt = str(assign_target or "").strip()
+            if not tgt:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        "target wajib diisi: nama object ATAU nama material "
+                        "yang mau dipasang teksturnya (harus cocok persis)."
+                    ),
+                }
+            img_raw = str(image_path or "").strip()
+            if not img_raw:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        "image_path wajib diisi: path file gambar yang mau "
+                        "dipasang (mis. 'tekstur/tembok.png')."
+                    ),
+                }
+            img = Path(img_raw)
+            if self._root is not None and not img.is_absolute():
+                img = Path(self._root) / img
+            try:
+                img = img.expanduser().resolve()
+            except OSError:  # pragma: no cover
+                img = img.absolute()
+            if not img.is_file():
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "image_path": str(img),
+                    "reason": (
+                        f"File gambar tidak ditemukan: {img}. Periksa "
+                        "path image_path lalu coba lagi."
+                    ),
+                }
+            mt = str(map_type or "base_color").strip().lower() or "base_color"
+            if mt not in TEXTURE_ASSIGN_MAPS:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        f"map_type '{map_type}' tidak didukung. Pilihan: "
+                        + ", ".join(TEXTURE_ASSIGN_MAPS)
+                        + "."
+                    ),
+                }
+            arg1 = tgt
+            arg2 = str(img)
+            arg3 = mt
+            validated["target"] = tgt
+            validated["image_path"] = str(img)
+            validated["map_type"] = mt
+        elif operation == "object_rename":
+            rename_pairs = []
+            if isinstance(pairs, (list, tuple)):
+                items = list(pairs)
+            elif isinstance(pairs, str) and pairs.strip():
+                items = [pairs]
+            else:
+                items = []
+            for item in items:
+                if isinstance(item, dict):
+                    old_name = str(item.get("from") or "").strip()
+                    new_name = str(item.get("to") or "").strip()
+                elif isinstance(item, (list, tuple)) and len(item) == 2:
+                    old_name = str(item[0] or "").strip()
+                    new_name = str(item[1] or "").strip()
+                else:
+                    text = str(item or "").strip()
+                    if not text:
+                        continue
+                    if "=" not in text:
+                        return {
+                            "status": "error",
+                            "tool": tool,
+                            "file": str(target),
+                            "reason": (
+                                f"Rename '{text}' harus berbentuk "
+                                "'nama_lama=nama_baru'."
+                            ),
+                        }
+                    old_name, _, new_name = text.partition("=")
+                    old_name = old_name.strip()
+                    new_name = new_name.strip()
+                if not old_name or not new_name:
+                    return {
+                        "status": "error",
+                        "tool": tool,
+                        "file": str(target),
+                        "reason": (
+                            "Setiap rename harus punya nama_lama dan "
+                            "nama_baru (contoh: 'Tembok_xMin=Dinding_Kiri')."
+                        ),
+                    }
+                rename_pairs.append((old_name, new_name))
+            ft = str(find_text or "").strip()
+            rt = str(replace_text or "")
+            if "=" in ft:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        f"find_text '{ft}' tidak boleh mengandung '='. "
+                        "Daftar 'nama_lama=nama_baru' ditaruh di pairs."
+                    ),
+                }
+            if not rename_pairs and not ft:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "reason": (
+                        "Isi minimal satu dari: pairs (daftar "
+                        "'nama_lama=nama_baru') atau find_text (pola "
+                        "cari-ganti teks di nama object)."
+                    ),
+                }
+            arg1 = ";".join(f"{a}={b}" for a, b in rename_pairs)
+            arg2 = ft
+            arg3 = rt
+            validated["pairs"] = [
+                {"from": a, "to": b} for a, b in rename_pairs
+            ]
+            validated["find_text"] = ft
+            validated["replace_text"] = rt
         elif operation == "vertex_color":
             vc_mode = str(mode or "").strip().lower()
             if vc_mode not in ("fill", "clear"):
@@ -2149,72 +2304,123 @@ class BlenderCoderService:
                 validated["frame_start"] = fs
                 validated["frame_end"] = fe
 
-        try:
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            return {
-                "status": "error",
-                "tool": tool,
-                "file": str(target),
-                "output_path": str(out_path),
-                "reason": f"Gagal membuat folder keluaran '{out_path.parent}': {exc}",
-            }
+        out: Dict[str, Any] = {}
+        extra_outputs: List[str] = []
+        for idx, out_path in enumerate(out_list):
+            out_ext = out_path.suffix.lower()
+            if out_ext not in SUPPORTED_OUTPUT_FORMATS:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "output_path": str(out_path),
+                    "format": out_ext,
+                    "supported_formats": list(SUPPORTED_OUTPUT_FORMATS),
+                    "reason": (
+                        f"Akhiran tujuan '{out_ext or '(tanpa ekstensi)'}' "
+                        "tidak didukung. Format tujuan yang didukung: "
+                        + ", ".join(SUPPORTED_OUTPUT_FORMATS)
+                        + "."
+                    ),
+                }
+            if out_path == target:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "output_path": str(out_path),
+                    "reason": (
+                        "output_path sama dengan file masuk; file asli tidak "
+                        "boleh ditimpa. Pilih path keluaran lain."
+                    ),
+                }
+            if out_path.exists() and not overwrite_flag:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "output_path": str(out_path),
+                    "reason": (
+                        f"File keluaran sudah ada: {out_path}. Set "
+                        "overwrite=true untuk menimpanya."
+                    ),
+                }
+            try:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "file": str(target),
+                    "output_path": str(out_path),
+                    "reason": (
+                        f"Gagal membuat folder keluaran "
+                        f"'{out_path.parent}': {exc}"
+                    ),
+                }
 
-        fmt = out_ext.lstrip(".")
-        script_args = [
-            operation,
-            str(target),
-            str(out_path),
-            fmt,
-            arg1,
-            arg2,
-            arg3,
-        ]
-        result = self.run_script(
-            "mesh_model.py",
-            arguments=script_args,
-            tool=tool,
-        )
-        if not result.get("ok"):
-            return {
-                "status": result.get("status", "error"),
-                "tool": tool,
-                "operation": operation,
-                "file": str(target),
-                "format": ext,
-                "output_path": str(out_path),
-                "reason": result.get("reason", "Gagal menjalankan operasi mesh."),
-            }
-
-        report = result.get("payload") or {}
-        out: Dict[str, Any] = {
-            "status": "ok",
-            "tool": tool,
-            "operation": operation,
-            "file": str(target),
-            "format": ext,
-            "input": str(target),
-            "output_path": str(out_path),
-            "output_format": out_ext,
-            "source_untouched": True,
-        }
-        out.update(report)
-        out["status"] = "ok"
-        out["tool"] = tool
-        out["operation"] = operation
-        out["file"] = str(target)
-        out["format"] = ext
-        out["input"] = str(target)
-        out["output_path"] = str(out_path)
-        out["output_format"] = out_ext
-        out["source_untouched"] = True
-        out.update(validated)
-        # Surface the operation detail fields (renamed_count, packed_count,
-        # ...) at the top level too; the nested 'detail' block stays as-is.
-        detail = out.get("detail")
-        if isinstance(detail, dict):
-            for key, value in detail.items():
-                out.setdefault(key, value)
+            fmt = out_ext.lstrip(".")
+            script_args = [
+                operation,
+                str(target),
+                str(out_path),
+                fmt,
+                arg1,
+                arg2,
+                arg3,
+            ]
+            result = self.run_script(
+                "mesh_model.py",
+                arguments=script_args,
+                tool=tool,
+            )
+            if not result.get("ok"):
+                return {
+                    "status": result.get("status", "error"),
+                    "tool": tool,
+                    "operation": operation,
+                    "file": str(target),
+                    "format": ext,
+                    "output_path": str(out_path),
+                    "reason": result.get(
+                        "reason", "Gagal menjalankan operasi mesh."
+                    ),
+                }
+            report = result.get("payload") or {}
+            if idx == 0:
+                out = {
+                    "status": "ok",
+                    "tool": tool,
+                    "operation": operation,
+                    "file": str(target),
+                    "format": ext,
+                    "input": str(target),
+                    "output_path": str(out_path),
+                    "output_format": out_ext,
+                    "source_untouched": True,
+                }
+                out.update(report)
+                out["status"] = "ok"
+                out["tool"] = tool
+                out["operation"] = operation
+                out["file"] = str(target)
+                out["format"] = ext
+                out["input"] = str(target)
+                out["output_path"] = str(out_path)
+                out["output_format"] = out_ext
+                out["source_untouched"] = True
+                out.update(validated)
+                # Surface the operation detail fields (renamed_count,
+                # packed_count, ...) at the top level too; the nested
+                # 'detail' block stays as-is.
+                detail = out.get("detail")
+                if isinstance(detail, dict):
+                    for key, value in detail.items():
+                        out.setdefault(key, value)
+            else:
+                extra_outputs.append(str(out_path))
+        if extra_outputs:
+            out["outputs"] = extra_outputs
         return out
 
     # ------------------------------------------------------------------
@@ -2389,6 +2595,70 @@ class BlenderCoderService:
             from_name=from_name,
             to_name=to_name,
             tool=NAMESPACE + "material_rename",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.texture_assign
+    # ------------------------------------------------------------------
+    def texture_assign(
+        self,
+        path: str = "",
+        output_path: str = "",
+        outputs: Any = None,
+        overwrite: Any = False,
+        target: Any = "",
+        image_path: Any = "",
+        map_type: Any = "base_color",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Attach an image file to a material as one PBR map type.
+
+        ``target`` is an object name OR a material name (exact match).
+        ``map_type`` is one of base_color, roughness, metallic, normal,
+        emission; normal maps are wired through a Normal Map node.
+        """
+        return self._mesh_one(
+            "texture_assign",
+            path,
+            output_path,
+            overwrite=overwrite,
+            outputs=outputs,
+            assign_target=target,
+            image_path=image_path,
+            map_type=map_type,
+            tool=NAMESPACE + "texture_assign",
+        )
+
+    # ------------------------------------------------------------------
+    # blender.coder.object_rename
+    # ------------------------------------------------------------------
+    def object_rename(
+        self,
+        path: str = "",
+        output_path: str = "",
+        outputs: Any = None,
+        overwrite: Any = False,
+        pairs: Any = None,
+        find_text: Any = "",
+        replace_text: Any = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Rename scene objects via 'old=new' pairs and/or bulk find/replace.
+
+        Names that are not found are reported (never silently ignored); a
+        requested name that collides with another object gets a _N suffix and
+        the final name is reported.
+        """
+        return self._mesh_one(
+            "object_rename",
+            path,
+            output_path,
+            overwrite=overwrite,
+            outputs=outputs,
+            pairs=pairs,
+            find_text=find_text,
+            replace_text=replace_text,
+            tool=NAMESPACE + "object_rename",
         )
 
     # ------------------------------------------------------------------

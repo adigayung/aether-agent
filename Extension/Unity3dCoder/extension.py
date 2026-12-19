@@ -343,6 +343,10 @@ class Unity3dCoderExtension(Extension):
             "build_import_set_tool",
             "build_animator_set_tool",
             "build_physics_set_tool",
+            # Tool ke-32..ke-33 (write): ``lod_group_set`` + ``animator_create``
+            # — additive; loop lama di atas tidak berubah, tidak ada rename.
+            "build_lod_group_set_tool",
+            "build_animator_create_tool",
         ):
             try:
                 setting_builder = getattr(module, setting_builder_name, None)

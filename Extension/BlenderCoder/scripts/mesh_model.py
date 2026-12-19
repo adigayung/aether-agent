@@ -7,7 +7,8 @@ Run by ``BlenderCoderService.run_script`` as::
 
 ``op`` is one of ``cleanup_mesh``, ``decimate``, ``triangulate``,
 ``smooth_shade``, ``separate_merge``, ``remesh``, ``uv_unwrap``,
-``material_rename``, ``texture_pack``, ``texture_resize``, ``vertex_color``,
+``material_rename``, ``texture_assign``, ``object_rename``,
+``texture_pack``, ``texture_resize``, ``vertex_color``,
 ``lod_create``.
 
 Per-op trailing arguments:
@@ -20,6 +21,11 @@ Per-op trailing arguments:
 * remesh        -> arg1 = voxel_size_m (float, empty = hitung otomatis)
 * uv_unwrap     -> arg1 = method (smart|cube), arg2 = margin (float, 0.003)
 * material_rename -> arg1 = from_name, arg2 = to_name
+* texture_assign -> arg1 = target (nama object ATAU material),
+                    arg2 = image_path, arg3 = map_type
+                    (base_color|roughness|metallic|normal|emission)
+* object_rename -> arg1 = daftar "nama_lama=nama_baru" dipisah ';',
+                   arg2 = find_text, arg3 = replace_text (cari-ganti massal)
 * texture_pack  -> (none, output must be .blend)
 * texture_resize-> arg1 = max_size (int 64..8192)
 * vertex_color  -> arg1 = mode (fill|clear), arg2 = layer_name,
@@ -916,6 +922,223 @@ def op_material_rename(params):
         "from_name": from_name,
         "to_name": to_name,
         "material_names": sorted(m.name for m in bpy.data.materials),
+    }
+
+
+TEXTURE_ASSIGN_MAPS = (
+    "base_color",
+    "roughness",
+    "metallic",
+    "normal",
+    "emission",
+)
+PRINCIPLED_INPUTS = {
+    "base_color": ("Base Color",),
+    "roughness": ("Roughness",),
+    "metallic": ("Metallic",),
+    "emission": ("Emission Color", "Emission"),
+    "normal": ("Normal",),
+}
+
+
+def _find_or_create_principled(mat):
+    """Return the Principled BSDF node of ``mat``, creating it if missing."""
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    bsdf = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf is not None:
+        return bsdf, False
+    output = next((n for n in nodes if n.type == "OUTPUT_MATERIAL"), None)
+    if output is None:
+        output = nodes.new("ShaderNodeOutputMaterial")
+        output.location = (300.0, 0.0)
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (0.0, 0.0)
+    links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    return bsdf, True
+
+
+def _resolve_assign_material(target):
+    """Material by exact name, else first material of object by exact name."""
+    mat = next((m for m in bpy.data.materials if m.name == target), None)
+    if mat is not None:
+        return mat, None, ("material", target)
+    obj = next((o for o in bpy.data.objects if o.name == target), None)
+    if obj is None:
+        available_mats = sorted(m.name for m in bpy.data.materials)
+        available_objs = sorted(o.name for o in bpy.data.objects)
+        raise ValueError(
+            "Object/material bernama '%s' tidak ditemukan. Material yang ada: "
+            "%s. Object yang ada: %s"
+            % (
+                target,
+                ", ".join(available_mats) or "(tidak ada)",
+                ", ".join(available_objs) or "(tidak ada)",
+            )
+        )
+    if obj.material_slots:
+        for slot in obj.material_slots:
+            if slot.material is not None:
+                return slot.material, obj, ("object", target)
+    new_mat = bpy.data.materials.new("MAT_" + obj.name)
+    new_mat.use_nodes = True
+    if obj.type == "MESH":
+        obj.data.materials.append(new_mat)
+    else:
+        obj.active_material = new_mat
+    return new_mat, obj, ("object", target)
+
+
+def op_texture_assign(params):
+    """Assign an image file to a material node tree for one map type."""
+    target = str(params.get("target") or "").strip()
+    image_path = str(params.get("image_path") or "").strip()
+    map_type = str(params.get("map_type") or "base_color").strip().lower()
+    if not target:
+        raise ValueError("target (nama object atau material) tidak boleh kosong.")
+    if not image_path:
+        raise ValueError("image_path wajib diisi.")
+    if map_type not in TEXTURE_ASSIGN_MAPS:
+        raise ValueError(
+            "map_type '%s' tidak didukung. Pilihan: %s"
+            % (map_type, ", ".join(TEXTURE_ASSIGN_MAPS))
+        )
+    if not os.path.isfile(image_path):
+        raise ValueError("File gambar tidak ditemukan: %s" % image_path)
+
+    mat, obj, matched_by = _resolve_assign_material(target)
+    mat.use_nodes = True
+    bsdf, bsdf_created = _find_or_create_principled(mat)
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+
+    image = bpy.data.images.load(image_path, check_existing=True)
+    if map_type in ("normal", "roughness", "metallic"):
+        try:
+            image.colorspace_settings.name = "Non-Color"
+        except Exception:  # noqa: BLE001 - color space is best effort
+            pass
+
+    tex = nodes.new("ShaderNodeTexImage")
+    tex.image = image
+    tex.label = "%s (%s)" % (image.name, map_type)
+    tex.location = (-400.0, 0.0)
+    added_nodes = [tex.name]
+
+    input_names = PRINCIPLED_INPUTS[map_type]
+    if map_type == "normal":
+        nmap = nodes.new("ShaderNodeNormalMap")
+        nmap.location = (-180.0, -200.0)
+        added_nodes.append(nmap.name)
+        links.new(tex.outputs["Color"], nmap.inputs["Color"])
+        source_socket = nmap.outputs["Normal"]
+    else:
+        source_socket = tex.outputs["Color"]
+
+    dest = None
+    for name in input_names:
+        if name in bsdf.inputs:
+            dest = bsdf.inputs[name]
+            break
+    if dest is None:
+        raise ValueError(
+            "Principled BSDF tidak punya input untuk map '%s' (dicari: %s)."
+            % (map_type, ", ".join(input_names))
+        )
+    links.new(source_socket, dest)
+
+    return {
+        "material_name": mat.name,
+        "matched_by": matched_by[0],
+        "target": target,
+        "object_name": obj.name if obj is not None else "",
+        "map_type": map_type,
+        "image_name": image.name,
+        "image_path": image_path,
+        "linked_input": dest.name,
+        "node_names": sorted(n.name for n in nodes),
+        "added_nodes": added_nodes,
+        "image_texture_node": tex.name,
+        "principled_created": bsdf_created,
+        "principled_node": bsdf.name,
+    }
+
+
+def _unique_object_name(base, taken):
+    """Pick 'base' or 'base_1', 'base_2', ... that is not in ``taken``."""
+    if base not in taken:
+        return base
+    index = 1
+    while "%s_%d" % (base, index) in taken:
+        index += 1
+    return "%s_%d" % (base, index)
+
+
+def op_object_rename(params):
+    """Rename objects by exact pairs and/or a bulk find/replace pattern."""
+    pairs = list(params.get("pairs") or [])
+    find_text = str(params.get("find_text") or "")
+    replace_text = str(params.get("replace_text") or "")
+    if not pairs and not find_text:
+        raise ValueError(
+            "Isi minimal satu rename '<nama_lama>=<nama_baru>' atau pola "
+            "find_text untuk cari-ganti nama object."
+        )
+
+    objects = list(bpy.data.objects)
+    reserved = set(o.name for o in objects)
+    renamed = []
+    not_found = []
+
+    def _apply(obj, requested):
+        taken = reserved - {obj.name}
+        final = _unique_object_name(requested, taken)
+        old = obj.name
+        reserved.discard(old)
+        obj.name = final
+        reserved.add(final)
+        renamed.append(
+            {
+                "from": old,
+                "requested": requested,
+                "final": final,
+                "suffixed": final != requested,
+            }
+        )
+
+    for old_name, new_name in pairs:
+        old_name = str(old_name or "").strip()
+        new_name = str(new_name or "").strip()
+        if not old_name or not new_name:
+            raise ValueError(
+                "Rename harus berbentuk 'nama_lama=nama_baru' dengan kedua "
+                "nama terisi (didapat: '%s=%s')." % (old_name, new_name)
+            )
+        targets = [o for o in bpy.data.objects if o.name == old_name]
+        if not targets:
+            not_found.append(old_name)
+            continue
+        for obj in targets:
+            if obj.name == new_name:
+                continue
+            _apply(obj, new_name)
+
+    if find_text:
+        for obj in list(bpy.data.objects):
+            if find_text not in obj.name:
+                continue
+            requested = obj.name.replace(find_text, replace_text)
+            if not requested or requested == obj.name:
+                continue
+            _apply(obj, requested)
+
+    return {
+        "renamed_count": len(renamed),
+        "renamed": renamed,
+        "not_found": not_found,
+        "object_names": sorted(o.name for o in bpy.data.objects),
+        "find_text": find_text,
+        "replace_text": replace_text,
     }
 
 
@@ -1856,6 +2079,8 @@ OPERATIONS = {
     "remesh": op_remesh,
     "uv_unwrap": op_uv_unwrap,
     "material_rename": op_material_rename,
+    "texture_assign": op_texture_assign,
+    "object_rename": op_object_rename,
     "texture_pack": op_texture_pack,
     "texture_resize": op_texture_resize,
     "vertex_color": op_vertex_color,
@@ -2022,6 +2247,62 @@ def main():
             )
         params["from_name"] = from_name
         params["to_name"] = to_name
+    elif op == "texture_assign":
+        target = (raw1 or "").strip()
+        image_path = (raw2 or "").strip()
+        map_type = (raw3 or "base_color").strip().lower()
+        if not target:
+            raise ValueError(
+                "target (nama object atau material) tidak boleh kosong."
+            )
+        if not image_path:
+            raise ValueError("image_path wajib diisi (path file gambar).")
+        if map_type not in TEXTURE_ASSIGN_MAPS:
+            raise ValueError(
+                "map_type '%s' tidak didukung. Didukung: %s"
+                % (raw3, ", ".join(TEXTURE_ASSIGN_MAPS))
+            )
+        image_path = os.path.abspath(image_path)
+        if not os.path.isfile(image_path):
+            raise ValueError("File gambar tidak ditemukan: %s" % image_path)
+        params["target"] = target
+        params["image_path"] = image_path
+        params["map_type"] = map_type
+    elif op == "object_rename":
+        pairs = []
+        for chunk in str(raw1 or "").replace(";", "|").split("|"):
+            text = chunk.strip()
+            if not text:
+                continue
+            if "=" not in text:
+                raise ValueError(
+                    "Rename '%s' harus berbentuk 'nama_lama=nama_baru'."
+                    % text
+                )
+            old_name, _, new_name = text.partition("=")
+            old_name = old_name.strip()
+            new_name = new_name.strip()
+            if not old_name or not new_name:
+                raise ValueError(
+                    "Rename '%s' harus punya nama_lama dan nama_baru."
+                    % text
+                )
+            pairs.append((old_name, new_name))
+        find_text = (raw2 or "").strip()
+        replace_text = (raw3 or "").strip()
+        if not pairs and not find_text:
+            raise ValueError(
+                "Isi minimal satu rename 'nama_lama=nama_baru' atau pola "
+                "find_text untuk cari-ganti nama object."
+            )
+        if find_text and "=" in find_text:
+            raise ValueError(
+                "find_text hanya boleh berisi teks yang dicari (tanpa '='); "
+                "daftar rename ditaruh di argumen pertama."
+            )
+        params["pairs"] = pairs
+        params["find_text"] = find_text
+        params["replace_text"] = replace_text
     elif op == "texture_pack":
         if fmt != "blend":
             raise ValueError(

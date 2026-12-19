@@ -604,6 +604,13 @@ class _BlenderMeshTool(_BlenderTool):
             anchor_frame=arguments.get("anchor_frame"),
             frame_start=arguments.get("frame_start"),
             frame_end=arguments.get("frame_end"),
+            assign_target=arguments.get("target", ""),
+            image_path=arguments.get("image_path", ""),
+            map_type=arguments.get("map_type", "base_color"),
+            pairs=arguments.get("pairs"),
+            find_text=arguments.get("find_text", ""),
+            replace_text=arguments.get("replace_text", ""),
+            outputs=arguments.get("outputs"),
             tool=self.name,
         )
 
@@ -897,6 +904,103 @@ class BlenderMaterialRenameTool(_BlenderMeshTool):
         }
     )
     input_schema["required"] = ["path", "output_path", "from_name", "to_name"]
+
+
+def _outputs_prop() -> Dict[str, Any]:
+    return {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": (
+            "Path keluaran tambahan (boleh banyak); akhiran menentukan "
+            "format (.fbx, .glb, .obj, .blend)."
+        ),
+    }
+
+
+class BlenderTextureAssignTool(_BlenderMeshTool):
+    name = NAMESPACE + "texture_assign"
+    operation = "texture_assign"
+    description = (
+        "Attach an image file to a material of an object as one PBR map: "
+        "base_color, roughness, metallic, normal or emission. target is an "
+        "object name OR a material name (exact); missing image, object or "
+        "material fails with a clear message listing what exists. Creates a "
+        "Principled BSDF (and Material Output) when the material has none, "
+        "adds an Image Texture node and links it to the right input; normal "
+        "maps go through a Normal Map node. Reports the material, the added "
+        "nodes and the linked input. Outputs: output_path plus optional "
+        "outputs list. Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "target": {
+                "type": "string",
+                "description": (
+                    "Nama object ATAU nama material yang mau dipasangi "
+                    "tekstur (cocok persis)."
+                ),
+            },
+            "image_path": {
+                "type": "string",
+                "description": (
+                    "Path file gambar (mis. 'tekstur/tembok.png')."
+                ),
+            },
+            "map_type": {
+                "type": "string",
+                "enum": [
+                    "base_color",
+                    "roughness",
+                    "metallic",
+                    "normal",
+                    "emission",
+                ],
+                "description": "Jenis map PBR (bawaan base_color).",
+            },
+            "outputs": _outputs_prop(),
+        }
+    )
+    input_schema["required"] = [
+        "path", "output_path", "target", "image_path",
+    ]
+
+
+class BlenderObjectRenameTool(_BlenderMeshTool):
+    name = NAMESPACE + "object_rename"
+    operation = "object_rename"
+    description = (
+        "Rename objects in a 3D file. Give pairs (list of 'old=new') and/or "
+        "a bulk find_text/replace_text text substitution on object names. "
+        "Old names that are not found are reported (never silently ignored). "
+        "When a requested name collides with another object a numeric suffix "
+        "(_1, _2, ...) is added and the final name is reported. Geometry, "
+        "materials and UV are untouched. Outputs: output_path plus optional "
+        "outputs list. Source never overwritten."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "pairs": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Daftar 'nama_lama=nama_baru' (boleh diulang).",
+            },
+            "find_text": {
+                "type": "string",
+                "description": (
+                    "Teks yang dicari di nama object untuk rename massal."
+                ),
+            },
+            "replace_text": {
+                "type": "string",
+                "description": "Teks pengganti untuk find_text.",
+            },
+            "outputs": _outputs_prop(),
+        }
+    )
 
 
 class BlenderTexturePackTool(_BlenderMeshTool):
@@ -1951,6 +2055,8 @@ def build_blender_tools(
         BlenderLodCreateTool(service, root=root),
         BlenderUvUnwrapTool(service, root=root),
         BlenderMaterialRenameTool(service, root=root),
+        BlenderTextureAssignTool(service, root=root),
+        BlenderObjectRenameTool(service, root=root),
         BlenderTexturePackTool(service, root=root),
         BlenderTextureResizeTool(service, root=root),
         BlenderVertexColorTool(service, root=root),
@@ -2011,11 +2117,13 @@ __all__ = [
     "BlenderInspectTool",
     "BlenderLodCreateTool",
     "BlenderMaterialRenameTool",
+    "BlenderObjectRenameTool",
     "BlenderNormalizeSizeTool",
     "BlenderRemeshTool",
     "BlenderSeparateMergeTool",
     "BlenderSmoothShadeTool",
     "BlenderStatusTool",
+    "BlenderTextureAssignTool",
     "BlenderTexturePackTool",
     "BlenderTextureResizeTool",
     "BlenderThumbnailTool",
