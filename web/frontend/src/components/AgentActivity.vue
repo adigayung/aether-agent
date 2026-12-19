@@ -31,7 +31,21 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { renderMarkdown } from "../markdown.js";
 // SATU tabel warna+ikon aktivitas (lihat ACTIVITY_VISUALS di activityCopy.js).
-import { activityVisual, visualForTool, countRepeatedActivity } from "../activityCopy.js";
+import {
+  activityVisual,
+  visualForTool,
+  countRepeatedActivity,
+  summarizeReadActivity,
+  estimateResultTokens,
+  formatResultSize,
+  extractTestSummary,
+  clipQuery,
+  editTargetLabel,
+  editDeltasByIndex,
+  deltaLabel,
+  rawPreview,
+  RESULT_SIZE_WARN_TOKENS,
+} from "../activityCopy.js";
 
 const props = defineProps({
   events: { type: Array, default: () => [] },
@@ -218,6 +232,7 @@ function buildUnits(events) {
   const units = [];
   const lastByTool = new Map();
   const openByTool = new Map();
+  const editDeltas = editDeltasByIndex(events);
   let seq = 0;
 
   events.forEach((raw, index) => {
@@ -249,6 +264,11 @@ function buildUnits(events) {
         error: "",
         measures: [],
         repeated: false,
+        deltas: [],
+        sizes: [],
+        searchScope: "",
+        dim: false,
+        testSummary: null,
       };
       units.push(unit);
     }
@@ -278,9 +298,29 @@ function buildUnits(events) {
     if (measured) unit.measures.push(measured);
     if (tool === "read_file" || tool === "edit_file") {
       const obj = asObject(d.content);
-      const label = targetLabel(obj, d.target || "");
-      if (label) unit.labels.push(label);
+      if (tool === "edit_file") {
+        const label = editTargetLabel(obj, d.target || "");
+        if (label) unit.labels.push(label);
+      } else {
+        const label = targetLabel(obj, d.target || "");
+        if (label) unit.labels.push(label);
+      }
     }
+    if (tool === "edit_file") {
+      const delta = editDeltas.get(index);
+      if (delta) unit.deltas.push(delta);
+    }
+    if (tool === "search_code") {
+      const obj = asObject(d.content);
+      const scope = String((obj && obj.path) || d.target || "");
+      if (scope && !unit.searchScope) unit.searchScope = scope;
+      if (obj && obj.count === 0) unit.dim = true;
+    }
+    if (tool === "run_command" && !unit.testSummary) {
+      const summary = extractTestSummary(d.content);
+      if (summary) unit.testSummary = summary;
+    }
+    unit.sizes.push(estimateResultTokens(tool, d.content));
     if (isRepeatContent(d.content)) unit.repeated = true;
     openByTool.delete(tool);
   });
@@ -303,6 +343,11 @@ function mergeUnits(units, nonToolIdx) {
       last.targets = last.targets.concat(u.targets);
       last.labels = last.labels.concat(u.labels);
       last.measures = last.measures.concat(u.measures);
+      last.deltas = last.deltas.concat(u.deltas);
+      last.sizes = last.sizes.concat(u.sizes);
+      if (u.searchScope && !last.searchScope) last.searchScope = u.searchScope;
+      last.dim = last.dim || u.dim;
+      if (u.testSummary && !last.testSummary) last.testSummary = u.testSummary;
       last.called += u.called;
       last.done += u.done;
       last.atEnd = Math.max(last.atEnd, u.atEnd);
@@ -323,6 +368,11 @@ function mergeUnits(units, nonToolIdx) {
       targets: u.targets.slice(),
       labels: u.labels.slice(),
       measures: u.measures.slice(),
+      deltas: u.deltas.slice(),
+      sizes: u.sizes.slice(),
+      searchScope: u.searchScope,
+      dim: u.dim,
+      testSummary: u.testSummary,
       called: u.called,
       done: u.done,
       success: u.success,
@@ -363,13 +413,20 @@ function countLabel(group) {
 // Untuk read_file/edit_file: bila group hanya menyentuh SATU target+rentang
 // yang sama, tampilkan label berentang (`path:1200-1450`) — kalau tidak
 // (banyak rentang/file), jatuh ke perilaku lama (path/direktori bersama).
-function scopeLabel(tool, targets, labels) {
-  if (tool === "read_file" || tool === "edit_file") {
+// Untuk search_code: query ditampilkan dalam tanda kutip + scope path.
+function scopeLabel(group, targets, labels) {
+  if (group.tool === "read_file" || group.tool === "edit_file") {
     const unique = uniqueList(labels);
     if (unique.length === 1) return unique[0];
   }
   if (!targets.length) return "";
-  if (tool === "search_code" || tool === "run_command") return targets[0];
+  if (group.tool === "search_code") {
+    const target = targets[0];
+    const query = clipQuery(target);
+    if (!query) return group.searchScope || "";
+    return group.searchScope ? `"${query}" di ${group.searchScope}` : `"${query}"`;
+  }
+  if (group.tool === "run_command") return targets[0];
   if (targets.length === 1) return targets[0];
   const dirs = uniqueList(
     targets.map((target) => {
@@ -412,8 +469,17 @@ function describeTool(group, status) {
     icon: visual.icon,
     color: visual.color,
     title: meta.verb,
-    scope: scopeLabel(group.tool, targets, group.labels),
+    scope: scopeLabel(group, targets, group.labels),
     count: countLabel(group),
+    // Ringkasan hasil per baris (TAMPILAN SAJA): +baris/-baris edit, ringkasan
+    // test, dan ukuran hasil (~token, oranye bila melewati ambang).
+    delta: group.tool === "edit_file" ? deltaLabel(group.deltas[0]) : "",
+    testSummary: group.testSummary ? group.testSummary.text : "",
+    testFailed: group.testSummary ? group.testSummary.failed > 0 : false,
+    size: formatResultSize(group.sizes.reduce((acc, n) => acc + (n || 0), 0)),
+    sizeWarn:
+      group.sizes.reduce((acc, n) => acc + (n || 0), 0) > RESULT_SIZE_WARN_TOKENS,
+    dim: Boolean(group.dim),
     state,
     stateText,
     stateIcon,
@@ -580,6 +646,15 @@ const repeated = computed(() => countRepeatedActivity(props.events || []));
 const repeats = computed(() => repeated.value.items);
 const repeatedTotal = computed(() => repeated.value.total);
 
+// File paling banyak dibaca: total baris dibaca per file, urut terbesar,
+// maksimal 5 file. Perhitungan SATU fungsi dengan copy clipboard
+// (summarizeReadActivity) — outline tidak dihitung sebagai baris isi.
+const readSummary = computed(() => summarizeReadActivity(props.events || []));
+const readSummaryItems = computed(() => readSummary.value.items);
+// Warna/ikon baris "[READ SUMMARY]" memakai jenis aktivitas "read" (bukan
+// entri baru di tabel warna).
+const readVisual = activityVisual("read");
+
 // --- Detail opsional (buka/tutup per baris, state lokal di komponen) --------
 const expanded = ref({});
 
@@ -642,23 +717,10 @@ function targetLabel(obj, fallbackPath) {
 }
 
 // Ringkasan isi observation (angka/field kunci) — BUKAN dump isi file.
-function rawPreview(content) {
-  if (content == null) return "";
-  if (typeof content === "string") return oneLine(content, 300);
-  const obj = asObject(content) || content;
-  const parts = [];
-  if (typeof obj.count === "number") {
-    parts.push(`${obj.count} ${obj.query ? "matches" : "items"}`);
-  }
-  if (typeof obj.total_lines === "number") parts.push(`${obj.total_lines} lines`);
-  if (Array.isArray(obj.entries)) parts.push(`${obj.entries.length} entries`);
-  if (Array.isArray(obj.matches)) parts.push(`${obj.matches.length} matches`);
-  const label = targetLabel(obj, "");
-  if (label) parts.push(label);
-  if (obj.exit_code !== undefined && obj.exit_code !== null) parts.push(`exit ${obj.exit_code}`);
-  if (obj.already_available || obj.already_searched) parts.push("already available");
-  return parts.length ? oneLine(parts.join(" · "), 300) : oneLine(safeJson(obj), 300);
-}
+// Implementasi TUNGGAL ada di activityCopy.js (rawPreview) agar teks UI dan
+// teks yang dicopy ke chat tidak pernah berbeda.
+
+
 
 // Teks satu event mentah (label TOOL/RESULT/OBSERVATION + isinya).
 function rawText(ev) {
@@ -673,7 +735,7 @@ function rawText(ev) {
   }
   if (ev.type === "observation_received") {
     const ok = d.success !== false;
-    const body = rawPreview(d.content);
+    const body = rawPreview(d.content, { tool });
     const head = `${ok ? "✓" : "✕"} ${tool}`;
     return body ? `${head} → ${body}` : head;
   }
@@ -752,12 +814,15 @@ watch(
 
     <template v-for="item in timeline" :key="item.key">
       <!-- Lapisan 1: baris aktivitas ringkas (satu aktivitas = satu baris). -->
-      <div :class="['act-row', item.kind, item.state]">
+      <div :class="['act-row', item.kind, item.state, { dim: item.dim }]" :style="item.dim ? { opacity: 0.45 } : null">
         <span class="act-time">{{ stamp(item.ts) }}</span>
         <span class="act-ico" aria-hidden="true">{{ item.icon }}</span>
         <span class="act-title" :style="item.color ? { color: item.color } : null" :title="item.title">{{ item.title }}</span>
         <span v-if="item.scope" class="act-scope" :title="item.scope">{{ item.scope }}</span>
+        <span v-if="item.delta" class="act-delta" :style="{ color: 'var(--text-dim)' }">{{ item.delta }}</span>
         <span v-if="item.count" class="act-count">{{ item.count }}</span>
+        <span v-if="item.testSummary" class="act-tests" :class="{ err: item.testFailed }" :style="{ color: item.testFailed ? '#ff7b72' : '#b6e36a' }">{{ item.testSummary }}</span>
+        <span v-if="item.size" class="act-size" :class="{ warn: item.sizeWarn }" :style="{ color: item.sizeWarn ? '#fb923c' : 'var(--text-dim)', fontSize: '10.5px' }" :title="item.sizeWarn ? 'Hasil tool besar (> 10K token)' : item.size">{{ item.size }}</span>
         <span v-if="item.error" class="act-error" :title="item.error">{{ item.error }}</span>
         <span v-if="item.stateText" class="act-state" :class="item.state">{{ item.stateIcon }} {{ item.stateText }}</span>
         <button
@@ -813,6 +878,23 @@ watch(
         </div>
       </div>
     </template>
+
+    <!-- Ringkasan FILE PALING BANYAK DIBACA (total baris per file, urut
+         terbesar, maks 5 file) — di BAWAH log, format sama dengan yang dicopy
+         ke chat. Dihitung dari payload observation yang SUDAH ADA. -->
+    <div v-if="!empty" class="act-readsum" :style="{ marginTop: '10px', fontFamily: 'var(--mono)', fontSize: '11px' }">
+      <div class="act-readsum-title" :style="{ color: readVisual.color, fontWeight: 600 }">
+        <span aria-hidden="true">{{ readVisual.icon }}</span> [READ SUMMARY]
+      </div>
+      <template v-if="readSummaryItems.length">
+        <div v-for="(rs, ri) in readSummaryItems" :key="ri" class="act-readsum-item">
+          - {{ rs.path }} · dibaca {{ rs.count }}× · total {{ rs.linesRead }} baris ·
+          <template v-if="rs.fileLines > 0">isi file {{ rs.fileLines }} baris · </template>
+          tumpang tindih {{ rs.overlapLines }} baris
+        </div>
+      </template>
+      <div v-else class="act-readsum-empty" :style="{ color: 'var(--text-dim)' }">No read activity.</div>
+    </div>
 
     <!-- Ringkasan repeated activity (khusus read_file, per path + rentang)
          ditampilkan di BAWAH log, format sama dengan yang dicopy ke chat. -->

@@ -5,7 +5,9 @@
 // Card yang sudah dihitung App.vue. TIDAK ada sumber data baru, TIDAK ada
 // panggilan backend, TIDAK mengubah cara activity dikumpulkan/dikirim.
 //
-// Struktur: [AGENT] -> [ACTIVITY] -> [FINAL REPORT] -> [REPEATED ACTIVITY].
+// Struktur: [AGENT] -> [ACTIVITY] -> [FINAL REPORT] -> [READ SUMMARY] ->
+// [REPEATED ACTIVITY]. Semua bagian TAMPILAN SAJA (teks polos) dan dihitung
+// dari data yang SUDAH ADA di payload event; tidak mengubah tool/dedup/backend.
 //
 // Batas panjang (AGENT_ACTIVITY_COPY_MAX_CHARS = 45.000 karakter) berlaku untuk
 // bagian yang BOLEH dipangkas: baris ACTIVITY. Bila terlalu besar, baris PALING
@@ -18,9 +20,22 @@
 // dipotong/diringkas; total output boleh melewati batas bila laporannya sendiri
 // lebih panjang dari batas (lebih baik utuh daripada laporan terpotong diam-diam).
 
+import { formatTokens } from "./tokenFormat.js";
+
 export const AGENT_ACTIVITY_COPY_MAX_CHARS = 45000;
 
 const LINE_MAX = 400;
+
+// ---------------------------------------------------------------------------
+// Konstanta ringkasan hasil (TAMPILAN SAJA).
+//   READ_SUMMARY_MAX_FILES   : jumlah file paling banyak dibaca yang ditampilkan.
+//   RESULT_SIZE_WARN_TOKENS  : ambang token hasil tool yang diwarnai oranye.
+//   SEARCH_QUERY_MAX_CHARS   : panjang query search yang ditampilkan (dipotong
+//                              rapi dengan "…" bila lebih panjang).
+// ---------------------------------------------------------------------------
+export const READ_SUMMARY_MAX_FILES = 5;
+export const RESULT_SIZE_WARN_TOKENS = 10000;
+export const SEARCH_QUERY_MAX_CHARS = 60;
 
 // ---------------------------------------------------------------------------
 // TABEL TUNGGAL: jenis aktivitas -> warna label + ikon (TAMPILAN SAJA).
@@ -161,6 +176,168 @@ function asObject(content) {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// ESTIMASI UKURAN HASIL TOOL (TAMPILAN SAJA).
+// Memakai PERKIRAAN YANG SAMA dengan token composition (`context_composition`
+// di orchestrator): `ConversationHistory._estimate_tokens` =
+// max(1, len(content)//4) + len(name)//4 + 4 per pesan tool
+// (src/agent_ai/core/history.py:339; dipakai orchestrator.py:853). Angka ini
+// perkiraan tampilan, bukan penagihan token.
+// ---------------------------------------------------------------------------
+export function estimateResultTokens(tool, content) {
+  const text =
+    typeof content === "string" ? content : safeJson(content == null ? "" : content);
+  const name = String(tool == null ? "" : tool);
+  return Math.max(1, Math.floor(text.length / 4)) + Math.floor(name.length / 4) + 4;
+}
+
+export function formatResultSize(tokens) {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "";
+  return `~${formatTokens(tokens)} token`;
+}
+
+// ---------------------------------------------------------------------------
+// RINGKASAN HASIL TEST dari output run_command (stdout/stderr sudah ada di
+// payload observation — `src/agent_ai/tools/terminal.py:847-857`).
+// Mengambil baris ringkasan TERAKHIR yang memuat "N passed/failed/…".
+// Return null bila pola test tidak ditemukan -> pemanggil tetap memakai exit
+// code seperti sebelumnya.
+// ---------------------------------------------------------------------------
+const TEST_COUNT_RE = /(\d+)\s+(passed|failed|skipped|errors?|warnings?|xfailed|xpassed|deselected)/gi;
+
+export function extractTestSummary(content) {
+  const chunks = [];
+  if (typeof content === "string") chunks.push(content);
+  const obj = asObject(content);
+  if (obj) {
+    if (typeof obj.stdout === "string") chunks.push(obj.stdout);
+    if (typeof obj.stderr === "string") chunks.push(obj.stderr);
+  }
+  if (!chunks.length) return null;
+  const lines = chunks.join("\n").split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!/\b(passed|failed|errors?)\b/i.test(line)) continue;
+    const counts = {};
+    TEST_COUNT_RE.lastIndex = 0;
+    let m;
+    while ((m = TEST_COUNT_RE.exec(line)) !== null) {
+      const n = Number(m[1]);
+      const key = m[2].toLowerCase().replace(/s$/, "");
+      if (Number.isFinite(n) && n > 0) counts[key] = (counts[key] || 0) + n;
+    }
+    const order = [
+      "failed",
+      "error",
+      "passed",
+      "skipped",
+      "xfailed",
+      "xpassed",
+      "warning",
+      "deselected",
+    ];
+    const label = (key, n) =>
+      key === "error" || key === "warning" ? `${n} ${key}${n === 1 ? "" : "s"}` : `${n} ${key}`;
+    const seq = order.filter((k) => counts[k]).map((k) => label(k, counts[k]));
+    if (!seq.length) continue;
+    return {
+      text: seq.join(", "),
+      failed: (counts.failed || 0) + (counts.error || 0),
+    };
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// RINGKASAN BACAAN (READ SUMMARY) — dihitung dari payload yang SUDAH ADA
+// (`read_file` observation: `path`, `start_line`, `end_line`, `total_lines`,
+// `outline`; lihat src/agent_ai/tools/filesystem.py:660-667, :702-708 dan
+// structure_payload di src/agent_ai/tools/source_symbols.py:195-207).
+//   - Baca outline (mode structure) TIDAK dihitung sebagai baris isi, tetapi
+//     tetap dihitung sebagai satu pembacaan (`dibaca N×`).
+//   - Baca file utuh (tanpa start/end) dihitung 1..total_lines.
+//   - Tumpang tindih = jumlah baris (distinct) yang dibaca lebih dari sekali.
+// ---------------------------------------------------------------------------
+function readRangesFor(obj, total) {
+  if (!obj) return [];
+  if (typeof obj.outline === "string") return []; // outline bukan baris isi
+  const range = lineRange(obj);
+  if (range) {
+    const [start, end] = range.split("-").map(Number);
+    return [[start, end]];
+  }
+  if (Number.isFinite(total) && total > 0) return [[1, total]];
+  return [];
+}
+
+// Baris yang tertutup lebih dari sekali dari daftar rentang [start, end].
+function overlapLines(ranges) {
+  const marks = [];
+  for (const [start, end] of ranges) {
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) continue;
+    marks.push([start, 1]);
+    marks.push([end + 1, -1]);
+  }
+  if (!marks.length) return 0;
+  marks.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let overlap = 0;
+  let depth = 0;
+  let prev = marks[0][0];
+  for (const [pos, delta] of marks) {
+    if (pos > prev && depth >= 2) overlap += pos - prev;
+    depth += delta;
+    prev = pos;
+  }
+  return overlap;
+}
+
+export function summarizeReadActivity(events) {
+  const byPath = new Map();
+  for (const raw of events || []) {
+    const e = normalizeEvent(raw);
+    if (e.type !== "observation_received") continue;
+    const d = e.data || {};
+    if (String(d.tool || "") !== "read_file") continue;
+    const obj = asObject(d.content);
+    const path = String((obj && obj.path) || d.target || "");
+    if (!path) continue;
+    const totalRaw = obj ? Number(obj.total_lines) : NaN;
+    const total = Number.isFinite(totalRaw) && totalRaw > 0 ? totalRaw : 0;
+    const entry =
+      byPath.get(path) || { path, count: 0, ranges: [], fileLines: 0 };
+    entry.count += 1;
+    if (total > entry.fileLines) entry.fileLines = total;
+    entry.ranges = entry.ranges.concat(readRangesFor(obj, total));
+    byPath.set(path, entry);
+  }
+  const items = [];
+  byPath.forEach((entry) => {
+    const linesRead = entry.ranges.reduce((acc, [s, e2]) => acc + (e2 - s + 1), 0);
+    items.push({
+      path: entry.path,
+      count: entry.count,
+      linesRead,
+      fileLines: entry.fileLines,
+      overlapLines: overlapLines(entry.ranges),
+    });
+  });
+  const reads = items.filter((item) => item.linesRead > 0);
+  reads.sort((a, b) => b.linesRead - a.linesRead || b.count - a.count);
+  return { items: reads.slice(0, READ_SUMMARY_MAX_FILES), total: reads.length };
+}
+
+function buildReadSummarySection(events) {
+  const { items } = summarizeReadActivity(events);
+  if (!items.length) return `[READ SUMMARY]\n\nNo read activity.`;
+  const rows = items.map((item) => {
+    const parts = [`dibaca ${item.count}×`, `total ${item.linesRead} baris`];
+    if (item.fileLines > 0) parts.push(`isi file ${item.fileLines} baris`);
+    parts.push(`tumpang tindih ${item.overlapLines} baris`);
+    return `- ${item.path} · ${parts.join(" · ")}`;
+  });
+  return `[READ SUMMARY]\n\n${rows.join("\n")}`;
+}
+
 // Satu baris teks ringkas (whitespace dinormalisasi) dengan batas panjang.
 function oneLine(value, max) {
   const text = String(value == null ? "" : value).replace(/\s+/g, " ").trim();
@@ -204,25 +381,109 @@ function targetLabel(obj, fallbackPath) {
   return path;
 }
 
+// Query search dipotong rapi (batas tampilan, bukan nilai data).
+export function clipQuery(value) {
+  const text = String(value == null ? "" : value).replace(/\s+/g, " ").trim();
+  if (text.length <= SEARCH_QUERY_MAX_CHARS) return text;
+  return `${text.slice(0, SEARCH_QUERY_MAX_CHARS - 1).trimEnd()}…`;
+}
+
+// Label target khusus edit_file: `path` (+ rentang HANYA bila fence memang
+// diberikan payload: `start_line`/`end_line`), TANPA mengarang rentang dari
+// total_lines (edit bukan baca seluruh file).
+export function editTargetLabel(obj, fallbackPath) {
+  const path = String((obj && obj.path) || fallbackPath || "");
+  if (!path) return "";
+  const range = lineRange(obj);
+  return range ? `${path}:${range}` : path;
+}
+
+// +baris/-baris dari event `change_detected` yang berpasangan dengan satu
+// observation edit_file. Data sudah ada di payload change_detected
+// (`additions`/`deletions`, src/agent_ai/tools/workspace.py:280-284 yang
+// dipancarkan SEBELUM hasil tool -> web/django_app/api/execution.py:531-556).
+// Return Map<index event observation, {additions, deletions}>.
+export function editDeltasByIndex(events) {
+  const queue = new Map();
+  const deltas = new Map();
+  const list = Array.isArray(events) ? events : [];
+  list.forEach((raw, index) => {
+    const e = normalizeEvent(raw || {});
+    const d = e.data || {};
+    if (e.type === "change_detected") {
+      const path = String(d.path || "");
+      if (!path) return;
+      if (d.additions == null && d.deletions == null) return;
+      const arr = queue.get(path) || [];
+      arr.push({ additions: d.additions, deletions: d.deletions });
+      queue.set(path, arr);
+      return;
+    }
+    if (e.type === "observation_received" && String(d.tool || "") === "edit_file") {
+      const obj = asObject(d.content);
+      const path = String((obj && obj.path) || d.target || "");
+      const arr = queue.get(path);
+      if (arr && arr.length) deltas.set(index, arr.shift());
+    }
+  });
+  return deltas;
+}
+
+export function deltaLabel(delta) {
+  if (!delta) return "";
+  const parts = [];
+  if (delta.additions != null) parts.push(`+${delta.additions}`);
+  if (delta.deletions != null) parts.push(`-${delta.deletions}`);
+  return parts.join(" ");
+}
+
 // Ringkasan isi observation (field kunci) — konsisten dengan preview UI.
-function rawPreview(content) {
+// opts: { tool, delta } — `delta` = {additions, deletions} untuk edit_file.
+export function rawPreview(content, opts) {
   if (content == null) return "";
+  const tool = String((opts && opts.tool) || "");
   if (typeof content === "string") return oneLine(content, 140);
   const obj = asObject(content) || content;
   const parts = [];
-  if (typeof obj.count === "number") parts.push(`${obj.count} matches`);
+  if (tool === "edit_file") {
+    const label = editTargetLabel(obj, "");
+    if (label) parts.push(label);
+    const delta = deltaLabel(opts && opts.delta);
+    if (delta) parts.push(delta);
+    const size = formatResultSize(estimateResultTokens(tool, content));
+    if (size) parts.push(size);
+    return parts.length ? oneLine(parts.join(" · "), 300) : oneLine(safeJson(obj), 300);
+  }
+  const query = tool === "search_code" || obj.query ? obj.query : null;
+  if (typeof obj.count === "number") {
+    const head = query ? `"${clipQuery(query)}" → ` : "";
+    parts.push(`${head}${obj.count} ${obj.count === 1 ? "match" : "matches"}`);
+  } else if (query) {
+    parts.push(`"${clipQuery(query)}"`);
+  }
   if (typeof obj.total_lines === "number") parts.push(`${obj.total_lines} lines`);
   if (Array.isArray(obj.entries)) parts.push(`${obj.entries.length} entries`);
-  if (Array.isArray(obj.matches)) parts.push(`${obj.matches.length} matches`);
+  if (typeof obj.count !== "number" && Array.isArray(obj.matches)) {
+    parts.push(`${obj.matches.length} ${obj.matches.length === 1 ? "match" : "matches"}`);
+  }
   const label = targetLabel(obj, "");
   if (label) parts.push(label);
-  if (obj.exit_code !== undefined && obj.exit_code !== null) parts.push(`exit ${obj.exit_code}`);
+  const testSummary = tool === "run_command" ? extractTestSummary(content) : null;
+  if (testSummary) {
+    parts.push(testSummary.text);
+  } else if (obj.exit_code !== undefined && obj.exit_code !== null) {
+    parts.push(`exit ${obj.exit_code}`);
+  }
   if (obj.already_available || obj.already_searched) parts.push("already available");
+  const size = formatResultSize(estimateResultTokens(tool, content));
+  if (size && parts.length) parts.push(size);
   return parts.length ? oneLine(parts.join(" · "), 300) : oneLine(safeJson(obj), 300);
 }
 
 // Satu event -> satu baris teks (atau null bila tidak ikut ditampilkan UI).
-function describeLine(e) {
+// `opts.delta` = {additions, deletions} milik observation edit_file (dari
+// event change_detected berpasangan, lihat collectEditDeltas).
+function describeLine(e, opts) {
   const d = e.data || {};
   const prefix = e.ts ? `[${e.ts}] ` : "";
   switch (e.type) {
@@ -269,6 +530,13 @@ function describeLine(e) {
       const tool = String(d.tool || "");
       const target = d.target ? String(d.target) : "";
       const verb = TOOL_VERB[tool] || tool || "Tool";
+      if (tool === "search_code") {
+        const args = d.arguments && typeof d.arguments === "object" ? d.arguments : {};
+        const query = clipQuery(args.query != null ? args.query : target);
+        const scope = args.path != null ? String(args.path) : "";
+        if (query && scope) return `${prefix}${verb} "${query}" di ${scope}`;
+        if (query) return `${prefix}${verb} "${query}"`;
+      }
       return target ? `${prefix}${verb} ${target}` : `${prefix}${verb}`;
     }
     case "tool_completed": {
@@ -280,7 +548,7 @@ function describeLine(e) {
     case "observation_received": {
       const tool = String(d.tool || "");
       const ok = d.success !== false;
-      const preview = rawPreview(d.content);
+      const preview = rawPreview(d.content, { tool, delta: opts && opts.delta });
       const head = `${ok ? "✓" : "✕"} ${tool}`;
       return preview ? `${prefix}${head} → ${preview}` : `${prefix}${head}`;
     }
@@ -292,10 +560,12 @@ function describeLine(e) {
 // Baris aktivitas kronologis (urutan events = urutan yang dipakai UI).
 export function formatActivityLines(events) {
   const out = [];
-  for (const raw of events || []) {
-    const line = describeLine(normalizeEvent(raw));
+  const editDeltas = editDeltasByIndex(events);
+  const list = Array.isArray(events) ? events : [];
+  list.forEach((raw, index) => {
+    const line = describeLine(normalizeEvent(raw), { delta: editDeltas.get(index) });
     if (line) out.push(line);
-  }
+  });
   return out;
 }
 
@@ -500,7 +770,8 @@ export function lastActivityLabel(events) {
 }
 
 // Snapshot lengkap Agent Activity untuk clipboard.
-// Urutan: [AGENT] -> [ACTIVITY] -> [FINAL REPORT] -> [REPEATED ACTIVITY].
+// Urutan: [AGENT] -> [ACTIVITY] -> [FINAL REPORT] -> [READ SUMMARY] ->
+// [REPEATED ACTIVITY].
 //
 // Kebijakan batas (AGENT_ACTIVITY_COPY_MAX_CHARS):
 //   - Metadata [AGENT] selalu dipertahankan.
@@ -512,6 +783,7 @@ export function lastActivityLabel(events) {
 export function buildAgentActivityCopy({ events, meta }) {
   const list = Array.isArray(events) ? events : [];
   const headerBlock = buildAgentHeader(meta);
+  const readSummaryBlock = buildReadSummarySection(list);
   const repeatedBlock = buildRepeatedSection(list);
   const finalReportBlock = buildFinalReportSection(list);
   const activityLines = formatActivityLines(list);
@@ -525,6 +797,7 @@ export function buildAgentActivityCopy({ events, meta }) {
       headerBlock,
       ["[ACTIVITY]", "", ...body].join("\n"),
       finalReportBlock,
+      readSummaryBlock,
       repeatedBlock,
     ]
       .filter((block) => block != null)

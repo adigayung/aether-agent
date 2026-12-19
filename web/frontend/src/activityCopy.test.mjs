@@ -188,12 +188,23 @@ assert.ok(
 );
 
 // Aktivitas TERBARU (akhir daftar) harus tetap ada; yang lama hilang.
+// Diperiksa pada BARIS LOG ACTIVITY saja (baris berawalan timestamp):
+// bagian ringkasan di bawahnya ([READ SUMMARY]/[REPEATED ACTIVITY]) memang
+// boleh menyebut path yang sama, jadi tidak boleh dicek lintas-bagian.
+const bigActivityBlock = bigText.slice(
+  bigText.indexOf("[ACTIVITY]"),
+  bigText.indexOf("[REPEATED ACTIVITY]")
+);
+const bigActivityLines = bigActivityBlock
+  .split("\n")
+  .filter((line) => line.startsWith("[") && /\]\s/.test(line))
+  .join("\n");
 assert.ok(
-  bigText.includes("history_9999.py"),
+  bigActivityLines.includes("history_9999.py"),
   "aktivitas TERBARU (history_9999) tetap ikut dicopy"
 );
 assert.ok(
-  !bigText.includes("history_0000.py"),
+  !bigActivityLines.includes("history_0000.py"),
   "aktivitas PALING LAMA (history_0000) dibuang lebih dulu"
 );
 
@@ -381,14 +392,10 @@ assert.ok(
   "laporan akhir TETAP lengkap (awal & akhir) meski aktivitas dipangkas"
 );
 assert.ok(bigWithReport.includes(mediumReport), "laporan akhir identik utuh saat aktivitas dipangkas");
-assert.ok(
-  !bigWithReport.includes("very_long_module_name_0.py"),
-  "aktivitas PALING LAMA dibuang lebih dulu"
-);
-assert.ok(
-  bigWithReport.includes("very_long_module_name_2999.py"),
-  "aktivitas TERBARU tetap ikut dicopy"
-);
+// Catatan: pengecekan truncation ("aktivitas PALING LAMA dibuang") dilakukan
+// di bawah pada baris LOG [ACTIVITY] saja — [READ SUMMARY] di bawahnya memang
+// menyebut path yang sama (ringkasan bacaan per file), jadi cek lintas-bagian
+// akan memberi false negative.
 const idxRep3 = bigWithReport.indexOf("[REPEATED ACTIVITY]");
 const idxFinal3 = bigWithReport.indexOf("[FINAL REPORT]");
 assert.ok(idxFinal3 !== -1 && idxRep3 !== -1 && idxFinal3 < idxRep3, "[FINAL REPORT] sebelum [REPEATED ACTIVITY]");
@@ -399,6 +406,26 @@ assert.ok(
 );
 // Batas hanya berlaku untuk aktivitas; metadata + laporan tetap utuh.
 assert.ok(bigWithReport.length <= MAX, `total masih <= ${MAX} (laporan ikut muat) (got ${bigWithReport.length})`);
+
+// Truncation aktivitas diperiksa pada BARIS LOG [ACTIVITY] saja (baris
+// berawalan timestamp): bagian ringkasan di bawahnya ([READ SUMMARY] /
+// [REPEATED ACTIVITY]) memang boleh menyebut path yang sama.
+const actOnly = bigWithReport.slice(
+  bigWithReport.indexOf("[ACTIVITY]"),
+  bigWithReport.indexOf("[FINAL REPORT]")
+);
+const actOnlyLines = actOnly
+  .split("\n")
+  .filter((line) => /^\[[0-9:]+\]\s/.test(line))
+  .join("\n");
+assert.ok(
+  !actOnlyLines.includes("very_long_module_name_0.py"),
+  "aktivitas PALING LAMA dibuang lebih dulu (baris log ACTIVITY)"
+);
+assert.ok(
+  actOnlyLines.includes("very_long_module_name_2999.py"),
+  "aktivitas TERBARU tetap ikut dicopy (baris log ACTIVITY)"
+);
 
 // --- 4. Laporan akhir SENDIRI > batas -> laporan tetap UTUH (total boleh lewat) ---
 const giantReport = [
