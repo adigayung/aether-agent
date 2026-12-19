@@ -376,3 +376,141 @@ def test_full_read_and_partial_range_coexist(monkeypatch) -> None:
     assert json.loads(tools[1]["content"])["content"] == "B" * 120
     assert stats["context_read_duplicates_shrunk"] == 0
 
+
+# --------------------------------------------------------------------------- #
+# J. compression MATI -> dedup rentang tetap jalan.
+# --------------------------------------------------------------------------- #
+def _disable_compression(monkeypatch: Any) -> None:
+    import agent_ai.config.settings as settings
+
+    monkeypatch.setattr(settings, "compression_enabled", lambda: False)
+
+
+def test_compression_off_still_dedups_covering_read(monkeypatch) -> None:
+    _disable_compression(monkeypatch)
+    body = "\n".join(f"line {i}" for i in range(1, 121))
+    history = _history_with_reads(
+        [
+            {"id": "c1", "path": "a.py", "content": _read_payload_total("a.py", 1, 120, 120, body)},
+            {"id": "c2", "path": "a.py", "content": _read_payload_total("a.py", 1, 120, 120, body)},
+        ]
+    )
+    compiled, stats = _compile(_orch(), history)
+    tools = _tool_messages(compiled)
+    assert len(tools) == 2
+    # Bacaan pertama disusutkan (duplikat identik: yang terbaru dipertahankan
+    # pada tahap identitas), stat terisi, history asli utuh.
+    assert stats["context_read_duplicates_shrunk"] >= 1
+    assert "duplikat" in tools[0]["content"].lower()
+    assert json.loads(tools[1]["content"])["content"] == body
+
+
+def test_compression_off_covering_subrange_becomes_stub(monkeypatch) -> None:
+    _disable_compression(monkeypatch)
+    lines = [f"line {i}" for i in range(1, 201)]
+    body = "\n".join(lines)
+    history = _history_with_reads(
+        [
+            {"id": "c1", "path": "a.py", "content": _read_payload_total("a.py", 1, 200, 200, body)},
+            {
+                "id": "c2",
+                "path": "a.py",
+                "content": _read_payload_total("a.py", 50, 150, 200, "\n".join(lines[49:150])),
+            },
+        ]
+    )
+    compiled, stats = _compile(_orch(), history)
+    tools = _tool_messages(compiled)
+    # Bacaan pertama TETAP utuh.
+    assert json.loads(tools[0]["content"])["content"] == body
+    # Bacaan kedua (rentang tercakup penuh) jadi stub pendek.
+    assert "duplikat" in tools[1]["content"].lower()
+    assert "a.py" in tools[1]["content"]
+    assert "50-150" in tools[1]["content"]
+    assert "sudah tersedia" in tools[1]["content"].lower()
+    assert len(tools[1]["content"]) < 400
+    assert stats["context_read_duplicates_shrunk"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# K. rentang tercakup penuh -> stub; overlap sebagian -> bagian baru tetap ada.
+# --------------------------------------------------------------------------- #
+def test_covered_range_stub_and_partial_overlap_keeps_new_part(monkeypatch) -> None:
+    _enable_compression(monkeypatch)
+    lines = [f"line {i}" for i in range(1, 101)]
+    body = "\n".join(lines[:80])
+    history = _history_with_reads(
+        [
+            {"id": "c1", "path": "a.py", "content": _read_payload_total("a.py", 1, 80, 100, body)},
+            {
+                "id": "c2",
+                "path": "a.py",
+                "content": _read_payload_total("a.py", 41, 60, 100, "\n".join(lines[40:60])),
+            },
+            {
+                "id": "c3",
+                "path": "a.py",
+                "content": _read_payload_total("a.py", 60, 100, 100, "\n".join(lines[59:100])),
+            },
+        ]
+    )
+    compiled, stats = _compile(_orch(), history)
+    tools = _tool_messages(compiled)
+    # c1 utuh.
+    assert json.loads(tools[0]["content"])["content"] == body
+    # c2: rentang 41-60 tercakup penuh oleh c1 -> stub.
+    assert "duplikat" in tools[1]["content"].lower()
+    assert "41-60" in tools[1]["content"]
+    # c3: 60-100 hanya beririsan sebagian (baris 81-100 baru) -> TIDAK disusutkan,
+    # bagian baru tetap dikirim.
+    c3_body = json.loads(tools[2]["content"])["content"]
+    assert c3_body == "\n".join(lines[59:100])
+    assert "line 100" in c3_body
+    assert stats["context_read_duplicates_shrunk"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# L. file berubah sesudah bacaan pertama -> bacaan berikutnya TIDAK di-dedup.
+# --------------------------------------------------------------------------- #
+def test_changed_file_covering_range_not_deduped(monkeypatch) -> None:
+    _enable_compression(monkeypatch)
+    old_body = "\n".join(f"old {i}" for i in range(1, 61))
+    new_body = "\n".join(f"new {i}" for i in range(1, 61))
+    history = _history_with_reads(
+        [
+            {"id": "c1", "path": "a.py", "content": _read_payload_total("a.py", 1, 60, 60, old_body)},
+            {"id": "c2", "path": "a.py", "content": _read_payload_total("a.py", 10, 30, 60, new_body[:100])},
+        ]
+    )
+    compiled, stats = _compile(_orch(), history)
+    tools = _tool_messages(compiled)
+    # Isi sesudah edit berbeda -> bacaan kedua tidak boleh jadi stub.
+    assert json.loads(tools[0]["content"])["content"] == old_body
+    assert json.loads(tools[1]["content"])["content"] == new_body[:100]
+    assert stats["context_read_duplicates_shrunk"] == 0
+
+
+def test_outline_does_not_shrink_content_read(monkeypatch) -> None:
+    _enable_compression(monkeypatch)
+    outline_payload = json.dumps(
+        {
+            "path": "a.py",
+            "total_lines": 60,
+            "content_stub": True,
+            "content_hash": "c" * 40,
+            "outline": "class A line 1",
+        }
+    )
+    body = "\n".join(f"line {i}" for i in range(1, 61))
+    history = _history_with_reads(
+        [
+            {"id": "o1", "path": "a.py", "content": outline_payload},
+            {"id": "c1", "path": "a.py", "content": _read_payload_total("a.py", 1, 60, 60, body)},
+        ]
+    )
+    compiled, stats = _compile(_orch(), history)
+    tools = _tool_messages(compiled)
+    assert json.loads(tools[0]["content"])["outline"] == "class A line 1"
+    assert json.loads(tools[1]["content"])["content"] == body
+    assert stats["context_read_duplicates_shrunk"] == 0
+

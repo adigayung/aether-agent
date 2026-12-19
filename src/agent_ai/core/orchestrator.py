@@ -989,13 +989,27 @@ class AgentOrchestrator:
         # conversation di-bypass. Ini konsisten dengan jalur budget=None.
         from agent_ai.config.settings import compression_enabled
         if not compression_enabled():
-            composition = self._context_token_composition(history.messages, tools)
-            return history.to_provider_format(), composition
+            # Dedup read_file rentang TETAP jalan walau compression mati:
+            # hanya duplikat rentang yang sudah tercakup bacaan sebelumnya
+            # yang disusutkan jadi stub pendek; history asli tidak disentuh.
+            dup_stats: Dict[str, int] = {}
+            compiled = self._shrink_duplicate_read_file_spans(
+                history.messages, stats=dup_stats
+            )
+            composition = self._context_token_composition(compiled, tools)
+            composition.update({key: int(val) for key, val in dup_stats.items()})
+            return [message.to_provider_dict() for message in compiled], composition
 
         budget, budget_source = self._context_budget_decision()
         if budget is None:
-            composition = self._context_token_composition(history.messages, tools)
-            return history.to_provider_format(), composition
+            # Sama seperti compression OFF: dedup read_file tetap jalan.
+            dup_stats = {}
+            compiled = self._shrink_duplicate_read_file_spans(
+                history.messages, stats=dup_stats
+            )
+            composition = self._context_token_composition(compiled, tools)
+            composition.update({key: int(val) for key, val in dup_stats.items()})
+            return [message.to_provider_dict() for message in compiled], composition
 
         overhead = self._tool_definitions_tokens(tools)
         before = history.estimate_tokens()
@@ -1271,6 +1285,53 @@ class AgentOrchestrator:
 
         return None
 
+    @staticmethod
+    def _read_content_span(
+        content: Optional[str],
+    ) -> Optional[Tuple[str, int, int, str]]:
+        """Ekstrak (path, start, end, raw_content) dari bacaan read_file BERISI.
+
+        Dipakai dedup rentang (containment): untuk membandingkan isi bacaan
+        baru terhadap potongan isi bacaan lama yang menutupi rentangnya.
+        Mengembalikan None untuk outline, stub `already_available`, error, dsb.
+        """
+        if not content:
+            return None
+        try:
+            data = json.loads(content)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(data, dict) or data.get("content_stub"):
+            return None
+        raw = data.get("content")
+        if not isinstance(raw, str):
+            return None
+        path = data.get("path")
+        if not path:
+            return None
+        total = data.get("total_lines")
+        start = data.get("start_line")
+        end = data.get("end_line")
+        if start is None and end is None:
+            if isinstance(total, int) and total > 0:
+                start, end = 1, total
+            else:
+                return None
+        else:
+            start = 1 if start is None else start
+            if end is None:
+                if isinstance(total, int) and total > 0:
+                    end = total
+                else:
+                    return None
+        try:
+            start_i, end_i = int(start), int(end)
+        except (TypeError, ValueError):
+            return None
+        if start_i < 1 or end_i < start_i:
+            return None
+        return (str(path), start_i, end_i, raw)
+
     def _shrink_duplicate_read_file_spans(
         self,
         compiled: List[Any],
@@ -1278,15 +1339,22 @@ class AgentOrchestrator:
     ) -> List[Any]:
         """Susutkan duplikat hasil read_file di SALINAN compiled (history utuh).
 
-        Dua pesan read_file dengan path + rentang (atau outline) yang SAMA
-        PERSIS: yang PALING BARU dipertahankan utuh, yang lama diganti stub
-        pendek (menyebut path, rentang, dan bahwa isinya digantikan bacaan
-        terbaru — basi bila digest berbeda, duplikat bila sama). Rentang yang
-        hanya beririsan sebagian TIDAK disentuh. Bacaan UTUH memakai identitas
-        (path) saja dan outline memakai (path) saja (lihat
-        `_read_content_identity`). Pesan TIDAK dihapus; role,
-        name, dan tool_call_id tidak diubah; pesan assistant tool_calls
-        pasangannya tidak disentuh.
+        Dua tahap, keduanya hanya bekerja di SALINAN `compiled`:
+
+        1. Kunci identitas SAMA (lihat `_read_content_identity`): path + rentang
+           identik / bacaan utuh / outline. Yang PALING BARU dipertahankan
+           utuh, yang lama jadi stub pendek (duplikat bila digest sama, basi
+           bila digest berbeda).
+        2. Containment RENTANG: bacaan isi yang rentangnya sudah TERCakup
+           bacaan isi SEBELUMNYA di konteks yang sama (mis. baca 1-853 lalu
+           90-600 dan 600-853) dan isinya sama persis dengan potongan bacaan
+           lama itu diganti stub pendek yang menyebut path + rentangnya sudah
+           tersedia di atas. Bacaan pertama TETAP utuh. Bila isinya berbeda
+           (file berubah / habis diedit) bacaan berikutnya TIDAK di-dedup.
+           Tumpang tindih sebagian (ada baris baru di luar rentang lama) tidak
+           pernah disusutkan. Outline tidak pernah menutupi bacaan isi dan
+           sebaliknya. Pesan TIDAK dihapus; role, name, tool_call_id, dan
+           pesan assistant tool_calls pasangannya tidak disentuh.
         """
         if stats is not None:
             stats["context_read_duplicates_shrunk"] = 0
@@ -1306,6 +1374,8 @@ class AgentOrchestrator:
             latest_by_key[key] = index
         result = list(compiled)
         shrunk = 0
+        stubbed: set = set()
+        # --- tahap 1: identitas persis sama ------------------------------- #
         for index, key, digest, label in items:
             latest_index = latest_by_key[key]
             if index == latest_index:
@@ -1326,6 +1396,52 @@ class AgentOrchestrator:
                 f"bacaan terbaru yang utuh di konteks; {reason}."
             )
             result[index] = replace(result[index], content=stub)
+            stubbed.add(index)
+            shrunk += 1
+        # --- tahap 2: rentang tercakup bacaan isi sebelumnya -------------- #
+        spans: List[Tuple[int, str, int, int, str]] = []
+        for index, key, _digest, _label in items:
+            if index in stubbed:
+                continue
+            if key[0] not in ("full", "span"):
+                continue
+            parsed_span = self._read_content_span(result[index].content)
+            if parsed_span is None:
+                continue
+            path, start_i, end_i, raw = parsed_span
+            spans.append((index, path, start_i, end_i, raw))
+        for pos, (index, path, start_i, end_i, raw) in enumerate(spans):
+            cover = None
+            for prev in spans[:pos]:
+                prev_index, prev_path, prev_start, prev_end, _prev_raw = prev
+                if prev_index in stubbed or prev_path != path:
+                    continue
+                if prev_start <= start_i and end_i <= prev_end:
+                    if prev_start == start_i and prev_end == end_i:
+                        # Rentang identik sudah ditangani tahap 1.
+                        continue
+                    cover = prev
+                    break
+            if cover is None:
+                continue
+            prev_index, _p, prev_start, prev_end, prev_raw = cover
+            prev_lines = prev_raw.split("\n")
+            lo = start_i - prev_start
+            hi = end_i - prev_start + 1
+            if lo < 0 or hi > len(prev_lines):
+                # Isi bacaan lama tidak mencakup seluruh rentang -> jangan dedup.
+                continue
+            expected = "\n".join(prev_lines[lo:hi])
+            if expected != raw:
+                # Isi berbeda (file berubah sesudah bacaan pertama) -> biarkan.
+                continue
+            stub = (
+                f"[read_file duplikat] '{path}' baris {start_i}-{end_i}: "
+                f"rentang ini sudah tersedia di bacaan di atas "
+                f"(baris {prev_start}-{prev_end}); isi tidak dikirim ulang."
+            )
+            result[index] = replace(result[index], content=stub)
+            stubbed.add(index)
             shrunk += 1
         if stats is not None:
             stats["context_read_duplicates_shrunk"] = shrunk
