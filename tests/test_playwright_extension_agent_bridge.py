@@ -56,11 +56,14 @@ def _loaded():
     return manager
 
 
-def _orchestrator() -> AgentOrchestrator:
-    return AgentOrchestrator(
+def _orchestrator(*groups: str) -> AgentOrchestrator:
+    orch = AgentOrchestrator(
         provider=MagicMock(),
         executor=ToolExecutor(registry=build_registry(root=str(_ROOT))),
     )
+    for group in groups:
+        orch.tool_group_state.enable(group)
+    return orch
 
 
 def test_browser_tools_reach_agent_registry():
@@ -72,9 +75,13 @@ def test_browser_tools_reach_agent_registry():
 
 
 def test_browser_tools_in_agent_tool_definitions():
-    """Minimal satu tool ``browser_*`` muncul pada Agent tool definitions."""
+    """Tool ``browser_*`` muncul pada tool definitions SETELAH grup aktif."""
     _loaded()
-    names = {d.name for d in _orchestrator()._tool_definitions()}
+    # Lazy: sebelum grup playwright diaktifkan, tool browser TIDAK dikirim.
+    assert not any(
+        d.name.startswith(PREFIX + "browser_") for d in _orchestrator()._tool_definitions()
+    )
+    names = {d.name for d in _orchestrator("playwright")._tool_definitions()}
     assert any(n.startswith(PREFIX + "browser_") for n in names), (
         "tidak ada tool browser_* pada Agent tool definitions"
     )
@@ -83,7 +90,7 @@ def test_browser_tools_in_agent_tool_definitions():
 def test_extension_tool_executes_through_agent_runtime():
     """Minimal satu tool Extension dapat dieksekusi lewat Agent runtime."""
     _loaded()
-    payload = _orchestrator().executor.execute_tool_call(
+    payload = _orchestrator("playwright").executor.execute_tool_call(
         ToolCall.create(SAFE_TOOL, {"project": "regression-check"})
     )
     assert payload.is_success, payload.output
@@ -92,7 +99,7 @@ def test_extension_tool_executes_through_agent_runtime():
 def test_provider_payload_uses_provider_safe_tool_names():
     """Nama tool pada payload provider WAJIB cocok pola API (regresi DeepSeek)."""
     _loaded()
-    tools = _orchestrator()._tool_definitions()
+    tools = _orchestrator("playwright")._tool_definitions()
     assert tools, "Agent tool definitions kosong"
 
     provider = OpenAICompatibleProvider(

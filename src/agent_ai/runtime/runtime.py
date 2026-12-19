@@ -1805,6 +1805,10 @@ class AgentRuntime:
                 "context_composition_duplicates_shrunk": int(
                     composition.get("duplicates_shrunk", 0) or 0
                 ),
+                # Observability tool-group LAZY: grup yang aktif pada task ini.
+                # Baris siap-tampil untuk activity/log: "Tool groups: builtin, unity".
+                "tool_groups": list(composition.get("tool_groups") or []),
+                "tool_groups_label": str(composition.get("tool_groups_label") or ""),
             }
 
         # Update AI Project Bible (sekali per task) lalu catat status akhir.

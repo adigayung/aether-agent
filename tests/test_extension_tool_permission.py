@@ -49,6 +49,7 @@ from agent_ai.tools.registry import (  # noqa: E402
     get_extension_tool_registry,
     is_extension_tool,
 )
+from agent_ai.tools.tool_groups import group_for_tool_name  # noqa: E402
 
 EXT_ID = "aether.playwright"
 PREFIX = EXT_ID + "."
@@ -129,6 +130,8 @@ def test_enabled_extension_tool_is_executable_through_executor():
     get_extension_tool_registry().register(tool)
 
     registry = build_registry(root=str(_ROOT))
+    # Lazy tool-group: grup tool Extension harus diaktifkan dulu pada task ini.
+    registry.tool_group_state.enable(group_for_tool_name(GENERIC_TOOL))
     executor = ToolExecutor(registry=registry, permission_manager=_default_policy_manager())
     payload = executor.execute_tool_call(ToolCall.create(GENERIC_TOOL, {"value": "ok"}))
 
@@ -150,6 +153,8 @@ def test_playwright_extension_tool_is_executable():
     """Tool Playwright aman dapat dieksekusi lewat executor tanpa approval."""
     _loaded_manager()
     registry = build_registry(root=str(_ROOT))
+    # Lazy tool-group: grup playwright harus diaktifkan dulu pada task ini.
+    registry.tool_group_state.enable("playwright")
     executor = ToolExecutor(registry=registry, permission_manager=_default_policy_manager())
     payload = executor.execute_tool_call(ToolCall.create(PW_SAFE, {"project": "perm-check"}))
     assert payload.is_success, payload.output

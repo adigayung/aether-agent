@@ -351,6 +351,12 @@ class AgentOrchestrator:
         # selesai tetap MURNI dari response LLM tanpa tool call. Orchestrator
         # tidak mengimpor subsistem changes (Core tetap provider-agnostic).
         self.change_evidence = change_evidence
+        # Tool-group LAZY (per-task): state grup IKUT registry per-task bila
+        # registry itu punya (`build_registry()`), sehingga daftar tool yang
+        # dikirim ke model = tool bawaan + grup yang aktif pada TASK INI. Bila
+        # registry generik/uji (tanpa `tool_group_state`), tidak ada filter dan
+        # perilakunya sama seperti sebelumnya (semua tool terkirim).
+        self.tool_group_state = getattr(self.executor.registry, "tool_group_state", None)
 
     # ------------------------------------------------------------------ #
     # Tool definitions
@@ -358,13 +364,38 @@ class AgentOrchestrator:
     def _tool_definitions(self) -> List[ToolDefinition]:
         """Bangun ToolDefinition (provider-agnostic) dari ToolRegistry.specs().
 
-        Semua tool yang terdaftar tersedia untuk model. Tidak ada nama tool
-        yang di-hardcode. Format konversi ke API dilakukan oleh provider.
+        LAZY (hemat token): di awal task hanya tool bawaan + tool
+        `enable_tool_group` yang dikirim ke model. Tool Extension baru ikut
+        dikirim setelah agent mengaktifkan grupnya lewat `enable_tool_group`.
+        Filter HANYA menyaring daftar yang dikirim; registry Extension tetap
+        proses-wide (tidak diubah menjadi per-task).
         """
         if not self.use_tools:
             return []
+        state = self.tool_group_state
         specs = self.executor.registry.specs()
+        specs = [
+            spec
+            for spec in specs
+            if state is None or state.is_tool_allowed(str(spec.get("name") or ""))
+        ]
         return [ToolDefinition.from_spec(spec) for spec in specs]
+
+    def active_tool_groups(self) -> List[str]:
+        """Grup tool yang AKTIF pada task ini (observability/activity/log).
+
+        Contoh nilai: ``["builtin", "unity"]``. "builtin" selalu ada karena
+        tool bawaan selalu dikirim ke model.
+        """
+        from agent_ai.tools.tool_groups import BUILTIN_GROUP_LABEL
+
+        state = self.tool_group_state
+        groups = list(state.active_groups()) if state is not None else []
+        return [BUILTIN_GROUP_LABEL, *groups]
+
+    def _tool_groups_label(self) -> str:
+        """Baris observability: ``Tool groups: builtin, unity``."""
+        return "Tool groups: " + ", ".join(self.active_tool_groups())
 
     # ------------------------------------------------------------------ #
     # Agent Execution Policy (fast/balanced/deep)
@@ -3362,6 +3393,9 @@ class AgentOrchestrator:
                     "model": self._model_name(),
                     "iteration": loop.iteration,
                     "tool_count": len(tools),
+                    # Observability tool-group LAZY: grup yang AKTIF pada task ini.
+                    "tool_groups": self.active_tool_groups(),
+                    "tool_groups_label": self._tool_groups_label(),
                     **self._policy_event_fields(),
                 },
             )
@@ -3769,6 +3803,10 @@ class AgentOrchestrator:
         token_composition = self._new_context_composition_accumulator()
 
         while not loop.is_finished:
+            # Tool-group LAZY: definisi tool dihitung ULANG tiap round, agar
+            # grup yang baru diaktifkan lewat `enable_tool_group` pada round
+            # sebelumnya ikut terkirim pada round berikutnya.
+            tools = self._tool_definitions()
             # Bible context lifecycle (murah & deterministik): sisipkan context
             # Bible HANYA bila isi Bible berubah sejak sisipan terakhir pada
             # task ini. Duplicate context yang tidak berubah tidak dikirim ulang.
@@ -3819,6 +3857,10 @@ class AgentOrchestrator:
                     "model": self._model_name(),
                     "iteration": loop.iteration,
                     "tool_count": len(tools),
+                    # Observability tool-group LAZY: grup yang AKTIF pada task
+                    # ini (mis. ["builtin", "unity"]) + baris siap-tampil.
+                    "tool_groups": self.active_tool_groups(),
+                    "tool_groups_label": self._tool_groups_label(),
                     **context_stats,
                     **self._policy_event_fields(),
                 },
@@ -4400,6 +4442,14 @@ class AgentOrchestrator:
         context_composition_result["tool_results_by_tool"] = dict(
             token_composition.get("tool_results_by_tool") or {}
         )
+        # Observability tool-group LAZY: grup aktif pada task ini (mis.
+        # ["builtin", "unity"]) + baris siap-tampil "Tool groups: ...".
+        # ADDITIVE — tidak mengubah `result`, `status`, maupun keputusan loop.
+        if isinstance(evidence, dict):
+            evidence["tool_groups"] = self.active_tool_groups()
+            evidence["tool_groups_label"] = self._tool_groups_label()
+        context_composition_result["tool_groups"] = self.active_tool_groups()
+        context_composition_result["tool_groups_label"] = self._tool_groups_label()
         return OrchestratorResult(
             status=loop.status,
             result=loop.state.result,

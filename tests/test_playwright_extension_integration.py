@@ -77,6 +77,8 @@ def test_playwright_tool_on_agent_registry_and_definitions():
         provider=MagicMock(),
         executor=ToolExecutor(registry=build_registry(root=str(_ROOT))),
     )
+    # Lazy tool-group: tool Extension baru dikirim setelah grupnya diaktifkan.
+    orchestrator.tool_group_state.enable("playwright")
     names = {d.name for d in orchestrator._tool_definitions()}
     assert any(n.startswith(PREFIX + "browser_") for n in names), (
         "tidak ada tool browser_* pada Agent tool definitions"
@@ -89,6 +91,8 @@ def test_playwright_tool_executes_through_agent_runtime():
         provider=MagicMock(),
         executor=ToolExecutor(registry=build_registry(root=str(_ROOT))),
     )
+    # Lazy tool-group: tool Extension baru bisa dieksekusi setelah grupnya aktif.
+    orchestrator.tool_group_state.enable("playwright")
     payload = orchestrator.executor.execute_tool_call(
         ToolCall.create(SAFE_TOOL, {"project": "regression-check"})
     )

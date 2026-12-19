@@ -35,6 +35,15 @@ class ToolRegistry:
         #: compaction membuang detail sumber). Bukan subsystem baru: hanya
         #: referensi ke cache yang sudah dipakai tool.
         self.read_cache: Any = None
+        #: State grup tool PER-TASK (lihat `agent_ai.tools.tool_groups`).
+        #: `None` = registry generik/uji: seluruh tool selalu boleh dikirim dan
+        #: dieksekusi (perilaku lama). `build_registry()` mengisinya sehingga
+        #: tool Extension hanya dikirim/dieksekusi bila grupnya diaktifkan pada
+        #: task itu. Tidak ada state proses-wide di sini.
+        self.tool_group_state: Any = None
+        #: Peta grup -> nama tool (hasil `discover_tool_groups`), untuk
+        #: deskripsi `enable_tool_group` dan observability.
+        self.tool_groups: Dict[str, List[str]] = {}
 
     def register(self, tool: BaseTool) -> None:
         """Daftarkan sebuah tool berdasarkan atribut `name`.
@@ -88,6 +97,16 @@ class ToolRegistry:
         """
         tool = self.get(name)
         args = arguments or {}
+
+        # Tool-group LAZY (per-task): tool Extension yang grupnya BELUM
+        # diaktifkan pada task ini tidak boleh dieksekusi, walau model tetap
+        # memanggilnya. Registry Extension sendiri tidak diubah (tetap
+        # proses-wide); yang diperiksa hanya `tool_group_state` milik registry
+        # PER-TASK ini. Registry tanpa `tool_group_state` (registry generik/uji)
+        # berperilaku sama seperti sebelumnya.
+        group_state = getattr(self, "tool_group_state", None)
+        if group_state is not None and not group_state.is_tool_allowed(name):
+            raise ToolExecutionError(group_state.blocked_message(name))
 
         tool.validate(args)
 
@@ -369,6 +388,29 @@ def build_registry(
             except Exception:
                 # Satu Extension bermasalah tidak boleh menggagalkan registry Agent.
                 continue
+    # Tool-group LAZY: tool extension TIDAK dikirim ke semua task. Grup tool
+    # diaktifkan per-task lewat tool `enable_tool_group` (lihat
+    # `agent_ai.tools.tool_groups`). State grup MENEMPEL pada registry ini
+    # (registry ini per-task, jadi dua task paralel tidak saling
+    # mengaktifkan grup). Registry Extension sendiri TETAP proses-wide.
+    # Grup dihitung DARI tool yang benar-benar ADA di registry ini, sehingga
+    # grup tanpa tool (mis. Blender) tidak pernah ditawarkan ke model.
+    from agent_ai.tools.tool_groups import (
+        ENABLE_TOOL_GROUP_NAME,
+        EnableToolGroupTool,
+        ToolGroupState,
+        discover_tool_groups,
+        is_unity_project,
+    )
+
+    _group_state = ToolGroupState()
+    if is_unity_project(resolved if resolved is not None else root):
+        _group_state.enable("unity")
+    _group_groups = discover_tool_groups(reg)
+    if not reg.has(ENABLE_TOOL_GROUP_NAME):
+        reg.register(EnableToolGroupTool(_group_state, _group_groups))
+    reg.tool_group_state = _group_state
+    reg.tool_groups = _group_groups
     return reg
 
 
