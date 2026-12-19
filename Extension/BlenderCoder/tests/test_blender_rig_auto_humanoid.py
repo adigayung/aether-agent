@@ -282,6 +282,43 @@ def test_rig_script_has_weight_cleanup_stage():
     assert auto < cleanup < limit
 
 
+def test_rig_script_has_task9d_landmark_rules():
+    """Task 9D: limb landmarks come from geometry, and the report proves them."""
+    source = RIG_SCRIPT.read_text(encoding="utf-8")
+    # anatomy proportions as starting points
+    assert "ARM_UPPER_PCT = 0.42" in source
+    assert "ARM_FORE_PCT = 0.33" in source
+    assert "ARM_HAND_PCT = 0.25" in source
+    assert "HIP_JOINT_OFFSET_PCT = 0.035" in source
+    assert "FOOT_BALL_PCT = 0.75" in source
+    # cross-section samplers (median centres), shoe extent, silhouette proof
+    for helper in (
+        "def _median(",
+        "def _leg_axis(",
+        "def _foot_extent(",
+        "def _silhouette_contains(",
+    ):
+        assert helper in source, helper
+    # proof fields in the report
+    for key in (
+        "limb_landmarks",
+        "fingertip_lateral",
+        "wrist_lateral",
+        "hand_length",
+        "toe_tip_mesh_forward",
+        "toe_tail_forward",
+        "arm_center_offset_max",
+        "knee_inside_silhouette",
+        "ankle_inside_silhouette",
+        "vertex_group_count",
+        "bones_without_weight",
+    ):
+        assert key in source, key
+    # weight cleanup rules must stay untouched (Task 9C)
+    assert "MIDLINE_HALF_BAND_PCT = 0.035" in source
+    assert "def _weight_cleanup(" in source
+
+
 def test_weight_cleanup_rules_are_applied(tmp_path):
     """Exercise the real cleanup helpers with a stubbed bpy/mathutils."""
     import types

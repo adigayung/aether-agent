@@ -69,6 +69,17 @@ PCT_HEAD_BASE = 0.885
 PCT_KNEE = 0.285
 PCT_HIPS_OFFSET = 0.08
 
+#: Task 9D landmark proportions (anatomy starting points).
+#: Arm segments as fractions of the shoulder -> fingertip distance.
+ARM_UPPER_PCT = 0.42
+ARM_FORE_PCT = 0.33
+ARM_HAND_PCT = 0.25
+#: UpperLeg head sits this fraction of the mesh height ABOVE the crotch
+#: (hip joint), staying below the Hips head.
+HIP_JOINT_OFFSET_PCT = 0.035
+#: Ball joint (Foot tail / Toe head) as a fraction of ankle -> shoe tip.
+FOOT_BALL_PCT = 0.75
+
 #: Pose thresholds (arm angle from horizontal, degrees).
 T_POSE_MAX_DEG = 20.0
 A_POSE_MAX_DEG = 60.0
@@ -527,6 +538,110 @@ def _limb_center(points, lr_index, side_sign, z_lo, z_hi, fallback):
     if not selected:
         return fallback
     return sum(p[lr_index] for p in selected) / float(len(selected))
+
+
+def _median(values):
+    """Median of a list (``None`` when the list is empty)."""
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return 0.5 * (ordered[middle - 1] + ordered[middle])
+
+
+def _leg_axis(points, z_min, height, lr_index, fwd_index, centre, side_sign):
+    """Lateral + forward axis of one leg from the mesh cross sections.
+
+    Samples the thigh, knee, calf and ankle bands on ONE side of the torso
+    and takes the median of every cross section centre.  No shoulder width is
+    used: the leg axis comes only from the leg geometry itself.
+    """
+    lateral_min = 0.004 * height
+    samples = []
+    bands = (
+        ("thigh", z_min + 0.31 * height, z_min + 0.38 * height),
+        ("knee", z_min + 0.25 * height, z_min + 0.31 * height),
+        ("calf", z_min + 0.14 * height, z_min + 0.22 * height),
+        ("ankle", z_min + 0.02 * height, z_min + 0.06 * height),
+    )
+    for name, z_lo, z_hi in bands:
+        selected = [p for p in points
+                    if z_lo <= p.z <= z_hi and p[lr_index] * side_sign > lateral_min]
+        if not selected:
+            continue
+        lateral = _median([p[lr_index] for p in selected])
+        forward = _median([p[fwd_index] for p in selected])
+        samples.append({
+            "region": name,
+            "lateral": lateral,
+            "forward": forward,
+            "count": len(selected),
+        })
+    if not samples:
+        return {
+            "lateral": None,
+            "forward": None,
+            "samples": [],
+            "by_region": {},
+            "source": "fallback",
+        }
+    by_region = {s["region"]: s for s in samples}
+    return {
+        "lateral": _median([s["lateral"] for s in samples]),
+        "forward": _median([s["forward"] for s in samples]),
+        "samples": samples,
+        "by_region": by_region,
+        "source": "mesh cross section median",
+    }
+
+
+def _silhouette_contains(points, joint, z_band, lr_index, fwd_index, side_sign,
+                         lateral_min):
+    """True when ``joint`` lies inside the limb silhouette at its own z.
+
+    The silhouette is the bounding box of the mesh vertices on the same side
+    within ``joint.z +/- z_band``: the joint's lateral AND forward coordinate
+    must fall inside that box.
+    """
+    selected = [p for p in points
+                if abs(p.z - joint.z) <= z_band
+                and p[lr_index] * side_sign > lateral_min]
+    if not selected:
+        # coarse meshes may have no vertex in the thin band: widen it until
+        # the limb silhouette at that height is sampled (max 3x the band)
+        for factor in (2.0, 3.0, 5.0, 8.0):
+            selected = [p for p in points
+                        if abs(p.z - joint.z) <= z_band * factor
+                        and p[lr_index] * side_sign > lateral_min]
+            if selected:
+                break
+    if not selected:
+        return False
+    lr_values = [p[lr_index] for p in selected]
+    fwd_values = [p[fwd_index] for p in selected]
+    return (
+        min(lr_values) - 1e-6 <= joint[lr_index] <= max(lr_values) + 1e-6
+        and min(fwd_values) - 1e-6 <= joint[fwd_index] <= max(fwd_values) + 1e-6
+    )
+
+
+def _foot_extent(points, z_min, height, lr_index, fwd_index, fwd_sign,
+                 side_sign, ankle_z):
+    """Forward extent of the shoe mesh on one side (below the ankle)."""
+    lateral_min = 0.004 * height
+    selected = [p for p in points
+                if p.z <= ankle_z + 0.01 * height
+                and p[lr_index] * side_sign > lateral_min]
+    if not selected:
+        return None
+    values = [p[fwd_index] * fwd_sign for p in selected]
+    return {
+        "tip_forward": max(values),
+        "heel_forward": min(values),
+        "count": len(selected),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -1006,77 +1121,285 @@ def _landmarks(points, mesh_obj, pose_mode, forward_axis):
     neck_z = z_lo + PCT_NECK * height
     head_base_z = z_lo + PCT_HEAD_BASE * height
     ankle_z = z_lo + 0.035 * height
-    toe_z = z_lo + 0.01 * height
 
     # torso silhouette (waist band has no arms) -> shoulder attach + centre
     arm_span = max(abs(p[lr_index] - centre) for p in arm_points)
     shoulder_z = z_lo + 0.80 * height
     shoulder_lat = max(waist_half, 0.02 * height)
-    if detected_pose == "arms_down":
-        hand_span = shoulder_lat * 1.15
-    elif detected_pose == "a_pose":
-        hand_span = max(arm_span, shoulder_lat * 1.35)
-    else:
-        hand_span = max(arm_span, shoulder_lat * 1.6)
 
-    fwd_amount = 0.05 * height
-
-    def lateral(sign, amount):
-        return _unit(lr_axis, sign * amount)
-
-    def forward(amount):
-        return fwd_vec * amount
+    fwd_index = _axis_index(fwd_axis)
+    fwd_sign = 1.0 if fwd_vec[fwd_index] > 0.0 else -1.0
 
     other_axis = "Y" if lr_axis == "X" else "X"
     origin = Vector((0.0, 0.0, 0.0))
-    origin[_axis_index(lr_axis)] = centre
+    origin[lr_index] = centre
     other_band = _band(points, z_lo + 0.25 * height, z_lo + 0.75 * height) or points
     origin[_axis_index(other_axis)] = _band_center(
         other_band, _axis_index(other_axis)
     )
+    torso_fwd = origin[fwd_index]
 
-    def point(lat, z, fwd=0.0):
-        return Vector((origin.x, origin.y, z)) + lateral(1.0, lat) + forward(fwd)
+    def world_point(lr_coord, z, fwd_coord):
+        """World point from absolute lateral / forward coordinates + z."""
+        position = Vector((0.0, 0.0, z))
+        position[lr_index] = lr_coord
+        position[fwd_index] = fwd_coord
+        return position
 
-    arm_drop = 0.0
-    if detected_pose == "a_pose":
-        # arms slope down by roughly the detected arm angle
-        arm_drop = math.tan(math.radians(min(max(angle_deg, 20.0), 60.0))) * (
-            hand_span - shoulder_lat
+    def spine_point(lat_offset, z):
+        """World point on the torso midline at lateral offset + z."""
+        return world_point(centre + lat_offset, z, torso_fwd)
+
+    # ------------------------------------------------------------------ #
+    # Legs: axis from the mesh cross sections (per side), shoe extent
+    # ------------------------------------------------------------------ #
+    leg_axes = {}
+    foot_extents = {}
+    for side, sign in ((".L", -1.0), (".R", 1.0)):
+        leg_axes[side] = _leg_axis(
+            points, z_lo, height, lr_index, fwd_index, centre, sign
         )
-    elif detected_pose == "arms_down":
-        arm_drop = 0.80 * (shoulder_z - hips_z)
+        foot_extents[side] = _foot_extent(
+            points, z_lo, height, lr_index, fwd_index, fwd_sign,
+            sign, ankle_z,
+        )
+
+    # ------------------------------------------------------------------ #
+    # Arms: shoulder -> fingertip from the mesh, anatomy ratios, and the
+    # arm axis (z / forward) from the mesh cross sections
+    # ------------------------------------------------------------------ #
+    arm_details = {}
+    sample_tol = max(0.012 * height, 1e-4)
+    for side, sign in ((".L", -1.0), (".R", 1.0)):
+        # arm vertices on ONE side.  For arms_down the hanging forearms fall
+        # below the shoulder band used by _arm_points, so the region outside
+        # the torso silhouette is extended down to the hips in that pose.
+        side_points = [p for p in arm_points if (p[lr_index] - centre) * sign > 0.0]
+        if detected_pose == "arms_down":
+            arm_points_ids = set(id(p) for p in arm_points)
+            for p in points:
+                if id(p) in arm_points_ids:
+                    continue
+                if (p[lr_index] - centre) * sign > shoulder_lat * 1.02 \
+                        and p.z >= z_lo + 0.30 * height:
+                    side_points.append(p)
+        if not side_points:
+            side_points = list(arm_points)
+        # rough shoulder anchor: torso edge at shoulder height, arm forward
+        rough = world_point(centre + sign * shoulder_lat, shoulder_z, torso_fwd)
+        distances = [(p - rough).length for p in side_points]
+        farthest = max(distances)
+        tip_points = [p for p, d in zip(side_points, distances)
+                      if d >= farthest - 0.02 * height]
+        tip_lr = _median([p[lr_index] for p in tip_points])
+        tip_fwd = _median([p[fwd_index] for p in tip_points])
+        tip_z = _median([p.z for p in tip_points])
+        direction = world_point(tip_lr, tip_z, tip_fwd) - rough
+        arm_length = direction.length
+        if arm_length <= 1e-6:
+            raise RigRejected(
+                "rantai lengan %s tidak bisa ditentukan: jarak bahu ke "
+                "fingertip nol." % side
+            )
+        unit_dir = direction / arm_length
+
+        # cross sections along the arm (fractions of shoulder -> fingertip)
+        fractions = (0.10, 0.20, 0.30, 0.42, 0.55, 0.68, 0.80)
+        samples = []
+        for fraction in fractions:
+            anchor = rough + unit_dir * (fraction * arm_length)
+            selected = [p for p in side_points
+                        if abs((p - anchor).dot(unit_dir)) <= sample_tol]
+            if not selected:
+                continue
+            samples.append({
+                "fraction": fraction,
+                "lateral": _median([p[lr_index] for p in selected]),
+                "forward": _median([p[fwd_index] for p in selected]),
+                "z": _median([p.z for p in selected]),
+                "count": len(selected),
+            })
+        if not samples:
+            # fallback (e.g. a nearly vertical arm): use the arm vertices
+            # themselves as the cross-section sample set
+            samples.append({
+                "fraction": 0.5,
+                "lateral": _median([p[lr_index] for p in side_points]),
+                "forward": _median([p[fwd_index] for p in side_points]),
+                "z": _median([p.z for p in side_points]),
+                "count": len(side_points),
+            })
+            warnings.append(
+                "penampang lengan %s jarang; sumbu pakai median vertex lengan."
+                % side
+            )
+
+        # arm axis (Task 9D): the arm bone follows the MEDIAN centre of the
+        # cross sections sampled along the arm (z and forward), never the
+        # lower edge of the shoulder.  Bone chain is split by anatomy ratios
+        # of the shoulder -> fingertip distance (42 / 33 / 25 %).
+        # Arm axis from the mesh cross sections (Task 9D): the bone z and
+        # forward coordinate follow the MEDIAN centre of the sampled arm cross
+        # sections (never the lower edge of the shoulder).
+        arm_z = _median([s["z"] for s in samples])
+        arm_fwd = _median([s["forward"] for s in samples])
+        shoulder_lr = centre + sign * shoulder_lat
+        elbow_lat = shoulder_lr + sign * ARM_UPPER_PCT * abs(tip_lr - shoulder_lr)
+        wrist_lat = shoulder_lr + sign * (
+            ARM_UPPER_PCT + ARM_FORE_PCT
+        ) * abs(tip_lr - shoulder_lr)
+        arm_start = world_point(shoulder_lr, arm_z, arm_fwd)
+        elbow = world_point(elbow_lat, arm_z, arm_fwd)
+        wrist = world_point(wrist_lat, arm_z, arm_fwd)
+        hand_tip = world_point(tip_lr, tip_z, tip_fwd)
+        arm_vec = hand_tip - arm_start
+        hand_length = ARM_HAND_PCT * arm_vec.length
+
+        # proof: largest offset between the arm bone and the sampled
+        # cross-section centres in the elbow / forearm region (42..70 % of
+        # the shoulder -> fingertip span).  Target: <= 0.015 m.
+        offset_max = 0.0
+        for sample in samples:
+            if not (ARM_UPPER_PCT - 0.05 <= sample["fraction"] <= 0.70):
+                continue
+            offset_max = max(offset_max, abs(sample["z"] - arm_z))
+            offset_max = max(offset_max, abs(sample["forward"] - arm_fwd))
+
+        arm_details[side] = {
+            "sign": sign,
+            "fingertip_lateral": tip_lr,
+            "fingertip_forward": tip_fwd,
+            "fingertip_z": tip_z,
+            "arm_length": arm_vec.length,
+            "wrist_lateral": wrist[lr_index],
+            "wrist_z": wrist.z,
+            "elbow_lateral": elbow[lr_index],
+            "elbow_z": elbow.z,
+            "hand_length": hand_length,
+            "arm_forward": wrist[fwd_index],
+            "samples": len(samples),
+            "offset_max": offset_max,
+            "points": {
+                "shoulder": arm_start,
+                "elbow": elbow,
+                "wrist": wrist,
+                "hand_tip": hand_tip,
+            },
+        }
+        if hand_tip[fwd_index] - tip_fwd > 0.01:
+            warnings.append(
+                "Hand%s melewati fingertip lebih dari 0.01 m." % side
+            )
 
     bone_points = {}
-    bone_points["Hips"] = (point(0.0, hips_z), point(0.0, chest_z - 0.02 * height))
-    bone_points["Spine"] = (bone_points["Hips"][1], point(0.0, chest_z))
-    bone_points["Chest"] = (point(0.0, chest_z), point(0.0, neck_z))
-    bone_points["Neck"] = (point(0.0, neck_z), point(0.0, head_base_z))
-    bone_points["Head"] = (point(0.0, head_base_z), point(0.0, z_hi))
+    bone_points["Hips"] = (
+        spine_point(0.0, hips_z), spine_point(0.0, chest_z - 0.02 * height)
+    )
+    bone_points["Spine"] = (bone_points["Hips"][1], spine_point(0.0, chest_z))
+    bone_points["Chest"] = (spine_point(0.0, chest_z), spine_point(0.0, neck_z))
+    bone_points["Neck"] = (spine_point(0.0, neck_z), spine_point(0.0, head_base_z))
+    bone_points["Head"] = (spine_point(0.0, head_base_z), spine_point(0.0, z_hi))
 
+    limb_report = {}
     for side, sign in ((".L", -1.0), (".R", 1.0)):
-        upper_head = point(sign * shoulder_lat, shoulder_z, fwd_amount * 0.1)
-        elbow_z = shoulder_z - arm_drop * 0.5
-        wrist_z = shoulder_z - arm_drop
-        elbow = point(sign * hand_span * 0.62, elbow_z, fwd_amount * 0.2)
-        wrist = point(sign * hand_span, wrist_z, fwd_amount * 0.3)
-        hand_tip = point(sign * (hand_span + 0.09 * height), wrist_z - arm_drop * 0.12,
-                         fwd_amount * 0.35)
-        bone_points["UpperArm" + side] = (upper_head, elbow)
-        bone_points["ForeArm" + side] = (elbow, wrist)
-        bone_points["Hand" + side] = (wrist, hand_tip)
+        detail = arm_details[side]
+        arm_points_out = detail["points"]
+        bone_points["UpperArm" + side] = (
+            arm_points_out["shoulder"], arm_points_out["elbow"]
+        )
+        bone_points["ForeArm" + side] = (
+            arm_points_out["elbow"], arm_points_out["wrist"]
+        )
+        bone_points["Hand" + side] = (
+            arm_points_out["wrist"], arm_points_out["hand_tip"]
+        )
 
-        hip_lat = sign * 0.09 * height
-        foot_lat = sign * 0.10 * height
-        knee_lat = sign * 0.095 * height
-        leg_hip = point(hip_lat, hips_z)
-        leg_knee = point(knee_lat, knee_z)
-        leg_ankle = point(foot_lat, ankle_z, fwd_amount * 0.05)
-        leg_toe = point(foot_lat, toe_z, fwd_amount + 0.14 * height)
+        axis = leg_axes[side]
+        extent = foot_extents[side]
+        leg_lat = axis["lateral"]
+        leg_fwd = axis["forward"]
+        regions = axis.get("by_region") or {}
+
+        def region_center(name, fallback_lat, fallback_fwd):
+            sample = regions.get(name)
+            if sample is None:
+                return fallback_lat, fallback_fwd
+            return sample["lateral"], sample["forward"]
+
+        if leg_lat is None:
+            leg_lat = centre + sign * 0.095 * height
+            warnings.append(
+                "sumbu kaki %s tidak bisa disampel dari penampang mesh; "
+                "dipakai posisi default." % side
+            )
+        if leg_fwd is None:
+            leg_fwd = torso_fwd
+        hip_lat, hip_fwd = region_center("thigh", leg_lat, leg_fwd)
+        knee_lat_z, knee_fwd = region_center("knee", leg_lat, leg_fwd)
+        ankle_lat_z, ankle_fwd = region_center("ankle", leg_lat, leg_fwd)
+        # hip joint: below the Hips head, near the crotch
+        hip_joint_z = min(crotch_z + HIP_JOINT_OFFSET_PCT * height, hips_z)
+        leg_hip = world_point(hip_lat, hip_joint_z, hip_fwd)
+        leg_knee = world_point(knee_lat_z, knee_z, knee_fwd)
+        leg_ankle = world_point(ankle_lat_z, ankle_z, ankle_fwd)
+        if extent is not None:
+            toe_coord = fwd_sign * extent["tip_forward"]
+            heel_coord = fwd_sign * extent["heel_forward"]
+            ball_coord = ankle_fwd + FOOT_BALL_PCT * (toe_coord - ankle_fwd)
+        else:
+            warnings.append(
+                "extent sepatu %s tidak ditemukan; panjang kaki dari "
+                "persentase tinggi dipakai." % side
+            )
+            toe_coord = ankle_fwd + fwd_sign * 0.14 * height
+            heel_coord = ankle_fwd
+            ball_coord = ankle_fwd + fwd_sign * 0.10 * height
+        ball_z = z_lo + 0.03 * height
+        toe_tail_z = z_lo + 0.01 * height
+        leg_ball = world_point(ankle_lat_z, ball_z, ball_coord)
+        leg_toe_tail = world_point(ankle_lat_z, toe_tail_z, toe_coord)
         bone_points["UpperLeg" + side] = (leg_hip, leg_knee)
         bone_points["LowerLeg" + side] = (leg_knee, leg_ankle)
-        bone_points["Foot" + side] = (leg_ankle, leg_toe)
-        bone_points["Toe" + side] = (leg_toe, leg_toe + forward(0.08 * height))
+        bone_points["Foot" + side] = (leg_ankle, leg_ball)
+        bone_points["Toe" + side] = (leg_ball, leg_toe_tail)
+
+        z_band = max(0.02 * height, 1e-4)
+        lateral_min = 0.004 * height
+        knee_inside = _silhouette_contains(
+            points, leg_knee, z_band, lr_index, fwd_index, sign, lateral_min
+        )
+        ankle_inside = _silhouette_contains(
+            points, leg_ankle, z_band, lr_index, fwd_index, sign, lateral_min
+        )
+
+        limb_report[side] = {
+            "fingertip_lateral": _r(detail["fingertip_lateral"]),
+            "fingertip_forward": _r(detail["fingertip_forward"]),
+            "fingertip_z": _r(detail["fingertip_z"]),
+            "wrist_lateral": _r(detail["wrist_lateral"]),
+            "wrist_z": _r(detail["wrist_z"]),
+            "elbow_lateral": _r(detail["elbow_lateral"]),
+            "elbow_z": _r(detail["elbow_z"]),
+            "hand_length": _r(detail["hand_length"]),
+            "arm_length": _r(detail["arm_length"]),
+            "arm_forward": _r(detail["arm_forward"]),
+            "arm_axis_samples": detail["samples"],
+            "arm_center_offset_max": _r(detail["offset_max"]),
+            "leg_axis_lateral": _r(leg_lat),
+            "leg_axis_forward": _r(leg_fwd),
+            "leg_axis_samples": len(axis["samples"]),
+            "toe_tip_mesh_forward": (
+                _r(toe_coord) if extent is not None else None
+            ),
+            "toe_tail_forward": _r(toe_coord),
+            "heel_forward": _r(heel_coord),
+            "ball_forward": _r(ball_coord),
+            "hip_joint_z": _r(hip_joint_z),
+            "knee_z": _r(leg_knee.z),
+            "ankle_z": _r(leg_ankle.z),
+            "knee_inside_silhouette": bool(knee_inside),
+            "ankle_inside_silhouette": bool(ankle_inside),
+        }
 
     landmarks = {
         "bone_points": bone_points,
@@ -1099,6 +1422,7 @@ def _landmarks(points, mesh_obj, pose_mode, forward_axis):
         "forward_axis": fwd_name,
         "forward_detail": fwd_detail,
         "left_right_axis": lr_axis,
+        "limb_report": limb_report,
         "warnings": warnings,
     }
     return landmarks
@@ -1262,6 +1586,14 @@ def main():
         )
 
     after = _scene_metrics()
+    group_names = [vg.name for vg in mesh_obj.vertex_groups]
+    group_weights = {}
+    for entry in rows.values():
+        for name, weight in entry.items():
+            group_weights[name] = group_weights.get(name, 0.0) + weight
+    bones_without_weight = [
+        name for name, _parent in BONE_SPECS if group_weights.get(name, 0.0) <= 0.0
+    ]
     _select_only(None)
     EXPORTERS[fmt](out_path, False)
     if not os.path.isfile(out_path):
@@ -1315,6 +1647,10 @@ def main():
                 "head_base": PCT_HEAD_BASE,
             },
         },
+        "limb_landmarks": landmarks["limb_report"],
+        "vertex_group_count": len(group_names),
+        "vertex_group_names": group_names,
+        "bones_without_weight": bones_without_weight,
         "bone_count": len(arm_obj.data.bones),
         "bone_names": [bone.name for bone in arm_obj.data.bones],
         "bones": _bone_report(arm_obj),

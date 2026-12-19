@@ -13,7 +13,7 @@ import os
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
 from dotenv import load_dotenv
 
@@ -1134,6 +1134,111 @@ class VisionConfig:
         default_factory=lambda: _get("VISION_READABILITY_MODE", "true").lower()
         in ("1", "true", "yes", "on")
     )
+
+
+# ---------------------------------------------------------------------------
+# Konfigurasi Approval Extension (`data/settings.json` -> `tool_approval`)
+#
+# BUKAN sistem approval kedua. Ini HANYA *pengaturan* untuk permission layer
+# yang SUDAH ADA (`agent_ai.permission.PermissionPolicy`): keputusan tetap
+# dibuat PermissionManager/PermissionPolicy; file ini hanya menyimpan daftar
+# Extension yang tool-nya TIDAK perlu prompt approval.
+#
+# Sifat:
+#   - PER-EXTENSION (bukan global "Full Auto"). Extension yang TIDAK disebut
+#     di sini berperilaku PERSIS seperti sebelumnya.
+#   - Berbasis NAMESPACE tool (`<extension id>.`), sehingga tool Extension
+#     yang ditambahkan nanti IKUT tanpa approval tanpa mendaftar satu-satu.
+#   - Hanya melonggarkan langkah approval (ASK). Guard workspace / path
+#     terlarang TIDAK dilonggarkan: penolakan tetap terjadi di dalam tool.
+#   - Persisten (tersimpan di `data/settings.json`) sehingga berlaku sesudah
+#     restart dan pada task baru.
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ToolApprovalConfig:
+    """Konfigurasi approval khusus Extension (`data/settings.json`).
+
+    Attributes:
+        exempt_extensions: daftar id Extension (mis. ``["blender.coder"]``)
+            yang tool-nya tidak memerlukan approval. Kosong = tidak ada
+            pengecualian (perilaku default, semua tetap mengikuti policy).
+    """
+
+    exempt_extensions: Tuple[str, ...] = ()
+
+    def is_exempt(self, tool_name: str) -> bool:
+        """True bila ``tool_name`` milik Extension yang dikecualikan approval.
+
+        Pencocokan memakai NAMESPACE (``<id>.``) sehingga SEMUA tool Extension
+        itu — termasuk tool yang baru ditambahkan kemudian — ikut dikenali.
+        Kegagalan/None tidak pernah melempar.
+        """
+        name = str(tool_name or "").strip().lower()
+        if not name:
+            return False
+        for extension_id in self.exempt_extensions:
+            prefix = str(extension_id or "").strip().lower().strip(".")
+            if prefix and name.startswith(prefix + "."):
+                return True
+        return False
+
+    def is_exempt_group(self, group: str) -> bool:
+        """True bila grup tool Extension ``group`` dikecualikan approval.
+
+        Dipakai untuk tool ``enable_tool_group`` (yang mengaktifkan grup
+        Extension, mis. group ``blender`` untuk Extension ``blender.coder``).
+        Pencocokan deterministik: ada segmen id Extension yang sama dengan nama
+        grup (``blender.coder`` -> segmen ``blender``).
+        """
+        target = str(group or "").strip().lower()
+        if not target:
+            return False
+        for extension_id in self.exempt_extensions:
+            prefix = str(extension_id or "").strip().lower().strip(".")
+            if not prefix:
+                continue
+            segments = [part for part in prefix.split(".") if part]
+            if target in segments:
+                return True
+        return False
+
+
+def tool_approval_config() -> ToolApprovalConfig:
+    """Baca objek `tool_approval` dari `data/settings.json` (default AMAN).
+
+    Format::
+
+        "tool_approval": {
+            "exempt_extensions": ["blender.coder"]
+        }
+
+    Bila file tidak ada / field tidak ada / nilainya tidak valid, hasilnya
+    `ToolApprovalConfig()` (tanpa pengecualian = perilaku default). Fungsi ini
+    TIDAK pernah melempar.
+    """
+    default = ToolApprovalConfig()
+    try:
+        text = SETTINGS_PATH.read_text(encoding="utf-8")
+        raw = json.loads(text).get("tool_approval", {})
+    except Exception:  # noqa: BLE001 - default aman bila file korup/absent
+        return default
+    if not isinstance(raw, dict):
+        return default
+
+    values = raw.get("exempt_extensions")
+    if not isinstance(values, (list, tuple)):
+        return default
+
+    cleaned: list = []
+    for item in values:
+        if not isinstance(item, str):
+            continue
+        value = item.strip().lower().strip(".")
+        if value and value not in cleaned:
+            cleaned.append(value)
+    if not cleaned:
+        return default
+    return ToolApprovalConfig(exempt_extensions=tuple(cleaned))
 
 
 # ---------------------------------------------------------------------------
