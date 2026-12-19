@@ -1729,6 +1729,202 @@ class BlenderTurntableTool(_BlenderCreateTool):
         )
 
 
+class BlenderBindWeightsTool(_BlenderCreateTool):
+    name = NAMESPACE + "bind_weights"
+    operation = "bind_weights"
+    description = (
+        "Bind a mesh object to an armature object using Blender automatic "
+        "weights (ARMATURE_AUTO) in headless Blender. Opens a model file "
+        "(.blend/.fbx/.glb), removes existing Armature modifiers (never "
+        "duplicates), clears old vertex groups, parents mesh -> armature and "
+        "exports to one or more outputs (.blend/.fbx/.glb). Reports vertex "
+        "counts, weighted/unweighted vertices and bones that received "
+        "vertices. Source file is never modified."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "mesh_name": {"type": "string",
+                          "description": "nama object mesh yang diikat"},
+            "armature_name": {"type": "string",
+                              "description": "nama object armature target"},
+            "outputs": {"type": "array", "items": {"type": "string"},
+                        "description": "beberapa path keluaran sekaligus"},
+            "file": {"type": "string",
+                     "description": "alias untuk path (file input)"},
+        }
+    )
+
+    def _run(self, service: Any, arguments: Dict[str, Any]) -> Any:
+        return service.bind_weights(
+            path=arguments.get("path") or arguments.get("file") or "",
+            mesh_name=arguments.get("mesh_name", ""),
+            armature_name=arguments.get("armature_name", ""),
+            output_path=arguments.get("output_path", ""),
+            outputs=arguments.get("outputs"),
+            overwrite=arguments.get("overwrite", False),
+            tool=self.name,
+        )
+
+
+class BlenderPoseSetTool(_BlenderCreateTool):
+    name = NAMESPACE + "pose_set"
+    operation = "pose_set"
+    description = (
+        "Set bone rotations on an armature inside a model file "
+        "(.blend/.fbx/.glb) in headless Blender, at a chosen frame, and "
+        "keyframe them. Pose entries have the form "
+        "'nama_bone:rx,ry,rz' in degrees and may be repeated (or given as a "
+        "list). Missing bone names are reported clearly with the full bone "
+        "list. Use it for T-Pose / A-Pose before export."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "pose": {
+                "type": "array", "items": {"type": "string"},
+                "description": (
+                    "\"nama_bone:rx,ry,rz\" derajat; boleh diulang / list"
+                ),
+            },
+            "poses": {"type": "array", "items": {"type": "string"},
+                      "description": "alias untuk pose"},
+            "armature_name": {"type": "string",
+                              "description": "nama armature (opsional)"},
+            "frame": {"type": "number",
+                      "description": "frame keyframe pose (default 1)"},
+            "outputs": {"type": "array", "items": {"type": "string"},
+                        "description": "beberapa path keluaran sekaligus"},
+            "file": {"type": "string",
+                     "description": "alias untuk path (file input)"},
+        }
+    )
+
+    def _run(self, service: Any, arguments: Dict[str, Any]) -> Any:
+        return service.pose_set(
+            path=arguments.get("path") or arguments.get("file") or "",
+            armature_name=arguments.get("armature_name", ""),
+            pose=arguments.get("pose"),
+            poses=arguments.get("poses"),
+            frame=arguments.get("frame"),
+            output_path=arguments.get("output_path", ""),
+            outputs=arguments.get("outputs"),
+            overwrite=arguments.get("overwrite", False),
+            tool=self.name,
+        )
+
+
+class BlenderAnimBakeTool(_BlenderCreateTool):
+    name = NAMESPACE + "anim_bake"
+    operation = "anim_bake"
+    description = (
+        "Bake the armature animation of a model file (.blend/.fbx/.glb) into "
+        "direct per-frame keyframes on every bone in headless Blender. Frame "
+        "start / end / step are selectable (defaults come from the active "
+        "action). Reports the number of baked frames and keyframes before "
+        "and after. Clean keyframes are safe for export."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = _mesh_schema(
+        {
+            "armature_name": {"type": "string",
+                              "description": "nama armature (opsional)"},
+            "frame_start": {"type": "number",
+                            "description": "frame awal bake (alias start)"},
+            "frame_end": {"type": "number",
+                          "description": "frame akhir bake (alias end)"},
+            "start": {"type": "number",
+                      "description": "alias untuk frame_start"},
+            "end": {"type": "number",
+                    "description": "alias untuk frame_end"},
+            "step": {"type": "number",
+                     "description": "langkah frame bake (default 1)"},
+            "outputs": {"type": "array", "items": {"type": "string"},
+                        "description": "beberapa path keluaran sekaligus"},
+            "file": {"type": "string",
+                     "description": "alias untuk path (file input)"},
+        }
+    )
+
+    def _run(self, service: Any, arguments: Dict[str, Any]) -> Any:
+        return service.anim_bake(
+            path=arguments.get("path") or arguments.get("file") or "",
+            armature_name=arguments.get("armature_name", ""),
+            frame_start=arguments.get("frame_start"),
+            start=arguments.get("start"),
+            frame_end=arguments.get("frame_end"),
+            end=arguments.get("end"),
+            step=arguments.get("step"),
+            output_path=arguments.get("output_path", ""),
+            outputs=arguments.get("outputs"),
+            overwrite=arguments.get("overwrite", False),
+            tool=self.name,
+        )
+
+
+class BlenderAnimRetargetTool(_BlenderCreateTool):
+    name = NAMESPACE + "anim_retarget"
+    operation = "anim_retarget"
+    description = (
+        "Copy the animation from a source armature file onto the armature of "
+        "a target file (.blend/.fbx/.glb) in headless Blender. Bone mapping "
+        "entries have the form 'bone_sumber=bone_target' and may be repeated "
+        "(or given as a list). When the mapping is empty, bones with "
+        "identical names are mapped automatically. Bones without a partner "
+        "are always reported (source_without_target / "
+        "target_without_source) so nothing fails silently."
+    )
+    action_class = ActionClass.COMMAND_EXECUTION
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "source_path": {"type": "string",
+                            "description": "file sumber animasi (path)"},
+            "source": {"type": "string",
+                       "description": "alias untuk source_path"},
+            "target_path": {"type": "string",
+                            "description": "file target yang menerima animasi"},
+            "target": {"type": "string",
+                       "description": "alias untuk target_path"},
+            "armature_name": {"type": "string",
+                              "description": "nama armature (opsional)"},
+            "map": {"type": "array", "items": {"type": "string"},
+                    "description": (
+                        "\"bone_sumber=bone_target\"; boleh diulang / list; "
+                        "kosong = nama sama otomatis"
+                    )},
+            "mapping": {"type": "array", "items": {"type": "string"},
+                        "description": "alias untuk map"},
+            "output_path": {"type": "string",
+                            "description": "path file keluaran"},
+            "outputs": {"type": "array", "items": {"type": "string"},
+                        "description": "beberapa path keluaran sekaligus"},
+            "overwrite": {"type": "boolean",
+                          "description": "timpa keluaran (default false)"},
+        },
+        "required": ["source_path", "target_path", "output_path"],
+    }
+
+    def _run(self, service: Any, arguments: Dict[str, Any]) -> Any:
+        return service.anim_retarget(
+            source_path=(arguments.get("source_path")
+                         or arguments.get("source") or ""),
+            target_path=(arguments.get("target_path")
+                         or arguments.get("target") or ""),
+            armature_name=arguments.get("armature_name", ""),
+            map=arguments.get("map"),
+            mapping=arguments.get("mapping"),
+            output_path=arguments.get("output_path", ""),
+            outputs=arguments.get("outputs"),
+            overwrite=arguments.get("overwrite", False),
+            tool=self.name,
+        )
+
+
 def build_blender_tools(
     service: "BlenderCoderService", root: "Path | str | None" = None
 ) -> List[BaseTool]:
@@ -1776,11 +1972,19 @@ def build_blender_tools(
         BlenderImportTool(service, root=root),
         BlenderRenderPreviewTool(service, root=root),
         BlenderTurntableTool(service, root=root),
+        BlenderBindWeightsTool(service, root=root),
+        BlenderPoseSetTool(service, root=root),
+        BlenderAnimBakeTool(service, root=root),
+        BlenderAnimRetargetTool(service, root=root),
     ]
 
 
 __all__ = [
     "BlenderImportTool",
+    "BlenderBindWeightsTool",
+    "BlenderPoseSetTool",
+    "BlenderAnimBakeTool",
+    "BlenderAnimRetargetTool",
     "BlenderRenderPreviewTool",
     "BlenderTurntableTool",
     "BlenderRigAutoHumanoidTool",

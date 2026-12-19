@@ -47,7 +47,7 @@ ROADMAP BLENDERCODER - UPDATE
 7. Rigging / tulang
 ✅ blender.coder.armature_inspect - cek tulang, daftar bone, manusia atau bukan
 ✅ blender.coder.rig_auto_humanoid - kasih tulang ke manusia yang belum ada tulangnya
-❌ blender.coder.bind_weights - tempel mesh ke tulang, automatic weights
+✅ blender.coder.bind_weights - tempel mesh ke tulang, automatic weights
 ✅ blender.coder.weight_limit - maksimal 4 bone per vertex buat Unity
 ✅ blender.coder.weight_normalize - normalize weight
 ✅ blender.coder.vertex_group_cleanup - bersihin vertex group sisa
@@ -55,21 +55,19 @@ ROADMAP BLENDERCODER - UPDATE
 
 8. Animasi
 ✅ blender.coder.animation_inspect - daftar animasi, durasi, FPS, loop atau tidak
-❌ blender.coder.anim_bake - bake animasi jadi keyframe bersih buat export
+✅ blender.coder.anim_bake - bake animasi jadi keyframe bersih buat export
 ✅ blender.coder.animation_trim - potong animasi
 ✅ blender.coder.animation_shift - geser animasi
 ✅ blender.coder.animation_scale_time - percepat / perlambat animasi
 ✅ blender.coder.animation_rename - ganti nama animasi
-❌ blender.coder.anim_retarget - pindahin animasi dari satu rig ke rig lain
-❌ blender.coder.pose_set - atur pose T-Pose / A-Pose sebelum export
+✅ blender.coder.anim_retarget - pindahin animasi dari satu rig ke rig lain
+✅ blender.coder.pose_set - atur pose T-Pose / A-Pose sebelum export
 
 9. Render / preview
 ✅ blender.coder.render_preview - render 1 PNG preview (kamera + lampu otomatis, sudut, resolusi, latar transparan)
 ✅ blender.coder.turntable - render muter 360 derajat jadi deretan frame_001.png dst
 
 RINGKASAN
-Sudah: 42 tool
-Belum: 4 tool
-- bind_weights
-- anim_bake, anim_retarget, pose_set
-- (render_preview & turntable sudah selesai)
+Sudah: 46 tool
+Belum: 0 tool
+- (semua tool roadmap sudah terdaftar)

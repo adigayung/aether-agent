@@ -3698,6 +3698,323 @@ class BlenderCoderService:
         ]
         return out
 
+    # ------------------------------------------------------------------
+    # Group 8: bind_weights / pose_set / anim_bake / anim_retarget
+    # ------------------------------------------------------------------
+    def _run_script_outputs(
+        self, tool: str, operation: str, script_args: List[str],
+        out_paths: List[Path], overwrite: Any = False,
+        extra: Dict[str, Any] = None,
+    ) -> Dict[str, Any]:
+        """Run anim_model.py / bind_weights.py and wrap its JSON report."""
+        for path in out_paths:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "operation": operation,
+                    "reason": f"Gagal membuat folder keluaran "
+                              f"'{path.parent}': {exc}",
+                }
+            if path.exists() and not self._truthy(overwrite, False):
+                return {
+                    "status": "error",
+                    "tool": tool,
+                    "operation": operation,
+                    "output_path": str(path),
+                    "reason": (
+                        f"File keluaran sudah ada: {path}. Set overwrite=true "
+                        "untuk menimpanya."
+                    ),
+                }
+        arguments = list(script_args)
+        for path in out_paths:
+            arguments.extend(["--output", str(path)])
+        script = "bind_weights.py" if operation == "bind_weights" \
+            else "anim_model.py"
+        result = self.run_script(script, arguments=arguments, tool=tool)
+        if not result.get("ok"):
+            return {
+                "status": result.get("status", "error"),
+                "tool": tool,
+                "operation": operation,
+                "reason": result.get("reason", f"Gagal menjalankan {operation}."),
+            }
+        report = result.get("payload") or {}
+        # the scripts emit {"ok": true, "report": {...}}
+        if isinstance(report.get("report"), dict):
+            report = report["report"]
+        out: Dict[str, Any] = {
+            "status": "ok",
+            "tool": tool,
+            "operation": operation,
+            "outputs": [str(p) for p in out_paths],
+            "output_files": [
+                {"path": str(p),
+                 "bytes": p.stat().st_size if p.exists() else 0}
+                for p in out_paths
+            ],
+        }
+        out.update(extra or {})
+        out.update(report)
+        out["status"] = "ok"
+        out["tool"] = tool
+        out["operation"] = operation
+        out["outputs"] = [str(p) for p in out_paths]
+        out["output_files"] = [
+            {"path": str(p), "bytes": p.stat().st_size if p.exists() else 0}
+            for p in out_paths
+        ]
+        return out
+
+    def _validate_out_paths(
+        self, tool: str, operation: str, target: Path,
+        output_path: Any, outputs: Any, overwrite: Any = False,
+    ):
+        """Normalise outputs; returns (out_paths, error_dict)."""
+        out_paths = self._create_outputs(output_path, outputs)
+        if not out_paths:
+            return None, {
+                "status": "error",
+                "tool": tool,
+                "operation": operation,
+                "file": str(target),
+                "reason": (
+                    "output_path wajib diisi (.blend/.fbx/.glb). Boleh "
+                    "diberikan beberapa lewat 'outputs'."
+                ),
+            }
+        for out in out_paths:
+            if out == target:
+                return None, {
+                    "status": "error",
+                    "tool": tool,
+                    "operation": operation,
+                    "file": str(target),
+                    "output_path": str(out),
+                    "reason": (
+                        "output_path sama dengan file masuk; file asli tidak "
+                        "boleh ditimpa."
+                    ),
+                }
+        return out_paths, None
+
+    @staticmethod
+    def _string_list(value: Any) -> List[str]:
+        """Normalise a repeated CLI value (str / list / tuple) -> list[str]."""
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple)):
+            return [str(v) for v in value if str(v or "").strip()]
+        text = str(value).strip()
+        return [text] if text else []
+
+    def bind_weights(
+        self,
+        path: Any = "",
+        mesh_name: Any = "",
+        armature_name: Any = "",
+        output_path: Any = "",
+        outputs: Any = None,
+        overwrite: Any = False,
+        tool: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Bind a mesh to an armature with automatic weights (bind_weights)."""
+        tool = tool or (NAMESPACE + "bind_weights")
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+        out_paths, err = self._validate_out_paths(
+            tool, "bind_weights", target, output_path, outputs, overwrite)
+        if err is not None:
+            return err
+        if not str(mesh_name or "").strip():
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "bind_weights",
+                "file": str(target),
+                "reason": (
+                    "mesh_name wajib diisi (nama object mesh yang diikat ke "
+                    "armature)."
+                ),
+            }
+        if not str(armature_name or "").strip():
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "bind_weights",
+                "file": str(target),
+                "reason": (
+                    "armature_name wajib diisi (nama object armature target)."
+                ),
+            }
+        args = [
+            "--operasi", "bind_weights",
+            "--input", str(target),
+            "--mesh", str(mesh_name),
+            "--armature", str(armature_name),
+        ]
+        return self._run_script_outputs(
+            tool, "bind_weights", args, out_paths, overwrite,
+            extra={"file": str(target), "format": ext,
+                   "mesh": str(mesh_name), "armature": str(armature_name),
+                   "source_untouched": True},
+        )
+
+    def pose_set(
+        self,
+        path: Any = "",
+        armature_name: Any = "",
+        pose: Any = None,
+        poses: Any = None,
+        frame: Any = None,
+        output_path: Any = "",
+        outputs: Any = None,
+        overwrite: Any = False,
+        tool: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Set bone rotations (degrees) at a frame (pose_set)."""
+        tool = tool or (NAMESPACE + "pose_set")
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+        out_paths, err = self._validate_out_paths(
+            tool, "pose_set", target, output_path, outputs, overwrite)
+        if err is not None:
+            return err
+        pose_items = self._string_list(pose) or self._string_list(poses)
+        if not pose_items:
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "pose_set",
+                "file": str(target),
+                "reason": (
+                    "pose wajib diisi minimal satu, format "
+                    "'nama_bone:rx,ry,rz' (derajat). Boleh berupa list."
+                ),
+            }
+        args = [
+            "--operasi", "pose_set",
+            "--input", str(target),
+        ]
+        if str(armature_name or "").strip():
+            args.extend(["--armature", str(armature_name)])
+        for item in pose_items:
+            args.extend(["--pose", item])
+        if frame not in (None, ""):
+            args.extend(["--frame", str(frame)])
+        return self._run_script_outputs(
+            tool, "pose_set", args, out_paths, overwrite,
+            extra={"file": str(target), "format": ext,
+                   "pose": pose_items,
+                   "source_untouched": True},
+        )
+
+    def anim_bake(
+        self,
+        path: Any = "",
+        armature_name: Any = "",
+        frame_start: Any = None,
+        start: Any = None,
+        frame_end: Any = None,
+        end: Any = None,
+        step: Any = None,
+        output_path: Any = "",
+        outputs: Any = None,
+        overwrite: Any = False,
+        tool: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Bake the armature animation into keyframes on every bone."""
+        tool = tool or (NAMESPACE + "anim_bake")
+        target, ext, error = self._resolve_3d_file(path, tool)
+        if error is not None:
+            return error
+        out_paths, err = self._validate_out_paths(
+            tool, "anim_bake", target, output_path, outputs, overwrite)
+        if err is not None:
+            return err
+        args = [
+            "--operasi", "anim_bake",
+            "--input", str(target),
+        ]
+        if str(armature_name or "").strip():
+            args.extend(["--armature", str(armature_name)])
+        start_value = frame_start if frame_start not in (None, "") else start
+        end_value = frame_end if frame_end not in (None, "") else end
+        if start_value not in (None, ""):
+            args.extend(["--start", str(start_value)])
+        if end_value not in (None, ""):
+            args.extend(["--end", str(end_value)])
+        if step not in (None, ""):
+            args.extend(["--step", str(step)])
+        return self._run_script_outputs(
+            tool, "anim_bake", args, out_paths, overwrite,
+            extra={"file": str(target), "format": ext,
+                   "source_untouched": True},
+        )
+
+    def anim_retarget(
+        self,
+        source_path: Any = "",
+        target_path: Any = "",
+        armature_name: Any = "",
+        map: Any = None,  # noqa: A002 - mirrors the CLI flag name
+        mapping: Any = None,
+        output_path: Any = "",
+        outputs: Any = None,
+        overwrite: Any = False,
+        tool: str = "",
+        **_: Any,
+    ) -> Dict[str, Any]:
+        """Copy the animation of a source armature onto a target armature."""
+        tool = tool or (NAMESPACE + "anim_retarget")
+        src_target, src_ext, src_error = self._resolve_3d_file(source_path, tool)
+        if src_error is not None:
+            return src_error
+        out_paths, err = self._validate_out_paths(
+            tool, "anim_retarget", src_target, output_path, outputs, overwrite)
+        if err is not None:
+            return err
+        if not str(target_path or "").strip():
+            return {
+                "status": "error",
+                "tool": tool,
+                "operation": "anim_retarget",
+                "file": str(src_target),
+                "reason": (
+                    "target_path wajib diisi (file model target yang menerima "
+                    "animasi)."
+                ),
+            }
+        dst_target, dst_ext, dst_error = self._resolve_3d_file(
+            target_path, tool)
+        if dst_error is not None:
+            return dst_error
+        map_items = self._string_list(map) or self._string_list(mapping)
+        args = [
+            "--operasi", "anim_retarget",
+            "--source", str(src_target),
+            "--target", str(dst_target),
+        ]
+        if str(armature_name or "").strip():
+            args.extend(["--armature", str(armature_name)])
+        for item in map_items:
+            args.extend(["--map", item])
+        return self._run_script_outputs(
+            tool, "anim_retarget", args, out_paths, overwrite,
+            extra={"source": str(src_target), "target": str(dst_target),
+                   "source_format": src_ext, "target_format": dst_ext,
+                   "source_untouched": True,
+                   "target_modified": True},
+        )
+
     def shutdown(self) -> None:
         """Nothing to shut down yet (stateless service)."""
         return None
