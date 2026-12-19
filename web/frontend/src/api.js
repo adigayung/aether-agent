@@ -6,10 +6,21 @@
 
 const BASE = "/api";
 
+// Identitas sandbox (TAHAP 1): tab ID dikirim di SETIAP request API lewat
+// header `X-Aether-Tab-Id`. Cookie identitas browser dibuat/diperpanjang oleh
+// backend (HttpOnly) dan dikirim otomatis oleh browser karena
+// `credentials: "same-origin"` (dev: same-origin lewat proxy Vite /api).
+import { sandboxHeaders, sandboxQuery } from "./sandbox.js";
+
 async function request(path, options = {}) {
   const resp = await fetch(`${BASE}${path}`, {
-    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
     ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...sandboxHeaders(),
+      ...(options.headers || {}),
+    },
   });
   const text = await resp.text();
   let data = null;
@@ -469,7 +480,10 @@ export async function downloadStaticsExport({
   if (sort) params.set("sort", sort);
   if (order) params.set("order", order);
 
-  const resp = await fetch(`${BASE}/statics/export?${params.toString()}`);
+  const resp = await fetch(`${BASE}/statics/export?${params.toString()}`, {
+    credentials: "same-origin",
+    headers: { ...sandboxHeaders() },
+  });
   if (!resp.ok) {
     const text = await resp.text();
     let data = null;
@@ -646,6 +660,14 @@ export function openEventStream({ sessionId = null, taskId = null, onEvent } = {
   const params = new URLSearchParams();
   if (sessionId) params.set("session_id", sessionId);
   if (taskId) params.set("task_id", taskId);
+  // Identitas sandbox (TAHAP 1): EventSource TIDAK bisa mengirim header custom,
+  // jadi tab ID dikirim lewat query parameter `?tab_id=...`. Cookie identitas
+  // browser dikirim otomatis oleh browser (same-origin, default EventSource).
+  const tabQs = sandboxQuery();
+  if (tabQs) {
+    const tabParams = new URLSearchParams(tabQs);
+    tabParams.forEach((value, key) => params.set(key, value));
+  }
   const qs = params.toString();
   const url = `${BASE}/events${qs ? `?${qs}` : ""}`;
 

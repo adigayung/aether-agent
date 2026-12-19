@@ -113,7 +113,22 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
+    # Identitas sandbox (cookie browser + tab ID) — TAHAP 1 fondasi.
+    # HANYA membaca/membuat cookie + mencatat sandbox; TIDAK memfilter list
+    # task/queue/activity/report/history/SSE dan TIDAK memakai
+    # django.contrib.sessions.
+    "api.sandbox.SandboxMiddleware",
 ]
+
+# ---------------------------------------------------------------------------
+# Sandbox identity (TAHAP 1 — fondasi identitas browser + tab)
+# ---------------------------------------------------------------------------
+# Sliding expiration cookie + session: 2 jam sejak aktivitas terakhir.
+AETHER_SANDBOX_TTL_SECONDS = int(_env("AETHER_SANDBOX_TTL_SECONDS", "7200"))
+# Heartbeat berhenti lebih dari ini -> sandbox dianggap mati dan dibersihkan.
+AETHER_SANDBOX_HEARTBEAT_GRACE_SECONDS = int(
+    _env("AETHER_SANDBOX_HEARTBEAT_GRACE_SECONDS", "120")
+)
 
 ROOT_URLCONF = "config.urls"
 

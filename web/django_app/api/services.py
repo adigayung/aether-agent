@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import threading
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -52,6 +53,39 @@ from api.project_store import ProjectStore
 # Batas ukuran gambar Consultant (per gambar, estimasi decoded bytes). Bounded
 # agar payload base64 tidak membengkakkan request/response (anti OOM).
 _MAX_CONSULT_IMAGE_BYTES = 8_000_000
+
+#: Sandbox pemilik request yang sedang diproses (TAHAP 2). Diset oleh views
+#: (dari SandboxMiddleware) per request HTTP; dipakai agar resolusi active
+#: project / dll. otomatis mengikuti sandbox yang meminta. None = request
+#: tanpa identitas sandbox (perilaku lama, memakai active project global).
+_current_sandbox_id: ContextVar[Optional[str]] = ContextVar(
+    "aether_current_sandbox_id", default=None
+)
+
+
+def set_current_sandbox_id(sandbox_id: Optional[str]) -> Any:
+    """Set sandbox pemilik request saat ini; returns token untuk reset."""
+    return _current_sandbox_id.set(sandbox_id or None)
+
+
+def reset_current_sandbox_id(token: Any) -> None:
+    _current_sandbox_id.reset(token)
+
+
+def get_current_sandbox_id() -> Optional[str]:
+    return _current_sandbox_id.get()
+
+
+def _sandbox_ref(sandbox_id: Optional[str]) -> Optional[str]:
+    """Penanda sandbox untuk frontend: HASH, bukan sandbox_id mentah."""
+    if not sandbox_id:
+        return None
+    try:
+        from api.sandbox import sandbox_hash
+
+        return sandbox_hash(sandbox_id)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 class GatewayError(Exception):
@@ -174,6 +208,11 @@ class TaskRecord:
     policy_reason: Optional[str] = None
     policy_escalated: bool = False
     policy_escalations: List[Dict[str, Any]] = field(default_factory=list)
+    # Pemilik sandbox (TAHAP 1 — fondasi identitas browser + tab). Field
+    # TAMBAHAN saja: TIDAK dipakai untuk memfilter list task / queue /
+    # activity / report / history / SSE (semua masih global seperti
+    # sebelumnya). None = request tanpa identitas sandbox (mis. klien lama).
+    sandbox_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -195,6 +234,9 @@ class TaskRecord:
             "policy_reason": self.policy_reason,
             "policy_escalated": self.policy_escalated,
             "policy_escalations": [dict(item) for item in self.policy_escalations],
+            # TAHAP 2: sandbox_id MENTAH tidak pernah dikirim ke frontend.
+            # Bila UI butuh penanda, pakai versi hash-nya saja.
+            "sandbox_ref": _sandbox_ref(self.sandbox_id),
         }
 
 
@@ -267,7 +309,7 @@ class _GatewayConsultantScope:
 
     def active_project_id(self) -> Optional[str]:
         try:
-            active = self._gateway.project_store.get_active_project_id()
+            active = self._gateway._effective_active_project_id()  # noqa: SLF001
         except Exception:  # noqa: BLE001 - state aktif tidak boleh crash
             return None
         return str(active) if active else None
@@ -331,9 +373,14 @@ class GatewayService:
         llm_config_service: Optional[Any] = None,
         consultant_service: Optional[Any] = None,
         parallel_concurrency: Optional[int] = None,
+        sandbox_store: Optional[Any] = None,
     ) -> None:
         self.projects = project_registry or ProjectRegistry()
         self.preparation = task_preparation or TaskPreparation()
+        # SandboxStore (TAHAP 2): active project per sandbox + kepemilikan.
+        # Lazy default (api.sandbox.get_sandbox_store) agar test dapat
+        # menyuntikkan store ephemeral.
+        self._sandbox_store = sandbox_store
         # Persistence launcher + active project (SQLite, layer gateway).
         # Bukan Project Registry kedua: registry AETHER tetap sumber kebenaran
         # struktur project; store ini hanya metadata launcher + active state.
@@ -393,6 +440,14 @@ class GatewayService:
         self._approvals = ApprovalCoordinator(sink=self._on_approval_event)
 
     @property
+    def sandbox_store(self) -> Any:
+        """SandboxStore default (lazy) — dipakai active project per sandbox."""
+        if self._sandbox_store is None:
+            from api.sandbox import get_sandbox_store
+
+            self._sandbox_store = get_sandbox_store()
+        return self._sandbox_store
+
     def task_executor(self) -> Any:
         """TaskExecutor (execution bridge) lazy — dibuat saat pertama dipakai."""
         if self._task_executor is None:
@@ -451,7 +506,7 @@ class GatewayService:
         if candidate:
             return candidate
         try:
-            active = self.project_store.get_active_project_id()
+            active = self._effective_active_project_id()
         except Exception:  # noqa: BLE001 - project state tidak boleh crash
             active = None
         if active:
@@ -989,8 +1044,11 @@ class GatewayService:
 
         # Simpan metadata launcher di SQLite (id sama dengan registry AETHER).
         self.project_store.add_project_with_id(config.id, config.name, config.root)
-        # Jadikan active project.
+        # Jadikan active project (global legacy + per sandbox request ini).
         self.project_store.set_active_project(config.id)
+        sid = get_current_sandbox_id()
+        if sid:
+            self.sandbox_store.set_active_project_id(sid, config.id)
         self.project_store.touch_opened(config.id)
         meta = self.project_store.get_project(config.id)
         meta["root"] = meta.get("path")
@@ -1112,7 +1170,7 @@ class GatewayService:
         """
         candidate = project_id
         if not candidate:
-            candidate = self.project_store.get_active_project_id()
+            candidate = self._effective_active_project_id()
         if not candidate:
             return None
         try:
@@ -1133,7 +1191,7 @@ class GatewayService:
         """
         candidate = project_id
         if not candidate:
-            candidate = self.project_store.get_active_project_id()
+            candidate = self._effective_active_project_id()
         if not candidate:
             return None
         try:
@@ -1275,10 +1333,12 @@ class GatewayService:
 
         return self.get_project_agent_settings(project_id)
 
-    def set_active_project(self, project_id: str) -> Dict[str, Any]:
+    def set_active_project(self, project_id: str, sandbox_id: Optional[str] = None) -> Dict[str, Any]:
         """Jadikan project sebagai active project (persistent).
 
-        Validasi terhadap record SQLite (konsisten dengan daftar launcher).
+        TAHAP 2: bila request membawa identitas sandbox, active project
+        disimpan PER SANDBOX (di record sandbox) — TIDAK mengubah active
+        project global milik tab/klien lama.
 
         Raises:
             NotFoundError: bila project tidak ditemukan.
@@ -1286,19 +1346,35 @@ class GatewayService:
         meta = self.project_store.get_project(project_id)
         if meta is None:
             raise NotFoundError(f"Project '{project_id}' tidak ditemukan.")
-        self.project_store.set_active_project(project_id)
+        sid = sandbox_id if sandbox_id is not None else get_current_sandbox_id()
+        if sid:
+            self.sandbox_store.set_active_project_id(sid, project_id)
+        else:
+            self.project_store.set_active_project(project_id)
         self.project_store.touch_opened(project_id)
         meta = self.project_store.get_project(project_id)
         meta["root"] = meta.get("path")
         return meta
 
-    def get_active_project(self) -> Optional[Dict[str, Any]]:
+    def get_active_project(self, sandbox_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Ambil active project (None bila tidak ada).
 
-        Dibaca dari record SQLite (konsisten dengan daftar launcher), bukan
-        dari registry, agar active project tetap valid walau folder registry
-        tidak ada.
+        TAHAP 2: bila request membawa identitas sandbox, HANYA active project
+        sandbox itu yang dipakai. Bila sandbox belum memilih project -> None
+        (TIDAK fallback ke active project global). Active project global hanya
+        dipakai untuk request tanpa identitas sandbox sama sekali.
         """
+        sid = sandbox_id if sandbox_id is not None else get_current_sandbox_id()
+        if sid:
+            project_id = self.sandbox_store.get_active_project_id(sid)
+            if not project_id:
+                return None
+            meta = self.project_store.get_project(project_id)
+            if meta is None:
+                self.sandbox_store.set_active_project_id(sid, None)
+                return None
+            meta["root"] = meta.get("path")
+            return meta
         project_id = self.project_store.get_active_project_id()
         if not project_id:
             return None
@@ -1310,9 +1386,13 @@ class GatewayService:
         meta["root"] = meta.get("path")
         return meta
 
-    def clear_active_project(self) -> Dict[str, Any]:
+    def clear_active_project(self, sandbox_id: Optional[str] = None) -> Dict[str, Any]:
         """Close Project: hapus active project state (project tetap tersimpan)."""
-        self.project_store.clear_active_project()
+        sid = sandbox_id if sandbox_id is not None else get_current_sandbox_id()
+        if sid:
+            self.sandbox_store.set_active_project_id(sid, None)
+        else:
+            self.project_store.clear_active_project()
         return {"active_project": None}
 
     def open_active_project_in_explorer(self) -> Dict[str, Any]:
@@ -1775,6 +1855,7 @@ class GatewayService:
         metadata: Optional[Dict[str, Any]] = None,
         execution_mode: Optional[str] = None,
         images: Optional[List[Dict[str, Any]]] = None,
+        sandbox_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Buat task: validasi + siapkan via TaskPreparation, lalu eksekusi.
 
@@ -1793,6 +1874,9 @@ class GatewayService:
                 (batas sama dengan Consultant: maks 8 gambar, JPEG/PNG/WebP)
                 lalu diteruskan sebagai image parts ke jalur Agent Task
                 (AgentOrchestrator menerima `user_parts`).
+            sandbox_id: pemilik sandbox (cookie browser + tab id) — TAHAP 1
+                fondasi identitas. Field TAMBAHAN saja: TIDAK dipakai untuk
+                memfilter list task/queue/SSE (semua masih global).
 
         Returns:
             TaskRecord sebagai dict.
@@ -1804,6 +1888,13 @@ class GatewayService:
         """
         if not task or not isinstance(task, str) or not task.strip():
             raise ValidationError("Field 'task' wajib diisi dan tidak boleh kosong.")
+
+        # TAHAP 2: bila task dibuat dari sandbox (cookie + tab id), project
+        # diambil dari ACTIVE PROJECT SANDBOX itu — TIDAK pernah fallback ke
+        # active project global. Bila sandbox belum memilih project, project
+        # task = None (sama seperti belum ada project aktif).
+        if sandbox_id and not project_id:
+            project_id = self.sandbox_store.get_active_project_id(sandbox_id) or None
 
         # Validasi project bila diberikan (terhadap record SQLite launcher).
         if project_id:
@@ -1853,6 +1944,7 @@ class GatewayService:
             metadata=dict(metadata or {}),
             session_id=session.session_id,
             execution_mode=execution_mode_norm,
+            sandbox_id=sandbox_id,
         )
         with self._lock:
             self._queue_seq += 1
@@ -2144,7 +2236,11 @@ class GatewayService:
         # Workspace root = active project root (bila ada). Ini mengarahkan
         # tool filesystem/workspace ke folder project aktif sehingga write/edit
         # relatif terhadap project, bukan root AETHER.
-        workspace_root = self._resolve_workspace_root(record.project_id)
+        # TAHAP 2: resolusi memakai sandbox pemilik task (bila ada), sehingga
+        # task sandbox TIDAK fallback ke active project global.
+        workspace_root = self._resolve_workspace_root(
+            record.project_id, sandbox_id=record.sandbox_id
+        )
 
         # Pilihan provider/model eksplisit dari UI (metadata task). Diteruskan
         # ke runtime agar task benar-benar memakai provider/model yang dipilih,
@@ -2322,15 +2418,32 @@ class GatewayService:
         except LLMConfigError as exc:
             raise ValidationError(str(exc)) from exc
 
-    def _resolve_workspace_root(self, project_id: Optional[str]) -> Optional[str]:
+    def _effective_active_project_id(self) -> Optional[str]:
+        """Active project id yang relevan untuk context saat ini.
+
+        Bila request membawa identitas sandbox -> active project SANDBOX itu
+        (bila sudah dipilih). Tanpa identitas sandbox -> active project global
+        (perilaku lama untuk klien tanpa cookie + tab id).
+        """
+        sid = get_current_sandbox_id()
+        if sid:
+            return self.sandbox_store.get_active_project_id(sid) or None
+        return self.project_store.get_active_project_id()
+
+    def _resolve_workspace_root(
+        self, project_id: Optional[str], *, sandbox_id: Optional[str] = None
+    ) -> Optional[str]:
         """Tentukan workspace root untuk eksekusi task.
 
-        Prioritas: project task -> active project -> None (root AETHER default).
-        Mengembalikan path root project (string) atau None bila tidak ada.
-        Path diambil dari record SQLite (konsisten dengan launcher).
+        Prioritas: project task -> active project SANDBOX pemilik task (bila
+        diketahui) -> active project global (request tanpa sandbox) -> None.
+        TAHAP 2: task milik sandbox TIDAK pernah fallback ke active project
+        global, sehingga task tidak pernah berjalan di project yang salah.
         """
         candidate = project_id
-        if not candidate:
+        if not candidate and sandbox_id:
+            candidate = self.sandbox_store.get_active_project_id(sandbox_id)
+        if not candidate and not sandbox_id:
             candidate = self.project_store.get_active_project_id()
         if not candidate:
             return None
@@ -2467,29 +2580,65 @@ class GatewayService:
             raise NotFoundError(f"Approval '{request_id}' tidak ditemukan.")
         return record.to_dict()
 
+    def _assert_task_sandbox_access(self, record: "TaskRecord") -> None:
+        """TAHAP 2: task hanya terlihat oleh sandbox pemiliknya.
+
+        Aturan:
+            * request membawa identitas sandbox -> task harus milik sandbox itu;
+              task milik sandbox lain ATAU task tanpa sandbox_id (legacy)
+              dianggap TIDAK DITEMUKAN.
+            * request TANPA identitas sandbox -> hanya boleh melihat task
+              TANPA sandbox_id (legacy global view, backward compat). Task
+              milik sandbox mana pun tidak tampil.
+        """
+        sid = get_current_sandbox_id()
+        if sid:
+            if record.sandbox_id != sid:
+                raise NotFoundError(f"Task '{record.task_id}' tidak ditemukan.")
+        elif record.sandbox_id is not None:
+            raise NotFoundError(f"Task '{record.task_id}' tidak ditemukan.")
+
     def get_task(self, task_id: str) -> Dict[str, Any]:
         """Ambil task berdasarkan id.
 
+        TAHAP 2: task hanya bisa dibaca oleh sandbox pemiliknya. Task milik
+        sandbox lain / task legacy tanpa sandbox dianggap tidak ditemukan.
+
         Raises:
-            NotFoundError: bila task tidak ditemukan.
+            NotFoundError: bila task tidak ditemukan / bukan milik sandbox.
         """
         with self._lock:
             record = self._tasks.get(task_id)
         if record is None:
             raise NotFoundError(f"Task '{task_id}' tidak ditemukan.")
+        self._assert_task_sandbox_access(record)
         return record.to_dict()
 
     def list_tasks(self, project_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Daftar task yang dibuat (in-memory).
-        
+
+        TAHAP 2: hanya task milik sandbox peminta yang ditampilkan. Task
+        legacy tanpa sandbox_id disembunyikan dari SEMUA sandbox (log-nya
+        tetap ada di disk).
+
         Args:
             project_id: Filter task berdasarkan project (opsional). Bila None,
-                mengembalikan semua task (perilaku lama untuk backward compat).
+                mengembalikan semua task milik context (sandbox/global).
         """
+        sid = get_current_sandbox_id()
         with self._lock:
-            if project_id is not None:
-                return [r.to_dict() for r in self._tasks.values() if r.project_id == project_id]
-            return [r.to_dict() for r in self._tasks.values()]
+            records = list(self._tasks.values())
+        out: List[Dict[str, Any]] = []
+        for r in records:
+            if sid:
+                if r.sandbox_id != sid:
+                    continue
+            elif r.sandbox_id is not None:
+                continue
+            if project_id is not None and r.project_id != project_id:
+                continue
+            out.append(r.to_dict())
+        return out
 
     # ------------------------------------------------------------------ #
     # Task Queue (TAMPILAN/kontrol UI — bukan scheduler eksekusi)
@@ -2503,10 +2652,9 @@ class GatewayService:
     def list_queue(self, project_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Daftar antrian task (aktif saja: pending/running/disabled).
 
-        Filter opsional berdasarkan project_id (bila diberikan) untuk diterapkan pada
-        task yang eligible (pending/running/disabled). Task yang tidak memiliki
-        project_id (legacy) dipertahankan untuk ditampilkan bila filter tidak
-        diset.
+        TAHAP 2: antrian diproyeksikan PER SANDBOX peminta. Task sandbox lain
+        (dan task legacy tanpa sandbox_id) TIDAK ditampilkan. Scheduler tetap
+        global — ini hanya tampilan/daftar, bukan perubahan scheduler.
 
         Args:
             project_id: Filter antrian per project (opsional).
@@ -2514,19 +2662,24 @@ class GatewayService:
         Returns:
             Daftar dict task yang terfilter.
         """
+        sid = get_current_sandbox_id()
         with self._lock:
-            if project_id is not None:
-                records = [
-                    r for r in self._tasks.values()
-                    if r.queue_state in self._QUEUE_ACTIVE and r.project_id == project_id
-                ]
-            else:
-                records = [
-                    r for r in self._tasks.values() if r.queue_state in self._QUEUE_ACTIVE
-                ]
-            # Urutkan menurut queue_order / FIFO.
-            records.sort(key=lambda r: r.queue_order)
-            return [r.to_dict() for r in records]
+            records = list(self._tasks.values())
+        filtered = []
+        for r in records:
+            if r.queue_state not in self._QUEUE_ACTIVE:
+                continue
+            if sid:
+                if r.sandbox_id != sid:
+                    continue
+            elif r.sandbox_id is not None:
+                continue
+            if project_id is not None and r.project_id != project_id:
+                continue
+            filtered.append(r)
+        # Urutkan menurut queue_order / FIFO.
+        filtered.sort(key=lambda r: r.queue_order)
+        return [r.to_dict() for r in filtered]
 
     def set_queue_state(self, task_id: str, queue_state: str) -> Dict[str, Any]:
         """Set queue_state (disable/enable). TIDAK menyentuh eksekusi Agent.
@@ -2675,19 +2828,31 @@ class GatewayService:
         """
         from agent_ai.projects.aether_store import AetherProjectStore, TaskLogReader
 
+        sid = get_current_sandbox_id()
+
         # Isolasi per project: bila project_id diberikan, HANYA baca root project
         # ini. JANGAN menambahkan repo root AETHER / project terdaftar lain
         # (perilaku `_candidate_log_roots`), karena itu membuat task milik
         # project lain ikut muncul di Sidebar -> Tasks (task "stale" dari
         # project sebelumnya). Tanpa project_id (perilaku lama / daftar semua)
         # tetap memakai seluruh candidate root.
+        #
+        # TAHAP 2: bila request membawa identitas sandbox, pencarian TIDAK
+        # mencari ke semua project terdaftar — hanya project milik sandbox
+        # (active project sandbox + project task-task sandbox itu).
         if project_id is not None:
             roots: List[str] = []
-            meta = self.project_store.get_project(project_id)
-            if meta is not None:
-                root = meta.get("path") or meta.get("root")
-                if root:
-                    roots.append(str(root))
+            if sid and project_id not in self._sandbox_project_ids(sid):
+                # Project di luar milik sandbox -> tidak ada yang boleh dibaca.
+                roots = []
+            else:
+                meta = self.project_store.get_project(project_id)
+                if meta is not None:
+                    root = meta.get("path") or meta.get("root")
+                    if root:
+                        roots.append(str(root))
+        elif sid:
+            roots = self._sandbox_log_roots(sid)
         else:
             roots = self._candidate_log_roots(None)
 
@@ -2712,9 +2877,55 @@ class GatewayService:
                 ):
                     by_task[task_id] = info
 
-        tasks = list(by_task.values())
-        tasks.sort(key=lambda t: t.get("last_timestamp") or "", reverse=True)
-        return tasks
+        # TAHAP 2: kepemilikan sandbox ditentukan dari TaskRecord in-memory
+        # (log di disk tidak menyimpan sandbox_id). Task legacy tanpa sandbox
+        # (atau tanpa record) TIDAK ditampilkan di sandbox mana pun; file
+        # log-nya tetap ada di disk (tidak dihapus).
+        with self._lock:
+            records = dict(self._tasks)
+        visible: List[Dict[str, Any]] = []
+        for task_id, info in by_task.items():
+            rec = records.get(task_id)
+            if sid:
+                if rec is None or rec.sandbox_id != sid:
+                    continue
+            else:
+                if rec is not None and rec.sandbox_id is not None:
+                    continue
+            visible.append(info)
+        visible.sort(key=lambda t: t.get("last_timestamp") or "", reverse=True)
+        return visible
+
+    def _sandbox_project_ids(self, sandbox_id: str) -> List[str]:
+        """Project milik satu sandbox (TAHAP 2): active project sandbox +
+        project dari task-task milik sandbox tersebut."""
+        project_ids: List[str] = []
+        active_pid = self.sandbox_store.get_active_project_id(sandbox_id)
+        if active_pid:
+            project_ids.append(active_pid)
+        with self._lock:
+            for rec in self._tasks.values():
+                if rec.sandbox_id == sandbox_id and rec.project_id:
+                    if rec.project_id not in project_ids:
+                        project_ids.append(rec.project_id)
+        return project_ids
+
+    def _sandbox_log_roots(self, sandbox_id: str) -> List[str]:
+        """Root log yang boleh dibaca untuk satu sandbox (TAHAP 2).
+
+        Hanya project milik sandbox itu: active project sandbox + project
+        dari task-task milik sandbox tersebut. TIDAK menyertakan repo root
+        AETHER maupun seluruh project terdaftar.
+        """
+        roots: List[str] = []
+        for pid in self._sandbox_project_ids(sandbox_id):
+            meta = self.project_store.get_project(pid)
+            if meta is None:
+                continue
+            root = meta.get("path") or meta.get("root")
+            if root and str(root) not in roots:
+                roots.append(str(root))
+        return roots
 
     # ------------------------------------------------------------------ #
     # Statistics API (TASK 3) — agregasi project-local read-only.
@@ -3075,7 +3286,7 @@ class GatewayService:
             meta = self.project_store.get_project(project_id)
             if meta is not None:
                 return meta.get("path") or meta.get("root")
-        active_id = self.project_store.get_active_project_id()
+        active_id = self._effective_active_project_id()
         if active_id:
             meta = self.project_store.get_project(active_id)
             if meta is not None:
@@ -3156,7 +3367,13 @@ class GatewayService:
                 if project_root:
                     candidates = [str(project_root)]
         else:
-            candidates = self._candidate_log_roots(None)
+            sid = get_current_sandbox_id()
+            if sid:
+                # TAHAP 2: request bersandbox TIDAK mencari ke semua project
+                # terdaftar — hanya root project milik sandbox itu.
+                candidates = self._sandbox_log_roots(sid)
+            else:
+                candidates = self._candidate_log_roots(None)
         for candidate in candidates:
             if not candidate:
                 continue
@@ -3172,15 +3389,21 @@ class GatewayService:
         return None
 
     def _validate_task_project_ownership(self, task_id: str, project_id: Optional[str]) -> None:
-        """Validate that task_id belongs to project_id.
+        """Validate that task_id belongs to project_id + sandbox peminta.
 
-        Used by History/Activity/Report APIs to enforce cross-project isolation.
-        If project_id is None, skip validation (backward compat for global views).
+        TAHAP 2: bila request membawa identitas sandbox, task harus milik
+        sandbox itu; selain itu dianggap TIDAK DITEMUKAN (activity/report/
+        history). Task legacy tanpa sandbox_id juga tidak boleh dibuka dari
+        sandbox mana pun. Request tanpa identitas sandbox -> perilaku lama.
         """
-        if project_id is None:
-            return
+        sid = get_current_sandbox_id()
         with self._lock:
             record = self._tasks.get(task_id)
+        if sid:
+            if record is None or record.sandbox_id != sid:
+                raise NotFoundError(f"Task '{task_id}' tidak ditemukan.")
+        if project_id is None:
+            return
         if record is None:
             # Check persistent log if not in memory
             reader = self._reader_for_task(task_id, project_id)
@@ -3812,6 +4035,22 @@ class GatewayService:
         except Exception as exc:
             raise self._extension_error_to_gateway(exc) from exc
         return result
+
+    def task_sandbox_owner(self, task_id: Optional[str]) -> Optional[str]:
+        """Pemilik sandbox sebuah task_id (TAHAP 2 — untuk filter SSE).
+
+        Returns:
+            sandbox_id pemilik task, atau None bila task tidak dikenal /
+            task legacy tanpa pemilik sandbox. Event dengan pemilik None TIDAK
+            pernah disiarkan ke sandbox mana pun.
+        """
+        if not task_id:
+            return None
+        with self._lock:
+            record = self._tasks.get(task_id)
+        if record is None:
+            return None
+        return record.sandbox_id or None
 
     def emit_event(
         self,

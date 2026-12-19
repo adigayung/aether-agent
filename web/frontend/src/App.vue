@@ -46,6 +46,8 @@ import ConsultantChat from "./components/ConsultantChat.vue";
 import ExtensionManager from "./components/ExtensionManager.vue";
 import StaticsView from "./components/StaticsView.vue";
 import { getHealth } from "./api.js";
+// Identitas sandbox (TAHAP 1 — fondasi): heartbeat berkala per tab.
+import { startSandboxHeartbeat } from "./sandbox.js";
 // Aset gambar dari <repo-root>/assets/icons/** (Vite membundel import ini,
 // sama seperti pola audioRegistry.js). TIDAK ada publicDir/alias baru.
 import aetherLogoIcon from "../../../assets/icons/icon.jpg";
@@ -304,7 +306,14 @@ watch(taskLifecycle.stopConfirmOpen, (open) => {
 // ---------------------------------------------------------------------------
 // Lifecycle komponen.
 // ---------------------------------------------------------------------------
+// Pemegang stop() heartbeat sandbox (TAHAP 1) agar bisa dibersihkan saat
+// komponen unmount. Tidak ada efek ke state/tampilan lain.
+let stopSandboxHeartbeat = () => {};
 onMounted(async () => {
+  // Identitas sandbox (TAHAP 1): tab ID sudah dibuat sekali per tab di
+  // sessionStorage (dipakai api.js pada setiap request). Heartbeat berkala
+  // (~30 detik) menjaga cookie + catatan sandbox tetap hidup (sliding 2 jam).
+  stopSandboxHeartbeat = startSandboxHeartbeat();
   try {
     health.value = await getHealth();
   } catch {
@@ -337,6 +346,12 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  // Identitas sandbox (TAHAP 1): hentikan heartbeat tab ini.
+  try {
+    stopSandboxHeartbeat();
+  } catch {
+    // ignore
+  }
   // Bersihkan interval durasi Task Card agar tidak ada timer nyangkut.
   timing.stopDurationTimer();
   stream.closeStream();

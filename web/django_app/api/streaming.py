@@ -78,22 +78,40 @@ class EventSubscription:
         *,
         session_id: Optional[str] = None,
         task_id: Optional[str] = None,
+        sandbox_id: Optional[str] = None,
+        sandbox_owner: Optional[Any] = None,
         maxsize: int = DEFAULT_QUEUE_MAXSIZE,
     ) -> None:
         self.store = store
         self.session_id = session_id
         self.task_id = task_id
+        # TAHAP 2: filter kepemilikan sandbox. `sandbox_owner` = callable
+        # `(task_id) -> sandbox_id pemilik task` (dari GatewayService).
+        # Event tanpa pemilik sandbox yang jelas TIDAK dikirim ke sandbox
+        # mana pun. None = request tanpa identitas sandbox (perilaku lama).
+        self.sandbox_id = sandbox_id
+        self.sandbox_owner = sandbox_owner
         self._queue: "queue.Queue[ExecutionEvent]" = queue.Queue(maxsize=maxsize)
         self._closed = False
         self._lock = threading.Lock()
         self._callback = self._on_event
 
     def _matches(self, event: ExecutionEvent) -> bool:
-        """Cek apakah event lolos filter session/task."""
+        """Cek apakah event lolos filter session/task/sandbox."""
         if self.session_id is not None and event.session_id != self.session_id:
             return False
         if self.task_id is not None and event.task_id != self.task_id:
             return False
+        if self.sandbox_id is not None:
+            # Kepemilikan ditentukan dari task_id event (bukan dari pengirim).
+            owner = None
+            if self.sandbox_owner is not None:
+                try:
+                    owner = self.sandbox_owner(event.task_id)
+                except Exception:  # noqa: BLE001 - resolver gagal = tidak jelas
+                    owner = None
+            if not owner or owner != self.sandbox_id:
+                return False
         return True
 
     def _on_event(self, event: ExecutionEvent) -> None:

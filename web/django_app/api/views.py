@@ -63,6 +63,11 @@ def _handle(handler: Callable[..., JsonResponse]) -> Callable:
 
     def wrapper(request: HttpRequest, **kwargs: Any) -> JsonResponse:
         service = get_service()
+        # TAHAP 2: sandbox pemilik request tersedia untuk service (active
+        # project per sandbox, filter list/queue/history, kepemilikan task).
+        from api.services import reset_current_sandbox_id, set_current_sandbox_id
+
+        token = set_current_sandbox_id(getattr(request, "aether_sandbox_id", None))
         try:
             return handler(request, service, **kwargs)
         except GatewayError as exc:
@@ -76,6 +81,8 @@ def _handle(handler: Callable[..., JsonResponse]) -> Callable:
             if "not found" in msg.lower() or "unknown" in msg.lower():
                 return _json_response({"error": {"code": "not_found", "message": msg}}, status=404)
             raise
+        finally:
+            reset_current_sandbox_id(token)
 
     wrapper.__name__ = handler.__name__
     return wrapper
@@ -533,14 +540,22 @@ def file_content(request: HttpRequest, service: GatewayService) -> JsonResponse:
 def active_project(request: HttpRequest, service: GatewayService) -> JsonResponse:
     """Active project state (single-user local app; bukan login/session user).
 
+    TAHAP 2: request yang membawa identitas sandbox (cookie + tab id) membaca
+    dan mengubah active project SANDBOX itu sendiri. Tab lain tidak saling
+    mengubah. Request tanpa identitas sandbox tetap memakai active project
+    global (perilaku lama).
+
     GET    -> active project saat ini (null bila tidak ada).
     POST   -> set active project (body: {project_id}).
     DELETE -> Close Project (clear active project; project tetap tersimpan).
     """
+    sandbox_id = getattr(request, "aether_sandbox_id", None)
     if request.method == "GET":
-        return _json_response({"active_project": service.get_active_project()})
+        return _json_response(
+            {"active_project": service.get_active_project(sandbox_id=sandbox_id)}
+        )
     if request.method == "DELETE":
-        return _json_response(service.clear_active_project())
+        return _json_response(service.clear_active_project(sandbox_id=sandbox_id))
 
     body = _parse_json_body(request)
     project_id = body.get("project_id")
@@ -548,7 +563,13 @@ def active_project(request: HttpRequest, service: GatewayService) -> JsonRespons
         from api.services import ValidationError
 
         raise ValidationError("Field 'project_id' wajib diisi.")
-    return _json_response({"active_project": service.set_active_project(project_id)})
+    return _json_response(
+        {
+            "active_project": service.set_active_project(
+                project_id, sandbox_id=sandbox_id
+            )
+        }
+    )
 
 
 @csrf_exempt
@@ -584,6 +605,9 @@ def tasks(request: HttpRequest, service: GatewayService) -> JsonResponse:
         metadata=metadata,
         execution_mode=execution_mode,
         images=images,
+        # Pemilik sandbox (cookie browser + tab id) dari SandboxMiddleware.
+        # Field TAMBAHAN saja — tidak memfilter apa pun (TAHAP 1 fondasi).
+        sandbox_id=getattr(request, "aether_sandbox_id", None),
     )
     return _json_response(record, status=201)
 
@@ -1246,6 +1270,28 @@ def consultant_session_detail(
     return _json_response({"deleted": True, "session_id": session_id})
 
 
+@require_http_methods(["POST", "GET"])
+def sandbox_heartbeat(request: HttpRequest) -> JsonResponse:
+    """POST/GET /api/sandbox/heartbeat -> perpanjang umur sandbox (TAHAP 1).
+
+    SandboxMiddleware SUDAH memperbarui catatan sandbox (cookie + tab id) dan
+    mengirim ulang cookie dengan sliding expiration 2 jam untuk SETIAP request
+    /api/*. Endpoint ini hanya titik eksplisit bagi frontend untuk heartbeat
+    berkala (~30 detik) dan mengembalikan identitas sandbox aktif.
+
+    TIDAK ada efek samping lain: tidak menyentuh task/queue/SSE/project.
+    """
+    sandbox = getattr(request, "aether_sandbox", None)
+    return _json_response(
+        {
+            "sandbox": sandbox,
+            "sandbox_id": getattr(request, "aether_sandbox_id", None),
+            "browser_id": getattr(request, "aether_browser_id", None),
+            "tab_id": getattr(request, "aether_tab_id", None),
+        }
+    )
+
+
 @require_http_methods(["GET"])
 def events(request: HttpRequest) -> StreamingHttpResponse:
     """GET /api/events -> SSE stream event AETHER (server -> client).
@@ -1253,6 +1299,14 @@ def events(request: HttpRequest) -> StreamingHttpResponse:
     Query params (opsional):
         session_id: filter event berdasarkan session.
         task_id: filter event berdasarkan task.
+        tab_id: identitas tab (dari query, karena EventSource tidak bisa
+            mengirim header custom; cookie browser dikirim otomatis).
+
+    TAHAP 2: bila request membawa identitas sandbox (cookie + tab_id), stream
+    HANYA mengirim event milik sandbox itu (termasuk stream queue/global).
+    Kepemilikan event ditentukan dari task_id event via TaskRecord; event yang
+    task-nya tidak punya sandbox TIDAK disiarkan ke sandbox mana pun. Request
+    tanpa identitas sandbox tetap mendapat stream global (perilaku lama).
 
     Django HANYA transport: event berasal dari SessionStore AETHER. Tidak ada
     event model kedua / broker / database.
@@ -1260,11 +1314,14 @@ def events(request: HttpRequest) -> StreamingHttpResponse:
     service = get_service()
     session_id = request.GET.get("session_id") or None
     task_id = request.GET.get("task_id") or None
+    sandbox_id = getattr(request, "aether_sandbox_id", None)
 
     subscription = EventSubscription(
         service.sessions,
         session_id=session_id,
         task_id=task_id,
+        sandbox_id=sandbox_id,
+        sandbox_owner=service.task_sandbox_owner if sandbox_id else None,
     )
     subscription.start()
 

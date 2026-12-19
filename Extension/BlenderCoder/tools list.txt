@@ -1,57 +1,77 @@
+ROADMAP BLENDERCODER - UPDATE
+✅ = sudah ada, ❌ = belum
+
+0. Umum
+✅ blender.coder.status - cek Blender ketemu atau tidak, versi berapa
+
 1. Inti / baca file
-blender.coder.inspect - baca FBX/OBJ/GLB/BLEND, lapor mesh, bone, animasi, material, ukuran, jumlah triangle
-blender.coder.thumbnail - render gambar depan, samping, belakang jadi PNG
-blender.coder.validate - cek model rusak atau tidak: mesh bolong, normal kebalik, scale aneh, origin melayang
+✅ blender.coder.inspect - baca FBX/OBJ/GLB/BLEND, lapor mesh, bone, animasi, material, ukuran, jumlah triangle
+✅ blender.coder.thumbnail - render gambar depan, samping, belakang jadi PNG
+✅ blender.coder.validate - cek model rusak: mesh bolong, normal kebalik, scale aneh, origin melayang
 
 2. Import / export / convert
-blender.coder.import - import FBX/OBJ/GLB/PLY/STL ke Blender
-blender.coder.export_fbx_unity - export FBX khusus Unity, scale/rotasi/axis sudah dibenerin
-blender.coder.export_glb - export GLB
-blender.coder.convert - convert format, misal GLB jadi FBX, OBJ jadi FBX
-blender.coder.batch_convert - convert 1 folder sekaligus
+❌ blender.coder.import - import FBX/OBJ/GLB/PLY/STL, simpan jadi .blend
+✅ blender.coder.export_fbx_unity - export FBX khusus 【entity-Unity¦canonical_name=Unity】, scale/rotasi/axis sudah dibenerin
+✅ blender.coder.export_glb - export GLB
+✅ blender.coder.convert - convert format, misal GLB jadi FBX, OBJ jadi FBX
+✅ blender.coder.batch_convert - convert 1 folder sekaligus
 
 3. Benerin transform / ukuran
-blender.coder.fix_transform - apply scale/rotation, benerin model kebalik, raksasa, atau kekecilan
-blender.coder.fix_origin - origin dipindah ke kaki / tengah / bawah, biar di Unity tidak melayang
-blender.coder.normalize_size - paksa tinggi model jadi sekian meter, misal manusia jadi 1.75m
-blender.coder.center_ground - model ditaruh pas di tanah, kaki napak di Y=0
+✅ blender.coder.fix_transform - apply scale/rotation, benerin model kebalik, raksasa, kekecilan
+✅ blender.coder.fix_origin - origin dipindah ke kaki / tengah / bawah
+✅ blender.coder.normalize_size - paksa tinggi model jadi sekian meter
+✅ blender.coder.center_ground - kaki napak di tanah, Y=0
 
 4. Mesh cleanup / ngurangin poligon
-blender.coder.decimate - ini yang kamu tanya, kurangi poligon jadi low-poly, bisa atur target triangle atau persen
-blender.coder.lod_create - bikin LOD0, LOD1, LOD2 sekaligus, misal 20k, 10k, 5k triangle
-blender.coder.remesh - bikin ulang mesh biar rapi
-blender.coder.cleanup_mesh - hapus vertex dobel, muka dobel, vertex melayang, rapihin normal
-blender.coder.triangulate - ubah semua jadi triangle buat Unity
-blender.coder.smooth_shade - atur smooth / flat shading, biar tidak kelihatan kotak-kotak atau sebaliknya
-blender.coder.separate_merge - pisah mesh jadi beberapa object, atau gabung jadi satu
+✅ blender.coder.decimate - kurangi poligon, atur target triangle atau persen
+✅ blender.coder.lod_create - bikin LOD0, LOD1, LOD2 sekaligus
+✅ blender.coder.remesh - bikin ulang mesh biar rapi
+✅ blender.coder.cleanup_mesh - hapus vertex dobel, muka dobel, vertex melayang, rapihin normal
+✅ blender.coder.triangulate - ubah semua jadi triangle buat 【entity-Unity¦canonical_name=Unity】
+✅ blender.coder.smooth_shade - atur smooth / flat shading
+✅ blender.coder.separate_merge - pisah mesh jadi beberapa object, atau gabung jadi satu
 
 5. UV / material / tekstur
-blender.coder.uv_unwrap - UV unwrap otomatis, smart UV project
-blender.coder.material_rename - rapihin nama material, misal Material.001 jadi Shirt
-blender.coder.texture_pack - kumpulin tekstur yang nyebar jadi 1 folder, biar tidak hilang pas masuk Unity
-blender.coder.texture_resize - tekstur 4K dikecilin jadi 1K / 512 biar ringan di HP
-blender.coder.vertex_color - kasih warna vertex, buat low-poly tanpa tekstur
+✅ blender.coder.uv_unwrap - UV unwrap otomatis, smart UV project
+✅ blender.coder.material_rename - rapihin nama material
+✅ blender.coder.texture_pack - kumpulin tekstur jadi 1 folder
+✅ blender.coder.texture_resize - tekstur 4K dikecilin jadi 1K / 512
+✅ blender.coder.vertex_color - warna vertex, low-poly tanpa tekstur
 
 6. Bikin mesh dari nol / procedural
-blender.coder.create_primitive - balok, silinder, bola, kerucut, papan, tiang
-blender.coder.create_building - rumah, warung, lapak, rak, tangga dari balok-balok
-blender.coder.modifier_set - bevel, mirror, array, boolean, solidify, subdivision
-blender.coder.boolean_cut - potong lubang pintu / jendela di tembok
+❌ blender.coder.create_primitive - balok, silinder, bola, kerucut, papan, tiang
+❌ blender.coder.create_building - rumah, warung, lapak, rak, tangga dari balok-balok
+❌ blender.coder.modifier_set - bevel, mirror, array, boolean, solidify, subdivision
+❌ blender.coder.boolean_cut - potong lubang pintu / jendela di tembok
 
 7. Rigging / tulang
-blender.coder.rig_inspect - cek tulang sudah ada atau belum, daftar bone, ini manusia atau bukan
-blender.coder.rigify_auto - kasih tulang Rigify ke manusia yang belum ada tulangnya, fit ke badan
-blender.coder.bind_weights - tempel mesh ke tulang pakai automatic weights
-blender.coder.weight_cleanup - rapihin weight, maksimal 4 bone per vertex buat Unity, normalize
-blender.coder.rig_rename_unity - ganti nama bone jadi nama yang dikenali Unity Humanoid
+✅ blender.coder.armature_inspect - cek tulang, daftar bone, manusia atau bukan
+✅ blender.coder.rig_auto_humanoid - kasih tulang ke manusia yang belum ada tulangnya
+❌ blender.coder.bind_weights - tempel mesh ke tulang, automatic weights
+✅ blender.coder.weight_limit - maksimal 4 bone per vertex buat Unity
+✅ blender.coder.weight_normalize - normalize weight
+✅ blender.coder.vertex_group_cleanup - bersihin vertex group sisa
+✅ blender.coder.bone_rename - ganti nama bone jadi nama Unity Humanoid
 
 8. Animasi
-blender.coder.anim_inspect - daftar animasi, durasi, FPS, loop atau tidak
-blender.coder.anim_bake - bake animasi jadi keyframe bersih buat export
-blender.coder.anim_trim_loop - potong animasi, bikin loop-nya nyambung
-blender.coder.anim_retarget - pindahin animasi dari satu rig ke rig lain, ini susah, tahap akhir
-blender.coder.pose_set - atur pose T-Pose / A-Pose sebelum export
+✅ blender.coder.animation_inspect - daftar animasi, durasi, FPS, loop atau tidak
+❌ blender.coder.anim_bake - bake animasi jadi keyframe bersih buat export
+✅ blender.coder.animation_trim - potong animasi
+✅ blender.coder.animation_shift - geser animasi
+✅ blender.coder.animation_scale_time - percepat / perlambat animasi
+✅ blender.coder.animation_rename - ganti nama animasi
+❌ blender.coder.anim_retarget - pindahin animasi dari satu rig ke rig lain
+❌ blender.coder.pose_set - atur pose T-Pose / A-Pose sebelum export
 
 9. Render / preview
-blender.coder.render_preview - render bagus pakai lighting, buat cover / thumbnail game
-blender.coder.turntable - render muter 360 derajat jadi gambar / video pendek
+❌ blender.coder.render_preview - render bagus pakai lighting, buat cover / thumbnail
+❌ blender.coder.turntable - render muter 360 derajat
+
+RINGKASAN
+Sudah: 35 tool
+Belum: 11 tool
+- import
+- create_primitive, create_building, modifier_set, boolean_cut
+- bind_weights
+- anim_bake, anim_retarget, pose_set
+- render_preview, turntable

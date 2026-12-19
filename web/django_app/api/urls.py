@@ -161,5 +161,7 @@ urlpatterns = [
     path("extensions/<str:extension_id>/enable", views.extensions_enable, name="extensions_enable"),
     path("extensions/<str:extension_id>/disable", views.extensions_disable, name="extensions_disable"),
     path("extensions/<str:extension_id>/update", views.extensions_update, name="extensions_update"),
+    # Sandbox identity heartbeat (TAHAP 1 — fondasi cookie browser + tab id).
+    path("sandbox/heartbeat", views.sandbox_heartbeat, name="sandbox_heartbeat"),
     path("events", views.events, name="events"),
 ]
