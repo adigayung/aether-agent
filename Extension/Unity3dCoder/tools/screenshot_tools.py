@@ -1,0 +1,895 @@
+"""Unity3dCoder tool layer - tool screenshot (ADDITIVE).
+
+Modul BARU berisi SATU tool read-only render yang belum ada, tanpa mengubah /
+me-rename tool lama:
+
+* ``unity3d.coder.screenshot`` — render kamera scene ``.unity`` ke PNG lewat
+  Unity Editor batchmode (edit mode, TANPA play mode): script sementara
+  ``Assets/Editor/AetherTools_Screenshot.cs`` -> ``EditorSceneManager.OpenScene``
+  -> cari kamera -> render ke ``RenderTexture`` -> ``ReadPixels`` -> ``EncodeToPNG``
+  -> tulis file PNG.
+
+Jaminan:
+
+* SCENE TIDAK PERNAH DISIMPAN — tidak ada ``MarkSceneDirty`` / ``SaveScene`` /
+  ``SaveAssets``; scene dibuka, dirender, lalu dibiarkan tertutup tanpa write.
+  Ukuran file ``.unity`` dibaca SEBELUM dan diverifikasi SAMA PERSIS SETELAH
+  Unity selesai (tidak ada "sukses palsu").
+* KAMERA ASLI TIDAK PERNAH DIUBAH — bila ``position`` / ``rotation`` dikirim,
+  render memakai GameObject kamera SEMENTARA (``new GameObject`` + ``AddComponent<Camera>``
+  yang menyalin near/far/clearFlags/dst. dari kamera acuan) yang dihancurkan
+  lagi (``Object.DestroyImmediate``) sebelum script selesai; kamera di scene
+  tidak disentuh sama sekali.
+* Object sementara (kamera + RenderTexture + Texture2D) dibersihkan dengan
+  ``finally`` supaya tidak ada yang bocor.
+* ``width`` / ``height`` absurd (bukan bilangan bulat, < 1, > 8192) DITOLAK di
+  Python SEBELUM Unity dijalankan.
+* Scene tidak ditemukan -> error jelas SEBELUM Unity jalan.
+* Kamera tidak ditemukan -> error jelas yang MENYEBUT kamera yang ada di
+  scene (dibaca read-only dari ``scene_parse``), tanpa menjalankan Unity.
+* ``-nographics`` DIMATIKAN untuk tool ini (satu-satunya tool yang butuh GPU
+  render nyata); flag itu tetap dipakai oleh semua tool lama (default
+  ``_UnityCliWriteTool.nographics = True`` tidak berubah).
+
+Helper bersama dipakai ulang (tidak diduplikasi) dari ``scene_tools.py``
+(NAMESPACE, set_injected_root, _verbatim, _cs_float, _parse_vector,
+_UnityCliAssetTool) dan ``set_tools.py`` (_unity_lock_message, _set_number,
+_set_int, _unq) — pola import sama seperti ``components_tools.py``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from agent_ai.permission.models import ActionClass, PolicyMode
+from agent_ai.tools.base import BaseTool, ToolValidationError  # noqa: F401
+
+__all__ = [
+    "ScreenshotTool",
+    "build_screenshot_tool",
+]
+
+
+def _load_sibling(name: str):
+    """Muat modul saudara di direktori ``tools/`` (fallback: loader via file path)."""
+    import importlib
+    import importlib.util as _ilu
+    import sys as _sys
+
+    mod = _sys.modules.get(name)
+    if mod is not None:
+        return mod
+    try:  # jalur normal: direktori tools/ ada di sys.path
+        return importlib.import_module(name)
+    except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+        _spec = _ilu.spec_from_file_location(
+            name, str(Path(__file__).resolve().parent / (name + ".py"))
+        )
+        if _spec is None or _spec.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load %s.py" % name)
+        mod = _ilu.module_from_spec(_spec)
+        _sys.modules[name] = mod
+        _spec.loader.exec_module(mod)
+        return mod
+
+
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from scene_tools import (  # noqa: E402,F401
+        NAMESPACE,
+        set_injected_root,
+        _verbatim,
+        _cs_float,
+        _parse_vector,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    _st = _load_sibling("scene_tools")
+    NAMESPACE = _st.NAMESPACE
+    set_injected_root = _st.set_injected_root
+    _verbatim = _st._verbatim
+    _cs_float = _st._cs_float
+    _parse_vector = _st._parse_vector
+
+try:  # helper asset dipakai ulang dari prefab_tools.py (tidak diduplikasi)
+    from prefab_tools import _UnityCliAssetTool  # noqa: E402,F401
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    _UnityCliAssetTool = getattr(_load_sibling("prefab_tools"), "_UnityCliAssetTool")
+
+try:  # helper bersama Set-tools dipakai ulang dari set_tools.py
+    from set_tools import (  # noqa: E402,F401
+        _unity_lock_message,
+        _set_number,
+        _set_int,
+        _unq,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    _set_mod = _load_sibling("set_tools")
+    _unity_lock_message = _set_mod._unity_lock_message
+    _set_number = _set_mod._set_number
+    _set_int = _set_mod._set_int
+    _unq = _set_mod._unq
+
+
+#: Batas ukuran render yang diterima (ditolak SEBELUM Unity dijalankan).
+SCREENSHOT_MIN_SIZE = 1
+SCREENSHOT_MAX_SIZE = 8192
+
+_SCREENSHOT_SCRIPT_NAME = "AetherTools_Screenshot.cs"
+_SCREENSHOT_METHOD = "AetherTools_Screenshot.TakeShot"
+_SCREENSHOT_TIMEOUT = 240
+
+_SCREENSHOT_SCRIPT_TEMPLATE = r'''// Temporary script generated by AETHER unity3d.coder.screenshot (deleted again).
+// Edit-mode render ONLY: no play mode, no scene save, no scene mutation.
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+public static class AetherTools_Screenshot
+{
+    private const string ResultPath = @"__RESULT__";
+    private const string ScenePath = @"__SCENE__";
+    private const string OutputPath = @"__OUTPUT__";
+    private const string CameraName = @"__CAMERA__";
+    private const bool UseNamedCamera = __USE_NAMED_CAMERA__;
+    private const bool UseTemporaryCamera = __USE_TEMPORARY_CAMERA__;
+    private const int ShotWidth = __WIDTH__;
+    private const int ShotHeight = __HEIGHT__;
+    private const bool HasFov = __HAS_FOV__;
+    private const float FovValue = __FOV__;
+    private const bool HasPosition = __HAS_POSITION__;
+    private const float PosX = __POS_X__;
+    private const float PosY = __POS_Y__;
+    private const float PosZ = __POS_Z__;
+    private const bool HasRotation = __HAS_ROTATION__;
+    private const float RotX = __ROT_X__;
+    private const float RotY = __ROT_Y__;
+    private const float RotZ = __ROT_Z__;
+
+    private static readonly string Quote = ((char)34).ToString();
+
+    private static void WriteResult(string json)
+    {
+        File.WriteAllText(ResultPath, json, new UTF8Encoding(false));
+    }
+
+    private static string Esc(string value)
+    {
+        if (value == null) { return ""; }
+        return Uri.EscapeDataString(value);
+    }
+
+    private static string Field(string key, string value)
+    {
+        return Quote + key + Quote + ": " + Quote + value + Quote;
+    }
+
+    private static string BoolField(string key, bool value)
+    {
+        return Quote + key + Quote + ": " + (value ? "true" : "false");
+    }
+
+    private static string IntField(string key, int value)
+    {
+        return Quote + key + Quote + ": " + value.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static string NumberField(string key, float value)
+    {
+        return Quote + key + Quote + ": " + value.ToString("R", CultureInfo.InvariantCulture);
+    }
+
+    private static string Vec3Field(string key, Vector3 value)
+    {
+        return Quote + key + Quote + ": {" + NumberField("x", value.x) + ", "
+            + NumberField("y", value.y) + ", " + NumberField("z", value.z) + "}";
+    }
+
+    private static string Payload(params string[] parts)
+    {
+        return "{" + string.Join(", ", parts) + "}";
+    }
+
+    private static void Fail(string status, string reason)
+    {
+        WriteResult(Payload(
+            Field("status", status),
+            Field("reason", Esc(reason)),
+            Field("scene", Esc(ScenePath))));
+    }
+
+    private static List<string> SceneCameraNames()
+    {
+        List<string> names = new List<string>();
+        Camera[] cameras = UnityEngine.Object.FindObjectsOfType<Camera>(true);
+        foreach (Camera camera in cameras)
+        {
+            if (camera == null) { continue; }
+            names.Add(camera.gameObject.name);
+        }
+        names.Sort(StringComparer.Ordinal);
+        return names;
+    }
+
+    private static string CameraList()
+    {
+        List<string> names = SceneCameraNames();
+        if (names.Count == 0) { return "(tidak ada kamera)"; }
+        return string.Join(", ", names.ToArray());
+    }
+
+    private static void CopyCameraSettings(Camera source, Camera target)
+    {
+        if (source == null || target == null) { return; }
+        target.fieldOfView = source.fieldOfView;
+        target.nearClipPlane = source.nearClipPlane;
+        target.farClipPlane = source.farClipPlane;
+        target.clearFlags = source.clearFlags;
+        target.backgroundColor = source.backgroundColor;
+        target.depth = source.depth;
+        target.renderingPath = source.renderingPath;
+        target.allowHDR = source.allowHDR;
+        target.allowMSAA = source.allowMSAA;
+        target.stereoTargetEye = source.stereoTargetEye;
+        target.useOcclusionCulling = source.useOcclusionCulling;
+    }
+
+    public static void TakeShot()
+    {
+        GameObject temporaryCameraObject = null;
+        RenderTexture renderTexture = null;
+        Texture2D readTexture = null;
+        RenderTexture previousActive = null;
+        try
+        {
+            UnityEngine.SceneManagement.Scene scene = EditorSceneManager.OpenScene(
+                ScenePath, OpenSceneMode.Single);
+            if (!scene.IsValid() || !scene.isLoaded)
+            {
+                Fail("SCENE_NOT_FOUND", "OpenScene tidak menghasilkan scene valid untuk path ini.");
+                return;
+            }
+
+            Camera baseCamera = null;
+            if (UseNamedCamera)
+            {
+                GameObject named = GameObject.Find(CameraName);
+                if (named != null) { baseCamera = named.GetComponent<Camera>(); }
+                if (baseCamera == null)
+                {
+                    GameObject[] roots = scene.GetRootGameObjects();
+                    foreach (GameObject root in roots)
+                    {
+                        if (root == null) { continue; }
+                        foreach (Transform transform in root.GetComponentsInChildren<Transform>(true))
+                        {
+                            if (transform == null) { continue; }
+                            if (transform.gameObject.name != CameraName) { continue; }
+                            Camera candidate = transform.gameObject.GetComponent<Camera>();
+                            if (candidate != null) { baseCamera = candidate; break; }
+                        }
+                        if (baseCamera != null) { break; }
+                    }
+                }
+                if (baseCamera == null)
+                {
+                    WriteResult(Payload(
+                        Field("status", "CAMERA_NOT_FOUND"),
+                        Field("camera", Esc(CameraName)),
+                        Field("cameras", Esc(CameraList())),
+                        IntField("camera_count", SceneCameraNames().Count),
+                        Field("scene", Esc(ScenePath))));
+                    return;
+                }
+            }
+            else
+            {
+                Camera[] all = UnityEngine.Object.FindObjectsOfType<Camera>(true);
+                // Utamakan kamera bertag MainCamera, lalu fallback ke depth terbesar.
+                foreach (Camera candidate in all)
+                {
+                    if (candidate == null) { continue; }
+                    if (!candidate.CompareTag("MainCamera")) { continue; }
+                    if (baseCamera == null || candidate.depth > baseCamera.depth)
+                    {
+                        baseCamera = candidate;
+                    }
+                }
+                if (baseCamera == null)
+                {
+                    foreach (Camera candidate in all)
+                    {
+                        if (candidate == null) { continue; }
+                        if (baseCamera == null || candidate.depth > baseCamera.depth)
+                        {
+                            baseCamera = candidate;
+                        }
+                    }
+                }
+                if (baseCamera == null)
+                {
+                    WriteResult(Payload(
+                        Field("status", "CAMERA_NOT_FOUND"),
+                        Field("camera", ""),
+                        Field("cameras", Esc(CameraList())),
+                        IntField("camera_count", 0),
+                        Field("scene", Esc(ScenePath))));
+                    return;
+                }
+            }
+
+            Camera renderCamera;
+            if (UseTemporaryCamera)
+            {
+                // Kamera SEMENTARA: kamera asli di scene tidak disentuh sama sekali.
+                temporaryCameraObject = new GameObject("AetherScreenshotCamera");
+                renderCamera = temporaryCameraObject.AddComponent<Camera>();
+                CopyCameraSettings(baseCamera, renderCamera);
+                if (HasPosition)
+                {
+                    temporaryCameraObject.transform.position = new Vector3(PosX, PosY, PosZ);
+                }
+                if (HasRotation)
+                {
+                    temporaryCameraObject.transform.eulerAngles = new Vector3(RotX, RotY, RotZ);
+                }
+                if (HasFov) { renderCamera.fieldOfView = FovValue; }
+            }
+            else
+            {
+                renderCamera = baseCamera;
+            }
+
+            renderTexture = new RenderTexture(ShotWidth, ShotHeight, 24, RenderTextureFormat.ARGB32);
+            renderTexture.antiAliasing = 4;
+            if (!renderTexture.Create())
+            {
+                Fail("RENDER_FAILED", "RenderTexture.Create() gagal (ukuran " + ShotWidth + "x" + ShotHeight + ").");
+                return;
+            }
+
+            RenderTexture previousTarget = renderCamera.targetTexture;
+            bool previousEnabled = renderCamera.enabled;
+            renderCamera.targetTexture = renderTexture;
+            renderCamera.enabled = true;
+            renderCamera.Render();
+            renderCamera.targetTexture = previousTarget;
+            renderCamera.enabled = previousEnabled;
+
+            previousActive = RenderTexture.active;
+            RenderTexture.active = renderTexture;
+            readTexture = new Texture2D(ShotWidth, ShotHeight, TextureFormat.RGBA32, false, false);
+            readTexture.ReadPixels(new Rect(0, 0, ShotWidth, ShotHeight), 0, 0, false);
+            readTexture.Apply(false, false);
+            RenderTexture.active = previousActive;
+            previousActive = null;
+
+            byte[] png = readTexture.EncodeToPNG();
+            if (png == null || png.Length == 0)
+            {
+                Fail("PNG_FAILED", "EncodeToPNG() menghasilkan 0 byte.");
+                return;
+            }
+            try
+            {
+                string directory = Path.GetDirectoryName(OutputPath);
+                if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+                {
+                    Directory.CreateDirectory(directory);
+                }
+                File.WriteAllBytes(OutputPath, png);
+            }
+            catch (Exception ex)
+            {
+                Fail("WRITE_FAILED", "Gagal menulis PNG: " + ex.GetType().Name + ": " + ex.Message);
+                return;
+            }
+
+            // SCENE TIDAK DISIMPAN: tidak ada MarkSceneDirty / SaveScene / SaveAssets.
+            WriteResult(Payload(
+                Field("status", "ok"),
+                Field("scene", Esc(ScenePath)),
+                Field("camera", Esc(renderCamera.gameObject.name)),
+                Field("camera_name_requested", Esc(UseNamedCamera ? CameraName : "(kamera utama)")),
+                BoolField("used_temporary_camera", UseTemporaryCamera),
+                Field("base_camera", Esc(baseCamera.gameObject.name)),
+                Vec3Field("camera_position", renderCamera.transform.position),
+                Vec3Field("camera_rotation", renderCamera.transform.eulerAngles),
+                NumberField("fov", renderCamera.fieldOfView),
+                IntField("width", ShotWidth),
+                IntField("height", ShotHeight),
+                IntField("png_bytes", png.Length),
+                Field("output", Esc(OutputPath)),
+                BoolField("scene_saved", false)));
+        }
+        catch (Exception ex)
+        {
+            WriteResult(Payload(
+                Field("status", "ERROR"),
+                Field("reason", Esc(ex.GetType().Name + ": " + ex.Message)),
+                Field("scene", Esc(ScenePath))));
+        }
+        finally
+        {
+            // --- pembersihan object sementara (selalu, termasuk saat error) ---
+            if (previousActive != null) { RenderTexture.active = previousActive; }
+            if (readTexture != null) { UnityEngine.Object.DestroyImmediate(readTexture); }
+            if (renderTexture != null)
+            {
+                renderTexture.Release();
+                UnityEngine.Object.DestroyImmediate(renderTexture);
+            }
+            if (temporaryCameraObject != null)
+            {
+                UnityEngine.Object.DestroyImmediate(temporaryCameraObject);
+            }
+        }
+    }
+}
+'''
+
+
+def _build_screenshot_script(
+    result_path: str,
+    scene_arg: str,
+    output_arg: str,
+    camera_name: str,
+    use_named_camera: bool,
+    use_temporary_camera: bool,
+    width: int,
+    height: int,
+    fov: Optional[float],
+    position: Optional[Tuple[float, float, float]],
+    rotation: Optional[Tuple[float, float, float]],
+) -> str:
+    """Isi file sementara ``Assets/Editor/AetherTools_Screenshot.cs``."""
+    return (
+        _SCREENSHOT_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__SCENE__", _verbatim(scene_arg))
+        .replace("__OUTPUT__", _verbatim(output_arg))
+        .replace("__CAMERA__", _verbatim(camera_name))
+        .replace("__USE_NAMED_CAMERA__", "true" if use_named_camera else "false")
+        .replace("__USE_TEMPORARY_CAMERA__", "true" if use_temporary_camera else "false")
+        .replace("__WIDTH__", str(int(width)))
+        .replace("__HEIGHT__", str(int(height)))
+        .replace("__HAS_FOV__", "true" if fov is not None else "false")
+        .replace("__FOV__", _cs_float(fov if fov is not None else 0.0))
+        .replace("__HAS_POSITION__", "true" if position is not None else "false")
+        .replace(
+            "__POS_X__",
+            _cs_float(position[0] if position is not None else 0.0),
+        )
+        .replace(
+            "__POS_Y__",
+            _cs_float(position[1] if position is not None else 0.0),
+        )
+        .replace(
+            "__POS_Z__",
+            _cs_float(position[2] if position is not None else 0.0),
+        )
+        .replace("__HAS_ROTATION__", "true" if rotation is not None else "false")
+        .replace(
+            "__ROT_X__",
+            _cs_float(rotation[0] if rotation is not None else 0.0),
+        )
+        .replace(
+            "__ROT_Y__",
+            _cs_float(rotation[1] if rotation is not None else 0.0),
+        )
+        .replace(
+            "__ROT_Z__",
+            _cs_float(rotation[2] if rotation is not None else 0.0),
+        )
+    )
+
+
+class ScreenshotTool(_UnityCliAssetTool):
+    """Render satu kamera scene ``.unity`` ke PNG (edit mode, scene utuh)."""
+
+    name = NAMESPACE + "screenshot"
+    description = (
+        "Take a PNG screenshot of a camera in a Unity scene (.unity) WITHOUT play mode "
+        "and WITHOUT changing the scene: a temporary Assets/Editor/AetherTools_Screenshot.cs "
+        "script is written, Unity runs in batchmode (no -nographics because a real GPU "
+        "render is required, -quit -projectPath <workspace> -executeMethod "
+        "AetherTools_Screenshot.TakeShot -logFile <temp log>, 240s timeout) and the script "
+        "plus its .meta are removed again afterwards. The scene is opened in EDIT MODE "
+        "(EditorSceneManager.OpenScene), rendered to a RenderTexture (width x height), read "
+        "back with ReadPixels and saved as PNG to output_path. The scene is NEVER saved "
+        "(no MarkSceneDirty / SaveScene / SaveAssets) and its file size is verified byte-identical "
+        "afterwards. By default the MAIN camera of the scene is used (highest Camera.depth); "
+        "camera_name picks a specific camera instead. Optional position/rotation ({x, y, z}) "
+        "render through a TEMPORARY camera created at that pose (the original camera in the "
+        "scene is never touched); fov (1..179) overrides the temporary camera field of view "
+        "(default: copied from the main camera). Every temporary object (camera, "
+        "RenderTexture, Texture2D) is destroyed in a finally block. Width/height must be "
+        "integers 1..8192 and are rejected BEFORE Unity is launched. A missing scene answers "
+        "a clear error before Unity runs; a missing camera answers CAMERA_NOT_FOUND and "
+        "LISTS the cameras that do exist. Unity statuses: ok, SCENE_NOT_FOUND, "
+        "CAMERA_NOT_FOUND, RENDER_FAILED, PNG_FAILED, WRITE_FAILED, ERROR. Close the Unity "
+        "Editor first (HandleProjectAlreadyOpen)."
+    )
+    action_class = ActionClass.WORKSPACE_WRITE
+    approval_mode = PolicyMode.REQUIRE_APPROVAL
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "scene_path": {
+                "type": "string",
+                "description": (
+                    "Path of the .unity scene inside Assets/ (e.g. "
+                    "Assets/Scenes/SampleScene.unity)."
+                ),
+            },
+            "output_path": {
+                "type": "string",
+                "description": (
+                    "Path of the PNG file to write (e.g. Assets/Screenshots/shot.png or a "
+                    "path inside the workspace)."
+                ),
+            },
+            "width": {
+                "type": "integer",
+                "description": "Render width in pixels (1..8192).",
+            },
+            "height": {
+                "type": "integer",
+                "description": "Render height in pixels (1..8192).",
+            },
+            "camera_name": {
+                "type": "string",
+                "description": (
+                    "Optional exact GameObject name of the camera to render (e.g. Main "
+                    "Camera). Default: the main camera of the scene (highest Camera.depth)."
+                ),
+            },
+            "position": {
+                "type": "object",
+                "description": (
+                    "Optional {x, y, z} world position for a TEMPORARY render camera; the "
+                    "camera in the scene is never moved."
+                ),
+            },
+            "rotation": {
+                "type": "object",
+                "description": (
+                    "Optional {x, y, z} euler angles (degrees) for the TEMPORARY render "
+                    "camera."
+                ),
+            },
+            "fov": {
+                "type": "number",
+                "description": (
+                    "Optional field of view in degrees (1..179) for the TEMPORARY camera. "
+                    "Default: copied from the main camera."
+                ),
+            },
+            "editor_path": {
+                "type": "string",
+                "description": "Path of the Unity Editor executable (Unity.exe).",
+            },
+        },
+        "required": ["scene_path", "output_path", "width", "height"],
+    }
+
+    script_name = _SCREENSHOT_SCRIPT_NAME
+    execute_method = _SCREENSHOT_METHOD
+    cli_timeout = _SCREENSHOT_TIMEOUT
+    log_name = "unity_screenshot.log"
+    temp_prefix = "aether_screenshot_"
+    asset_suffix = ".unity"
+    #: SATU-SATUNYA tool yang butuh GPU render nyata -> tanpa -nographics.
+    nographics = False
+
+    # -- status -> pesan ---------------------------------------------------
+    def _status_reason(self, status: str, result: Dict[str, Any]) -> str:
+        if status == "SCENE_NOT_FOUND":
+            return (
+                f"Unity tidak bisa membuka scene '{_unq(result.get('scene'))}' "
+                "(status Unity: SCENE_NOT_FOUND)."
+            )
+        if status == "CAMERA_NOT_FOUND":
+            cameras = _unq(result.get("cameras"))
+            listing = cameras or "(tidak ada kamera)"
+            wanted = _unq(result.get("camera")) or "(kamera utama)"
+            return (
+                f"Kamera '{wanted}' tidak ditemukan di scene "
+                f"'{_unq(result.get('scene'))}' (status Unity: CAMERA_NOT_FOUND). "
+                f"Kamera yang ada di scene: {listing}"
+            )
+        if status == "RENDER_FAILED":
+            detail = _unq(result.get("reason")) or "RenderTexture tidak bisa dibuat"
+            return (
+                f"Render gagal: {detail} "
+                "(status Unity: RENDER_FAILED)."
+            )
+        if status == "PNG_FAILED":
+            return (
+                f"Encode PNG gagal: {_unq(result.get('reason')) or '0 byte'} "
+                "(status Unity: PNG_FAILED)."
+            )
+        if status == "WRITE_FAILED":
+            return (
+                f"PNG tidak bisa ditulis ke '{_unq(result.get('output')) or '?'}': "
+                f"{_unq(result.get('reason')) or 'tanpa detail'} (status Unity: WRITE_FAILED)."
+            )
+        if status == "ERROR":
+            return (
+                "Unity melaporkan error: "
+                f"{_unq(result.get('reason')) or 'tanpa detail'} (status Unity: ERROR)."
+            )
+        return f"Unity mengembalikan status yang tidak dikenal: {status!r}."
+
+    # -- helpers -----------------------------------------------------------
+    def _scene_cameras(self, scene: Path) -> "Tuple[Optional[List[str]], str]":
+        """Nama GameObject yang punya komponen Camera (read-only, via scene_parse)."""
+        objects, failure = self._scene_objects(scene)
+        if objects is None:
+            return None, failure
+        cameras: List[str] = []
+        for item in objects:
+            labels = item.get("components")
+            if not isinstance(labels, list):
+                continue
+            if any(str(label).strip() == "Camera" for label in labels):
+                name = str(item.get("name", "")).strip()
+                if name:
+                    cameras.append(name)
+        return cameras, ""
+
+    def _parse_optional_vector(
+        self, raw: Any, key: str, context: Dict[str, Any]
+    ) -> "Tuple[Optional[Tuple[float, float, float]], Optional[Dict[str, Any]]]":
+        if raw is None:
+            return None, None
+        values, failure = _parse_vector(raw, key=key, default=0.0)
+        if failure:
+            return None, self._error(f"Argumen tidak valid: {failure}", **context)
+        return values, None
+
+    # -- entry point ---------------------------------------------------------
+    def execute(self, **arguments: Any) -> Any:
+        scene = self._resolve(arguments.get("scene_path"), argument="scene_path")
+        context: Dict[str, Any] = {"scene": scene.as_posix()}
+
+        # --- validasi output_path (sebelum menyentuh Unity) ---------------
+        output_raw = arguments.get("output_path")
+        if not isinstance(output_raw, str) or not output_raw.strip():
+            raise ToolValidationError(
+                f"Tool '{self.name}' membutuhkan argumen 'output_path' berupa path PNG "
+                "yang tidak kosong."
+            )
+        output = self._resolve(output_raw, argument="output_path")
+        context["output"] = output.as_posix()
+        if output.suffix.lower() != ".png":
+            return self._error(
+                f"File '{output.name}' bukan file .png — {self._short_name} hanya "
+                "menyimpan PNG.",
+                **context,
+            )
+        deny_output = self._deny_reason(output)
+        if deny_output:
+            return self._error(deny_output, **context)
+        if output.exists() and output.is_dir():
+            return self._error(
+                f"output_path menunjuk ke folder, bukan file PNG: {output.as_posix()}",
+                **context,
+            )
+
+        # --- validasi width/height (ditolak SEBELUM Unity dijalankan) ------
+        width, failure = _set_int(
+            arguments.get("width"),
+            "width",
+            minimum=SCREENSHOT_MIN_SIZE,
+            maximum=SCREENSHOT_MAX_SIZE,
+        )
+        if failure or width is None:
+            return self._error(
+                f"Argumen tidak valid: {failure} — {self._short_name} butuh width "
+                f"bilangan bulat {SCREENSHOT_MIN_SIZE}..{SCREENSHOT_MAX_SIZE} pixel; "
+                "Unity TIDAK dijalankan.",
+                **context,
+            )
+        height, failure = _set_int(
+            arguments.get("height"),
+            "height",
+            minimum=SCREENSHOT_MIN_SIZE,
+            maximum=SCREENSHOT_MAX_SIZE,
+        )
+        if failure or height is None:
+            return self._error(
+                f"Argumen tidak valid: {failure} — {self._short_name} butuh height "
+                f"bilangan bulat {SCREENSHOT_MIN_SIZE}..{SCREENSHOT_MAX_SIZE} pixel; "
+                "Unity TIDAK dijalankan.",
+                **context,
+            )
+        context["width"] = width
+        context["height"] = height
+
+        # --- guard scene (read-only) SEBELUM Unity dijalankan -------------
+        failure_payload = self._check_scene(scene, context)
+        if failure_payload is not None:
+            return failure_payload
+        scene_size_before = scene.stat().st_size
+
+        # --- camera_name + position/rotation/fov ---------------------------
+        raw_camera = arguments.get("camera_name")
+        camera_name = raw_camera.strip() if isinstance(raw_camera, str) else ""
+        use_named_camera = bool(camera_name)
+        # Pre-flight INFORMATIF (read-only): daftar kamera dari scene YAML dipakai
+        # untuk pesan error. Pengecekan OTORITATIF tetap dilakukan Unity setelah
+        # scene dibuka (kamera dari prefab instance tidak muncul di YAML scene).
+        scene_cameras: Optional[List[str]] = None
+        if camera_name:
+            context["camera_name"] = camera_name
+            scene_cameras, failure = self._scene_cameras(scene)
+            if scene_cameras is not None:
+                context["scene_cameras"] = scene_cameras[:40]
+                context["scene_camera_count"] = len(scene_cameras)
+
+        position, failure_payload = self._parse_optional_vector(
+            arguments.get("position"), "position", context
+        )
+        if failure_payload is not None:
+            return failure_payload
+        rotation, failure_payload = self._parse_optional_vector(
+            arguments.get("rotation"), "rotation", context
+        )
+        if failure_payload is not None:
+            return failure_payload
+        if position is None and rotation is not None:
+            return self._error(
+                "Argumen 'rotation' hanya berlaku bersama 'position' — kamera sementara "
+                "butuh posisi; sertakan 'position' juga.",
+                **context,
+            )
+
+        use_temporary_camera = position is not None
+        fov: Optional[float] = None
+        raw_fov = arguments.get("fov")
+        if raw_fov is not None:
+            if not use_temporary_camera:
+                return self._error(
+                    "Argumen 'fov' hanya berlaku untuk kamera sementara (position) — kamera "
+                    "asli di scene tidak boleh diubah. Sertakan 'position' bila ingin "
+                    "mengatur fov.",
+                    **context,
+                )
+            fov, failure = _set_number(raw_fov, "fov", minimum=1.0, maximum=179.0)
+            if failure or fov is None:
+                return self._error(
+                    f"Argumen tidak valid: {failure}; Unity TIDAK dijalankan.",
+                    **context,
+                )
+            context["fov"] = fov
+
+        unknown = [
+            key
+            for key in arguments
+            if key
+            not in {
+                "scene_path",
+                "output_path",
+                "width",
+                "height",
+                "camera_name",
+                "position",
+                "rotation",
+                "fov",
+                "editor_path",
+            }
+        ]
+        if unknown:
+            return self._error(
+                f"Argumen '{unknown[0]}' tidak dikenal untuk {self._short_name} — pakai "
+                "salah satu dari: scene_path, output_path, width, height, camera_name, "
+                "position, rotation, fov, editor_path.",
+                **context,
+            )
+
+        editor, failure_payload = self._resolve_editor(arguments, context)
+        if failure_payload is not None:
+            return failure_payload
+        lock_reason = _unity_lock_message(self.bound_root)
+        if lock_reason:
+            return self._error(lock_reason, **context)
+
+        run = self._invoke_unity(
+            editor=editor,
+            script_builder=lambda result_path: _build_screenshot_script(
+                str(result_path),
+                self._asset_arg(scene),
+                output.resolve().as_posix(),
+                camera_name,
+                use_named_camera,
+                use_temporary_camera,
+                int(width),
+                int(height),
+                fov,
+                position,
+                rotation,
+            ),
+        )
+        setup_error = str(run.get("setup_error") or "")
+        if setup_error:
+            return self._error(setup_error, **context)
+
+        status, error_payload = self._outcome(
+            run,
+            context=context,
+            status_reason=lambda st, res: self._status_reason(st, res),
+        )
+        if error_payload is not None:
+            return error_payload
+
+        result = run.get("result") or {}
+
+        # --- verifikasi hasil + scene TIDAK berubah ------------------------
+        problems: List[str] = []
+        if not output.is_file():
+            problems.append(f"PNG tidak ditemukan di {output.as_posix()}")
+        else:
+            png_bytes = output.stat().st_size
+            expected = int(result.get("png_bytes") or 0)
+            if expected and png_bytes != expected:
+                problems.append(
+                    f"Ukuran PNG {png_bytes} byte, Unity melaporkan {expected} byte"
+                )
+            if png_bytes <= 0:
+                problems.append("PNG kosong (0 byte)")
+        scene_size_after = scene.stat().st_size
+        if scene_size_after != scene_size_before:
+            problems.append(
+                f"Ukuran file scene BERUBAH ({scene_size_before} -> {scene_size_after} "
+                "byte) padahal screenshot tidak boleh menyimpan scene"
+            )
+        if bool(result.get("scene_saved")):
+            problems.append("Unity melaporkan scene_saved=true (harusnya false)")
+        if problems:
+            return self._error(
+                f"Verifikasi {self._short_name} gagal: " + "; ".join(problems),
+                unity_status=status,
+                unity_result=result,
+                log_tail=run.get("log_tail") or [],
+                **context,
+            )
+
+        return {
+            "status": "ok",
+            "tool": self.name,
+            "scene": scene.as_posix(),
+            "output": output.as_posix(),
+            "width": int(result.get("width") or width),
+            "height": int(result.get("height") or height),
+            "png_bytes": int(result.get("png_bytes") or 0),
+            "camera": _unq(result.get("camera")),
+            "base_camera": _unq(result.get("base_camera")),
+            "used_temporary_camera": bool(result.get("used_temporary_camera")),
+            "camera_position": result.get("camera_position"),
+            "camera_rotation": result.get("camera_rotation"),
+            "fov": result.get("fov"),
+            "scene_saved": False,
+            "scene_size_before": scene_size_before,
+            "scene_size_after": scene_size_after,
+            "scene_unchanged": True,
+            "verified": True,
+            "unity_status": status,
+            "unity_result": result,
+            "command": run.get("command"),
+            "returncode": run.get("returncode"),
+            "log_tail": run.get("log_tail") or [],
+            "unity_launched": True,
+        }
+
+
+def build_screenshot_tool(
+    service: "Unity3dCoderService", root: "Path | str | None" = None
+) -> BaseTool:
+    """Instantiate the render tool ``unity3d.coder.screenshot``."""
+    if root is not None:
+        set_injected_root(root)
+    return ScreenshotTool(service, root=root)

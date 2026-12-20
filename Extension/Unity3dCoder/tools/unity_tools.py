@@ -773,6 +773,40 @@ COMPONENT_TOOL_CLASSES: List[type] = [
 ]
 
 
+# --- Tahap 13: tool screenshot (additive, modul terpisah) -------------------
+# ``unity3d.coder.screenshot`` tinggal di ``tools/screenshot_tools.py``. Nama di
+# sini hanya di re-export supaya ``extension.py`` bisa mendaftarkannya lewat
+# ``getattr(module, builder_name)`` tanpa mengubah kontrak tool lama (tidak ada
+# rename, tidak ada perubahan pada COMPONENT_TOOL_CLASSES / EXTRA_TOOL_CLASSES /
+# SETTING_TOOL_CLASSES).
+_SCREENSHOT_PUBLIC_NAMES = (
+    "ScreenshotTool",
+    "build_screenshot_tool",
+)
+
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from screenshot_tools import (  # noqa: E402,F401
+        ScreenshotTool,
+        build_screenshot_tool,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu13
+    import sys as _sys13
+
+    _shot_mod = _sys13.modules.get("screenshot_tools")
+    if _shot_mod is None:
+        _spec13 = _ilu13.spec_from_file_location(
+            "screenshot_tools",
+            str(Path(__file__).resolve().parent / "screenshot_tools.py"),
+        )
+        if _spec13 is None or _spec13.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load screenshot_tools.py")
+        _shot_mod = _ilu13.module_from_spec(_spec13)
+        _sys13.modules["screenshot_tools"] = _shot_mod
+        _spec13.loader.exec_module(_shot_mod)
+    globals().update({_n: getattr(_shot_mod, _n) for _n in _SCREENSHOT_PUBLIC_NAMES})
+
+
 def build_component_tools(
     service: "Unity3dCoderService", root: "Path | str | None" = None
 ) -> List[BaseTool]:
@@ -1027,6 +1061,7 @@ __all__ = [
     "build_camera_set_tool",
     "build_character_controller_set_tool",
     "build_navmesh_agent_set_tool",
+    "build_screenshot_tool",
     "build_component_tools",
     "build_setting_tools",
     "ADDABLE_COMPONENTS",
@@ -1050,6 +1085,7 @@ __all__ = [
     "CameraSetTool",
     "CharacterControllerSetTool",
     "NavMeshAgentSetTool",
+    "ScreenshotTool",
     "COMPONENT_TOOL_CLASSES",
     "SETTING_TOOL_CLASSES",
     "IMPORT_PROFILES",

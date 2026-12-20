@@ -3443,6 +3443,11 @@ class _UnityCliWriteTool(_UnityTool):
     temp_prefix: str = "aether_unity_cli_"
     result_suffix: str = ".result.json"
     asset_suffix: str = ".unity"
+    #: Kirim ``-nographics`` ke Unity. Default ``True`` (perilaku lama untuk
+    #: SEMUA tool yang sudah ada). Tool yang butuh render GPU nyata (mis.
+    #: ``screenshot``) men-override jadi ``False`` supaya kamera benar-benar
+    #: dirender ke RenderTexture.
+    nographics: bool = True
 
     # -- errors / guards -------------------------------------------------
     def _error(self, reason: str, **extra: Any) -> Dict[str, Any]:
@@ -3650,18 +3655,22 @@ class _UnityCliWriteTool(_UnityTool):
                 )
             }
 
-        command = [
-            str(editor),
-            "-batchmode",
-            "-nographics",
-            "-quit",
-            "-projectPath",
-            str(root),
-            "-executeMethod",
-            self.execute_method,
-            "-logFile",
-            str(log_path),
-        ]
+        command = [str(editor), "-batchmode"]
+        # ``-nographics`` dimatikan HANYA oleh tool yang butuh render GPU
+        # nyata (``screenshot``). Semua tool lama tetap memakainya (default).
+        if self.nographics:
+            command.append("-nographics")
+        command.extend(
+            [
+                "-quit",
+                "-projectPath",
+                str(root),
+                "-executeMethod",
+                self.execute_method,
+                "-logFile",
+                str(log_path),
+            ]
+        )
         returncode: Any = None
         result: Optional[Dict[str, Any]] = None
         log_tail: List[str] = []

@@ -411,6 +411,16 @@ class Unity3dCoderExtension(Extension):
                     ]
             except Exception:
                 pass
+        # Tool ke-46 (render, ADDITIVE): ``screenshot`` — pola sama, builder
+        # terpisah supaya semua builder lama di atas tidak berubah.
+        try:
+            screenshot_builder = getattr(module, "build_screenshot_tool", None)
+            if callable(screenshot_builder):
+                tools = list(tools) + [
+                    screenshot_builder(self.get_service(context), root=root)
+                ]
+        except Exception:
+            pass
         registered: List[Any] = []
         for tool in tools:
             try:
