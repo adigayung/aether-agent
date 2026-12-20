@@ -273,7 +273,21 @@ const codeEditor = useCodeEditor({ setError });
 // Setiap refresh antrian (submit/terminal/stop) -> perbarui "task running".
 watch(queueRefresh, () => {
   queue.refreshRunningTask();
+  // Penanda "arahan menunggu" juga disegarkan (read-only, kegagalan diabaikan).
+  refreshPendingDirectives();
 });
+
+// Task yang dipantau berganti -> jumlah arahan menunggu ikut disegarkan.
+watch(
+  () => task.id,
+  (id) => {
+    refreshPendingDirectives(id || "");
+  }
+);
+
+// Event SSE `user_directive_injected` -> penanda "arahan menunggu" berkurang.
+// Ditangani di useAgentActivity.handleEvent lewat bumpQueueRefresh (lihat
+// watch(queueRefresh) di atas yang juga menyegarkan pending directives).
 
 // Halaman Tasks dibuka -> mode QUEUE + segarkan dari sumber masing-masing.
 watch(shell.activeNav, (nav) => {
@@ -466,12 +480,37 @@ const {
   reportStatus,
   stopConfirmOpen,
   stopInProgress,
+  pendingDirectiveCount,
+  sendDirective,
+  refreshPendingDirectives,
   requestStop,
   cancelStopConfirm,
   confirmStop,
   openHistoryTask,
   openReport,
 } = taskLifecycle;
+
+// Ref TaskComposer (dipakai untuk menandai hasil kirim arahan ke komponen:
+// teks arahan hanya dihapus bila pengiriman SUKSES).
+const composerRef = ref(null);
+
+// Handler "Kirim Arahan" dari TaskComposer. Bila task target keburu selesai,
+// kirim ditolak -> teks yang sudah diketik user TIDAK dihapus.
+async function onComposerDirective(payload) {
+  const value = payload && typeof payload === "object" ? payload : {};
+  const targetId = value.taskId || "";
+  const text = value.text || "";
+  if (!targetId || !text) return null;
+  const result = await sendDirective(targetId, text, value.images || null);
+  if (result && result.ok) {
+    if (composerRef.value && typeof composerRef.value.directiveSent === "function") {
+      composerRef.value.directiveSent();
+    }
+  } else if (composerRef.value && typeof composerRef.value.directiveFailed === "function") {
+    composerRef.value.directiveFailed((result && result.error) || "");
+  }
+  return result;
+}
 
 // Composer + konfigurasi LLM.
 const {
@@ -695,6 +734,12 @@ const { editorOpen, editorFile, openFileInEditor, closeCodeEditor, onEditorError
                     <div class="task-name">Process :</div>
                     <span class="prompt-pill" :title="task.text || 'No task yet'">{{ task.text || "No task yet" }}</span>
                     <div class="task-sub">{{ task.id ? task.id : "idle" }} · status: {{ task.status || "idle" }}</div>
+                    <!-- Penanda kecil: ada arahan user yang masih menunggu round
+                         berikutnya (belum masuk ke percakapan LLM). -->
+                    <div v-if="pendingDirectiveCount > 0" class="task-directive-pending">
+                      <span class="dp-dot" aria-hidden="true">●</span>
+                      {{ pendingDirectiveCount }} arahan menunggu round berikutnya
+                    </div>
                     <!-- Metadata eksekusi: provider/model + execution + round + duration.
                          Execution (Queue/Parallel) selalu tampil agar task
                          parallel mudah dibedakan. Sumber = execution_mode
@@ -1155,6 +1200,7 @@ const { editorOpen, editorFile, openFileInEditor, closeCodeEditor, onEditorError
     <div v-if="composerOpen" class="modal-backdrop" @click.self="closeComposer">
       <div class="modal composer-a" role="dialog" aria-modal="true">
         <TaskComposer
+          ref="composerRef"
           :disabled="submitting"
           :running="isRunning"
           :config="config"
@@ -1163,8 +1209,12 @@ const { editorOpen, editorFile, openFileInEditor, closeCodeEditor, onEditorError
           :model-id="selectedModelId"
           :mode="selectedMode"
           :execution-mode="selectedExecutionMode"
+          :viewed-task-id="task.id || ''"
+          :viewed-task-status="task.status || ''"
+          :running-task-id="runningTaskId || ''"
           @submit="onComposerSubmit"
           @stop="requestStop"
+          @directive="onComposerDirective"
           @update:provider-instance-id="selectedProviderInstanceId = $event"
           @update:model-id="selectedModelId = $event"
           @update:mode="selectedMode = $event"

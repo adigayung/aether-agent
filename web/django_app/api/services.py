@@ -31,6 +31,10 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from agent_ai.core.cancel import CancellationToken
+from agent_ai.core.directives import (
+    directive_log_preview,
+    get_directive_inbox,
+)
 from agent_ai.permission.approval import ApprovalCoordinator
 from agent_ai.permission.matrix import MATRIX_ACTIONS, MATRIX_SCOPES
 from agent_ai.projects.permissions import (
@@ -450,6 +454,13 @@ class GatewayService:
         # eksekusi lalu meneruskan keputusan user (Allow/Deny) ke gate. Event
         # approval memakai event system existing (SessionStore).
         self._approvals = ApprovalCoordinator(sink=self._on_approval_event)
+        # Kotak masuk arahan user per task (fitur "Kirim Arahan"): arahan yang
+        # dikirim ke task yang SEDANG berjalan ditampung di sini lalu diambil
+        # AgentOrchestrator pada SAFE BOUNDARY (sebelum pemanggilan LLM round
+        # berikutnya). Inbox ini SATU objek untuk seluruh gateway (kunci
+        # antrean = task_id) — bukan queue subsystem kedua; default-nya singleton
+        # proses yang sama dengan yang dibaca runtime.
+        self._directives = get_directive_inbox()
 
     @property
     def sandbox_store(self) -> Any:
@@ -2336,6 +2347,14 @@ class GatewayService:
                 task_id, record.session_id
             )
 
+        # Kotak masuk arahan user (fitur "Kirim Arahan"): objek inbox per-task
+        # diteruskan ke runtime -> orchestrator agar arahan yang dikirim saat
+        # task berjalan disisipkan pada SAFE BOUNDARY (sebelum pemanggilan LLM
+        # round berikutnya). Hanya dikirim bila executor mendukungnya, sehingga
+        # verifier/executor lama tetap bekerja tanpa parameter ini.
+        if self._run_accepts("directive_inbox"):
+            run_kwargs["directive_inbox"] = self._directives
+
         # Agent Execution Policy (fast/balanced/deep): mode dari metadata task
         # diteruskan sampai runtime (requested_mode). Metadata/strategi saja dan
         # TIDAK mengubah keputusan loop LLM. Dikirim HANYA bila executor
@@ -2546,6 +2565,13 @@ class GatewayService:
                     # Pembatalan diminta selagi eksekusi masih berjalan: slot
                     # MASIH terpakai sampai `_execute_task` melepasnya.
                     record.queue_state = "cancelling"
+        # Task terminal tidak akan memanggil LLM lagi -> buang arahan yang
+        # masih menunggu agar penanda "arahan menunggu" tidak menggantung.
+        if status in ("completed", "failed", "cancelled"):
+            try:
+                self._directives.clear(task_id)
+            except Exception:  # noqa: BLE001 - cleanup tidak boleh gagal status
+                pass
 
     def _emit(
         self,
@@ -3620,6 +3646,131 @@ class GatewayService:
         out["cancel_accepted"] = True
         out["cancel_pending"] = token is not None
         return out
+
+    # ------------------------------------------------------------------ #
+    # Arahan tambahan user ("Kirim Arahan") untuk task yang SEDANG berjalan.
+    #
+    # Ini BUKAN jalur pembuatan task baru dan BUKAN sistem eksekusi kedua:
+    # arahan hanya ditampung di DirectiveInbox per-task lalu disisipkan
+    # AgentOrchestrator sebagai pesan user baru pada SAFE BOUNDARY (sebelum
+    # pemanggilan LLM round berikutnya), sehingga tool yang sedang berjalan
+    # TIDAK dipotong. Perilaku task baru/stop yang sudah ada tidak berubah.
+    # ------------------------------------------------------------------ #
+    def send_directive(
+        self,
+        task_id: str,
+        directive: str,
+        images: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Kirim arahan tambahan ke task yang sedang berjalan.
+
+        Arahan TIDAK mengeksekusi apa pun dan TIDAK memotong tool yang sedang
+        berjalan: ia masuk ke kotak masuk task dan disisipkan sebagai pesan user
+        baru pada round LLM berikutnya (awalan `[Arahan tambahan dari user]`).
+
+        Args:
+            task_id: id task target (wajib).
+            directive: teks arahan (wajib non-kosong).
+            images: attachment gambar opsional (multimodal, batas sama dengan
+                task baru: maks 8 gambar JPEG/PNG/WebP).
+
+        Returns:
+            Dict berisi status penerimaan + jumlah arahan yang menunggu.
+
+        Raises:
+            NotFoundError: bila task tidak ditemukan / bukan milik sandbox.
+            ValidationError: bila teks arahan kosong atau gambar tidak valid.
+            ConflictError: bila task sudah terminal / belum berjalan.
+        """
+        if not directive or not isinstance(directive, str) or not directive.strip():
+            raise ValidationError("Field 'directive' wajib diisi dan tidak boleh kosong.")
+
+        with self._lock:
+            record = self._tasks.get(task_id)
+        if record is None:
+            raise NotFoundError(f"Task '{task_id}' tidak ditemukan.")
+        # Arahan hanya boleh dikirim oleh sandbox pemilik task (isolasi antar
+        # tab/sandbox tetap terjaga; tidak membocorkan keberadaan task).
+        self._assert_task_sandbox_access(record)
+
+        # Task terminal TIDAK bisa menerima arahan lagi. Respons eksplisit
+        # (409) agar frontend dapat menampilkan "Task sudah selesai" dan
+        # MEMPERTAHANKAN teks yang sudah diketik user (tidak dihapus).
+        if record.status in ("completed", "failed", "cancelled"):
+            raise ConflictError("Task sudah selesai sehingga arahan tidak bisa dikirim.")
+        if record.queue_state in ("pending", "disabled", "cancelling"):
+            raise ConflictError("Task belum berjalan sehingga arahan tidak bisa dikirim.")
+
+        # Attachment gambar (opsional): normalisasi + proses SEKALI di sini
+        # (bentuk image parts provider-agnostic), sama seperti create_task.
+        image_parts = self._prepare_task_image_parts(images)
+
+        # Simpan ke kotak masuk task (lock internal inbox; thread-safe karena
+        # ditulis dari thread HTTP dan dibaca dari thread eksekusi).
+        directive = directive.strip()
+        self._directives.append(task_id, directive, images=image_parts)
+        waiting = self._directives.pending_count(task_id)
+
+        # Baris khusus log aktivitas: terlihat arahan masuk pada antrian round
+        # mana. Event memakai event system existing (SessionStore -> SSE).
+        payload = {
+            "task_id": task_id,
+            "directive": directive_log_preview(directive),
+            "pending_count": int(waiting),
+            "images": len(image_parts) if image_parts else 0,
+        }
+        self._emit(
+            record.session_id or "",
+            "user_directive_sent",
+            task_id=task_id,
+            payload=payload,
+        )
+        # Persistenkan baris yang sama ke Task Log project-local agar baris
+        # aktivitas arahan tetap terlihat setelah task selesai / dibuka ulang
+        # (Activity API membaca Task Log, bukan SessionStore). Best-effort.
+        try:
+            workspace_root = self._resolve_workspace_root(
+                record.project_id, sandbox_id=record.sandbox_id
+            )
+            if workspace_root:
+                from agent_ai.projects.aether_store import TaskLog
+
+                TaskLog(workspace_root, task_id=task_id).append(
+                    "user_directive_sent", payload
+                )
+        except Exception:  # noqa: BLE001 - logging tidak boleh gagal kirim arahan
+            pass
+
+        out: Dict[str, Any] = {
+            "task_id": task_id,
+            "accepted": True,
+            "pending_directives": int(waiting),
+        }
+        return out
+
+    def pending_directives(self, task_id: str) -> Dict[str, Any]:
+        """Ringkasan arahan task yang masih menunggu round berikutnya.
+
+        Dipakai panel task (penanda kecil "arahan menunggu") dan tab Sisipkan
+        Arahan di composer. Read-only; tidak mengubah state task.
+        """
+        with self._lock:
+            record = self._tasks.get(task_id)
+        if record is None:
+            raise NotFoundError(f"Task '{task_id}' tidak ditemukan.")
+        self._assert_task_sandbox_access(record)
+        items = self._directives.pending(task_id)
+        return {
+            "task_id": task_id,
+            "pending_count": len(items),
+            "directives": [
+                {
+                    "directive_id": getattr(d, "directive_id", ""),
+                    "created_at": getattr(d, "created_at", 0.0),
+                }
+                for d in items
+            ],
+        }
 
     # ------------------------------------------------------------------ #
     # Consultant (AETHER reasoning layer — read-only terhadap CODE PROJECT)

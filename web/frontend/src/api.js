@@ -331,6 +331,26 @@ export function cancelTask(taskId) {
   return request(`/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" });
 }
 
+// --- Arahan tambahan user ("Kirim Arahan") ---------------------------------
+// Dikirim ke task yang SEDANG berjalan. TIDAK membuat task baru dan TIDAK
+// memotong tool yang sedang berjalan: arahan disisipkan sebagai pesan user
+// baru pada round LLM berikutnya. Backend menolak (409) bila task sudah
+// selesai sehingga UI dapat menampilkan "Task sudah selesai".
+export function sendTaskDirective(taskId, directive, images = null) {
+  const body = { directive };
+  if (images && images.length) body.images = images;
+  return request(`/tasks/${encodeURIComponent(taskId)}/directive`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+// GET /api/tasks/<id>/directive/pending -> jumlah arahan yang masih menunggu
+// round berikutnya (penanda kecil di panel task).
+export function getPendingDirectives(taskId) {
+  return request(`/tasks/${encodeURIComponent(taskId)}/directive/pending`);
+}
+
 // GET /api/tasks -> daftar task (history). Backend in-memory (#53).
 export function listTasks(projectId = null) {
   const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
@@ -680,6 +700,7 @@ export function openEventStream({ sessionId = null, taskId = null, onEvent } = {
     "provider_request", "provider_response", "validation_started",
     "validation_completed", "recovery_started", "recovery_completed",
     "change_detected", "approval_requested", "approval_resolved",
+    "user_directive_sent", "user_directive_injected",
     "task_completed", "task_failed", "task_cancelled",
   ];
 

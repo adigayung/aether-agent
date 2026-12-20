@@ -196,6 +196,7 @@ class TaskExecutor:
         requested_mode: Optional[str] = None,
         change_tracker: Optional[Any] = None,
         change_evidence: Optional[Any] = None,
+        directive_inbox: Optional[Any] = None,
     ) -> AgentRuntime:
         """Rakit AgentRuntime dengan ToolExecutor yang punya PermissionManager.
 
@@ -341,6 +342,12 @@ class TaskExecutor:
             # task (metadata) sebagai preferensi strategi kerja. Metadata-only:
             # TIDAK mengubah keputusan loop LLM.
             requested_mode=requested_mode,
+            # Kotak masuk arahan user ("Kirim Arahan"): diteruskan ke
+            # AgentRuntime -> AgentOrchestrator agar arahan yang dikirim ke
+            # task yang sedang berjalan disisipkan pada SAFE BOUNDARY (sebelum
+            # pemanggilan LLM round berikutnya), tanpa memotong tool yang
+            # sedang berjalan. None = perilaku lama (tidak berubah).
+            directive_inbox=directive_inbox,
         )
 
     # ------------------------------------------------------------------ #
@@ -388,6 +395,7 @@ class TaskExecutor:
         requested_mode: Optional[str] = None,
         change_tracker: Optional[Any] = None,
         change_evidence: Optional[Any] = None,
+        directive_inbox: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Jalankan PreparedTask lewat AETHER Runtime (synchronous).
 
@@ -597,6 +605,7 @@ class TaskExecutor:
                 requested_mode=requested_mode,
                 change_tracker=change_tracker,
                 change_evidence=change_evidence,
+                directive_inbox=directive_inbox,
             )
             result = runtime.run(
                 prepared,

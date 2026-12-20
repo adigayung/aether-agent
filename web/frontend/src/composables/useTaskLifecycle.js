@@ -1,5 +1,5 @@
 import { ref } from "vue";
-import { cancelTask, createTask, getTaskActivity, getTaskHistory, getTaskReport } from "../api.js";
+import { cancelTask, createTask, getTaskActivity, getTaskHistory, getTaskReport, getPendingDirectives, sendTaskDirective } from "../api.js";
 import { shouldAdoptSubmittedTask } from "../taskView.js";
 import { lifecycleFromEvents } from "../lifecycle.js";
 import { normalizeExecutionMode } from "../executionMode.js";
@@ -196,6 +196,55 @@ export function useTaskLifecycle({
     }
   }
 
+  // --- Arahan tambahan user ("Kirim Arahan") --------------------------------
+  // Target TIDAK dipilih lewat dropdown: dipakai task yang sedang dibuka /
+  // satu-satunya task berjalan. Bila task target keburu selesai, backend
+  // menolak (409) -> hasil { ok:false, finished:true } dan TEKS yang sudah
+  // diketik user TIDAK dihapus (penghapusan teks hanya saat sukses).
+  const pendingDirectiveCount = ref(0);
+
+  async function sendDirective(taskId, directive, images = null) {
+    if (!taskId) return { ok: false, error: "Task tidak ditemukan." };
+    try {
+      const result = await sendTaskDirective(taskId, directive, images);
+      const pending = Number(result && result.pending_directives);
+      pendingDirectiveCount.value = Number.isFinite(pending) ? pending : pendingDirectiveCount.value;
+      bumpQueueRefresh();
+      return { ok: true, pending: pendingDirectiveCount.value };
+    } catch (e) {
+      const message = (e && e.message) || "Gagal mengirim arahan.";
+      // 409 = task sudah selesai / belum berjalan: tampilkan penanda khusus.
+      const status = e && (e.status || e.statusCode);
+      const finished = status === 409 || /selesai/i.test(message);
+      if (finished && taskId && taskId === task.id) {
+        const s = String(task.status || "").toLowerCase();
+        if (["completed", "failed", "cancelled"].includes(s)) {
+          pendingDirectiveCount.value = 0;
+        }
+      }
+      return { ok: false, finished, error: message };
+    }
+  }
+
+  // Jumlah arahan yang masih menunggu round berikutnya (penanda kecil di
+  // panel task). Read-only; kegagalan diabaikan (tidak mengganggu UI).
+  async function refreshPendingDirectives(taskId) {
+    const id = taskId || task.id;
+    if (!id) {
+      pendingDirectiveCount.value = 0;
+      return 0;
+    }
+    try {
+      const data = await getPendingDirectives(id);
+      const count = Number(data && data.pending_count);
+      pendingDirectiveCount.value = Number.isFinite(count) ? count : 0;
+    } catch {
+      // Task mungkin sudah tidak ada di gateway -> tidak ada arahan menunggu.
+      pendingDirectiveCount.value = 0;
+    }
+    return pendingDirectiveCount.value;
+  }
+
   // --- Stop confirmation (confirmation layer di depan aksi Stop) --------------
   function requestStop() {
     if (!isRunning.value) return;
@@ -374,6 +423,9 @@ export function useTaskLifecycle({
     reportStatus,
     stopConfirmOpen,
     stopInProgress,
+    pendingDirectiveCount,
+    sendDirective,
+    refreshPendingDirectives,
     submitTask,
     stopTask,
     requestStop,

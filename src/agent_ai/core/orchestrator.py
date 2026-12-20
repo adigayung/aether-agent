@@ -257,6 +257,7 @@ class AgentOrchestrator:
         change_evidence: Optional[Any] = None,
         task_id: Optional[str] = None,
         project_root: Optional[str] = None,
+        directive_inbox: Optional[Any] = None,
     ) -> None:
         self.provider = provider
         self.executor = executor or ToolExecutor()
@@ -351,6 +352,14 @@ class AgentOrchestrator:
         # selesai tetap MURNI dari response LLM tanpa tool call. Orchestrator
         # tidak mengimpor subsistem changes (Core tetap provider-agnostic).
         self.change_evidence = change_evidence
+        # Kotak masuk arahan user (opsional, duck-typed: butuh `drain(task_id)`).
+        # Dipakai untuk fitur "Kirim Arahan": arahan yang dikirim ke task yang
+        # SEDANG berjalan diambil pada SAFE BOUNDARY (sebelum pemanggilan LLM
+        # round berikutnya) lalu disisipkan sebagai pesan user baru dengan
+        # awalan `[Arahan tambahan dari user]`. Bila None (default), perilaku
+        # persis seperti sebelumnya. Agent Core TIDAK mengimpor subsystem
+        # gateway: cukup objek dengan method `drain`.
+        self.directive_inbox = directive_inbox
         # Tool-group LAZY (per-task): state grup IKUT registry per-task bila
         # registry itu punya (`build_registry()`), sehingga daftar tool yang
         # dikirim ke model = tool bawaan + grup yang aktif pada TASK INI. Bila
@@ -629,6 +638,73 @@ class AgentOrchestrator:
         except Exception:
             return False
         return True
+
+    def _directive_message_text(self, text: Any) -> str:
+        """Isi pesan user untuk arahan sisipan (dengan awalan kontrak)."""
+        try:
+            from agent_ai.core.directives import directive_message_text
+
+            return directive_message_text(str(text or ""))
+        except Exception:  # noqa: BLE001 - fallback: awalan minimal
+            body = str(text or "").strip()
+            if not body:
+                return ""
+            if body.startswith("[Arahan tambahan dari user]"):
+                return body
+            return f"[Arahan tambahan dari user] {body}"
+
+    def _drain_directives(self, history: ConversationHistory) -> List[str]:
+        """Sisipkan arahan user yang menunggu sebagai pesan user BARU.
+
+        Dipanggil pada SAFE BOUNDARY (awal tiap round, SEBELUM pemanggilan LLM
+        berikutnya) sehingga tool call yang sedang berjalan TIDAK dipotong:
+        arahan baru terlihat oleh LLM pada round berikutnya.
+
+        Kontrak:
+            - Pesan disisipkan sebagai role "user" dengan awalan
+              `[Arahan tambahan dari user]` (tanpa mengubah pesan user awal).
+            - Arahan yang diambil TIDAK dikembalikan lagi oleh inbox (drain).
+            - Bila inbox tidak tersedia / error, tidak ada yang disisipkan
+              (perilaku lama tidak berubah; kegagalan inbox tidak boleh crash).
+
+        Returns:
+            Daftar teks pesan (sudah berawalan) yang benar-benar disisipkan.
+        """
+        inbox = self.directive_inbox
+        if inbox is None or history is None:
+            return []
+        task_id = self.task_id
+        if not task_id:
+            return []
+        try:
+            drain = getattr(inbox, "drain", None)
+            if not callable(drain):
+                return []
+            pending = drain(task_id) or []
+        except Exception:  # noqa: BLE001 - inbox tidak boleh crash task
+            return []
+        applied: List[str] = []
+        for item in pending:
+            text = item.get("text") if isinstance(item, dict) else getattr(item, "text", "")
+            images = item.get("images") if isinstance(item, dict) else getattr(item, "images", None)
+            content = self._directive_message_text(text)
+            if not content:
+                continue
+            try:
+                history.append_user_message(content, parts=images or None)
+            except Exception:  # noqa: BLE001 - append tidak boleh crash
+                continue
+            applied.append(content)
+            emit_event(
+                self.event_sink,
+                "user_directive_injected",
+                {
+                    "round": int(self._llm_round) + 1,
+                    "iteration": len(applied),
+                    "text": content[:200],
+                },
+            )
+        return applied
 
     def _refresh_working_state_context(self, history: ConversationHistory) -> bool:
         """Sisipkan Working State sebagai system message HANYA bila berubah.
@@ -3814,6 +3890,12 @@ class AgentOrchestrator:
             # Working State berubah dari putaran/tool sebelumnya -> tersedia
             # kembali untuk LLM pada round berikutnya.
             self._refresh_working_state_context(history)
+            # Sisipan arahan user (SAFE BOUNDARY): arahan yang dikirim ke task
+            # yang sedang berjalan masuk SEBELUM pemanggilan LLM round ini,
+            # sehingga tool yang sedang berjalan pada round sebelumnya sudah
+            # selesai dan TIDAK pernah dipotong. Tanpa arahan: no-op (loop,
+            # history, dan keputusan completion tidak berubah).
+            self._drain_directives(history)
             # Cooperative cancellation (safe boundary): jangan memulai
             # iteration/LLM call baru bila task sudah dibatalkan.
             if self._cancel_requested():

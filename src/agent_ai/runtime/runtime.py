@@ -135,6 +135,7 @@ class AgentRuntime:
         cancel_token: Optional[CancellationToken] = None,
         policy_resolver: Optional[ExecutionPolicyResolver] = None,
         requested_mode: Optional[str] = None,
+        directive_inbox: Optional[Any] = None,
     ) -> None:
         if provider is None:
             raise ValueError("AgentRuntime butuh provider (BaseProvider).")
@@ -147,6 +148,12 @@ class AgentRuntime:
         # runtime menulis `.aether/log/<task_id>.log` dan memakai AI Project
         # Bible project-local (`.aether/bible`) lewat ProjectBrain.
         self.project_root = project_root
+        # Kotak masuk arahan user (opsional, duck-typed: butuh `drain(task_id)`).
+        # Disuntikkan gateway untuk fitur "Kirim Arahan": arahan yang dikirim ke
+        # task yang SEDANG berjalan diambil AgentOrchestrator pada SAFE BOUNDARY
+        # (sebelum pemanggilan LLM round berikutnya) sehingga tool yang berjalan
+        # TIDAK dipotong. None = perilaku lama (tidak berubah).
+        self.directive_inbox = directive_inbox
         # Executor: bila pemanggil memberi executor (mis. TaskExecutor yang
         # sudah merakit registry ber-root workspace), pakai apa adanya. Bila
         # TIDAK, dan `project_root` diketahui, rakit executor ber-root project
@@ -1124,6 +1131,10 @@ class AgentRuntime:
             # project_root (informasi): HANYA lokasi artefak per-task
             # (`<project_root>/.aether/...`). Tidak memengaruhi reasoning.
             project_root=self.project_root,
+            # Kotak masuk arahan user ("Kirim Arahan"): orchestrator mengambil
+            # arahan pada SAFE BOUNDARY (sebelum LLM round berikutnya). None =
+            # perilaku lama (tidak berubah).
+            directive_inbox=self.directive_inbox,
         )
 
     def _session_environment_context(self) -> Optional[str]:

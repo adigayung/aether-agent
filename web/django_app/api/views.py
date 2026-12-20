@@ -669,6 +669,37 @@ def cancel_task(request: HttpRequest, service: GatewayService, task_id: str) -> 
 
 
 # ---------------------------------------------------------------------------
+# Arahan tambahan user untuk task yang SEDANG berjalan ("Kirim Arahan").
+#
+# Arahan TIDAK membuat task baru dan TIDAK memotong tool yang sedang berjalan:
+# ia masuk kotak masuk task lalu disisipkan sebagai pesan user baru pada round
+# LLM berikutnya. Backend menolak arahan untuk task yang sudah terminal.
+# ---------------------------------------------------------------------------
+@csrf_exempt
+@require_http_methods(["POST"])
+@_handle
+def task_directive(request: HttpRequest, service: GatewayService, task_id: str) -> JsonResponse:
+    """POST /api/tasks/<task_id>/directive -> kirim arahan tambahan ke task.
+
+    Body: { directive: str, images?: [{"data", "mime_type", "filename"?}] }.
+    """
+    body = _parse_json_body(request)
+    images = body.get("images")
+    return _json_response(
+        service.send_directive(task_id, body.get("directive") or "", images=images)
+    )
+
+
+@require_http_methods(["GET"])
+@_handle
+def task_directive_pending(
+    request: HttpRequest, service: GatewayService, task_id: str
+) -> JsonResponse:
+    """GET /api/tasks/<task_id>/directive -> jumlah arahan yang masih menunggu."""
+    return _json_response(service.pending_directives(task_id))
+
+
+# ---------------------------------------------------------------------------
 # Task Queue API (TAMPILAN/kontrol UI antrian — belum ada scheduler serial)
 # ---------------------------------------------------------------------------
 @require_http_methods(["GET"])

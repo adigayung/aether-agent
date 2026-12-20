@@ -32,6 +32,10 @@ export const TASK_ACTIVITY_EVENT_TYPES = new Set([
   "recovery_started",
   "recovery_completed",
   "agent_commentary",
+  // Arahan tambahan dari user ("Kirim Arahan") — aktivitas task, jadi butuh
+  // task_id seperti event aktivitas lain (dibuang bila tanpa task_id).
+  "user_directive_sent",
+  "user_directive_injected",
 ]);
 
 // FIX: log-hilang — event TERMINAL task: feed live berhenti di sini, sehingga
@@ -275,7 +279,14 @@ export function useAgentActivity({
 
     // Queue events (global, tidak task-scoped): task_queued, task_started.
     // Dipakai untuk refresh QueuePanel dan badge sidebar secara reactive.
-    if (evt.event_type === "task_queued" || evt.event_type === "task_started") {
+    // Arahan user (user_directive_sent/injected) ikut memicu refresh ringan
+    // agar penanda "arahan menunggu" di panel task tetap akurat.
+    if (
+      evt.event_type === "task_queued" ||
+      evt.event_type === "task_started" ||
+      evt.event_type === "user_directive_sent" ||
+      evt.event_type === "user_directive_injected"
+    ) {
       bumpQueueRefresh();
     }
 

@@ -54,6 +54,13 @@ class EventType(str, Enum):
     # mengubah keputusan LLM maupun status task.
     POLICY_APPLIED = "policy_applied"
     POLICY_ESCALATED = "policy_escalated"
+    # Arahan tambahan dari user untuk task yang SEDANG berjalan ("Kirim
+    # Arahan"). Event ini murni observability: dicatat saat arahan diterima &
+    # dikaitkan ke task + round LLM tempat arahan itu disisipkan. Memakai event
+    # system existing (session store + Task Log), BUKAN channel kedua, dan TIDAK
+    # memotong tool yang sedang berjalan (lihat agent_ai.core.directives).
+    USER_DIRECTIVE_SENT = "user_directive_sent"
+    USER_DIRECTIVE_INJECTED = "user_directive_injected"
     # Verification strategy (mode-aware): preferensi check sesuai effective_mode
     # (fast/balanced/deep). Informasi/advisory saja; tidak mengubah keputusan
     # loop maupun completion. Dipancarkan saat policy di-resolve dan saat

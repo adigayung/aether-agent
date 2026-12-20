@@ -133,6 +133,13 @@ urlpatterns = [
     path("tasks/history/<str:task_id>", views.task_history_detail, name="task_history_detail"),
     path("tasks/<str:task_id>", views.get_task, name="get_task"),
     path("tasks/<str:task_id>/cancel", views.cancel_task, name="cancel_task"),
+    # Arahan tambahan user untuk task yang sedang berjalan ("Kirim Arahan").
+    path("tasks/<str:task_id>/directive", views.task_directive, name="task_directive"),
+    path(
+        "tasks/<str:task_id>/directive/pending",
+        views.task_directive_pending,
+        name="task_directive_pending",
+    ),
     # Activity API (chronological events per task)
     path("tasks/<str:task_id>/activity", views.task_activity, name="task_activity"),
     # Report API (final Agent Report per task)

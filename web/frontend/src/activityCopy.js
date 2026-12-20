@@ -533,6 +533,28 @@ function describeLine(e, opts) {
       const text = String(d.text || "").trim();
       return text ? `${prefix}${oneLine(text, LINE_MAX)}` : null;
     }
+    // Arahan tambahan dari user ("Kirim Arahan"): DUA baris berbeda —
+    // (a) saat arahan diterima & menunggu round berikutnya (tidak memotong
+    //     tool yang sedang berjalan), dan (b) saat arahan benar-benar masuk
+    //     ke percakapan pada round LLM tertentu. Round ditampilkan agar user
+    //     tahu arahan masuk di round berapa.
+    case "user_directive_sent": {
+      const text = String(d.directive || d.text || "").trim();
+      const waiting = Number(d.pending_count);
+      const suffix = Number.isFinite(waiting) && waiting > 1 ? ` (${waiting} menunggu)` : "";
+      const head = "[ARAHAN] Menunggu round berikutnya";
+      return text
+        ? `${prefix}${head}${suffix}: ${oneLine(text, LINE_MAX)}`
+        : `${prefix}${head}${suffix}.`;
+    }
+    case "user_directive_injected": {
+      const text = String(d.text || d.directive || "").trim();
+      const round = Number(d.round);
+      const head = Number.isFinite(round) && round > 0
+        ? `[ARAHAN] Masuk di round ${round}`
+        : "[ARAHAN] Masuk ke percakapan";
+      return text ? `${prefix}${head}: ${oneLine(text, LINE_MAX)}` : `${prefix}${head}.`;
+    }
     case "validation_started":
       return `${prefix}Validation started.`;
     case "validation_completed":
@@ -741,6 +763,8 @@ export function activityLabelForEvent(raw) {
     const text = String(d.text || "").trim();
     return text ? "Reasoning" : "";
   }
+  if (e.type === "user_directive_sent") return "Arahan menunggu round berikutnya";
+  if (e.type === "user_directive_injected") return "Arahan masuk ke percakapan";
   const STATIC = {
     task_started: "Task started",
     task_completed: "Task completed",
