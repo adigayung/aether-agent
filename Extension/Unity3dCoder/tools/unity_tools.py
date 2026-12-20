@@ -722,6 +722,66 @@ except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
     globals().update({_n: getattr(_rm_mod, _n) for _n in _REMAINING_PUBLIC_NAMES})
 
 
+# --- Tahap 12: 3 tool komponen (additive, modul terpisah) -------------------
+# ``camera_set``, ``character_controller_set``, ``navmesh_agent_set`` tinggal di
+# ``tools/components_tools.py``. Nama di sini hanya di re-export supaya
+# extension.py bisa mendaftarkannya lewat ``getattr(module, builder_name)``
+# tanpa mengubah kontrak tool lama (tidak ada rename).
+_COMPONENT_PUBLIC_NAMES = (
+    "CameraSetTool",
+    "CharacterControllerSetTool",
+    "NavMeshAgentSetTool",
+    "build_camera_set_tool",
+    "build_character_controller_set_tool",
+    "build_navmesh_agent_set_tool",
+)
+
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from components_tools import (  # noqa: E402,F401
+        CameraSetTool,
+        CharacterControllerSetTool,
+        NavMeshAgentSetTool,
+        build_camera_set_tool,
+        build_character_controller_set_tool,
+        build_navmesh_agent_set_tool,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu12
+    import sys as _sys12
+
+    _cmp_mod = _sys12.modules.get("components_tools")
+    if _cmp_mod is None:
+        _spec = _ilu12.spec_from_file_location(
+            "components_tools",
+            str(Path(__file__).resolve().parent / "components_tools.py"),
+        )
+        if _spec is None or _spec.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load components_tools.py")
+        _cmp_mod = _ilu12.module_from_spec(_spec)
+        _sys12.modules["components_tools"] = _cmp_mod
+        _spec.loader.exec_module(_cmp_mod)
+    globals().update({_n: getattr(_cmp_mod, _n) for _n in _COMPONENT_PUBLIC_NAMES})
+
+
+#: 3 tool komponen (camera_set / character_controller_set / navmesh_agent_set)
+#: — daftar TERPISAH supaya ``EXTRA_TOOL_CLASSES`` / ``SETTING_TOOL_CLASSES``
+#: tidak berubah sama sekali.
+COMPONENT_TOOL_CLASSES: List[type] = [
+    CameraSetTool,
+    CharacterControllerSetTool,
+    NavMeshAgentSetTool,
+]
+
+
+def build_component_tools(
+    service: "Unity3dCoderService", root: "Path | str | None" = None
+) -> List[BaseTool]:
+    """Instantiate the 3 komponen tools (separate loop, tool lama utuh)."""
+    if root is not None:
+        set_injected_root(root)
+    return [cls(service, root=root) for cls in COMPONENT_TOOL_CLASSES]
+
+
 # --- Tahap 10: rebind nama duplikat ke file pecahan (definisi lama dihapus) ---
 # Definisi tunggal tiap nama ada di file pecahan; di sini hanya import ulang.
 from scene_tools import (  # noqa: E402,F401
@@ -964,6 +1024,10 @@ __all__ = [
     "build_physics_set_tool",
     "build_lod_group_set_tool",
     "build_animator_create_tool",
+    "build_camera_set_tool",
+    "build_character_controller_set_tool",
+    "build_navmesh_agent_set_tool",
+    "build_component_tools",
     "build_setting_tools",
     "ADDABLE_COMPONENTS",
     "AssetImportTool",
@@ -983,6 +1047,10 @@ __all__ = [
     "PhysicsSetTool",
     "LodGroupSetTool",
     "AnimatorCreateTool",
+    "CameraSetTool",
+    "CharacterControllerSetTool",
+    "NavMeshAgentSetTool",
+    "COMPONENT_TOOL_CLASSES",
     "SETTING_TOOL_CLASSES",
     "IMPORT_PROFILES",
     "IMPORT_MODEL_SUFFIXES",

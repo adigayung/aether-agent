@@ -395,6 +395,22 @@ class Unity3dCoderExtension(Extension):
                 ]
         except Exception:
             pass
+        # FIX: component-set — 3 tool komponen baru (``camera_set``,
+        # ``character_controller_set``, ``navmesh_agent_set``). Additive, modul
+        # terpisah; semua builder lama di atas tidak diubah, tidak ada rename.
+        for component_builder_name in (
+            "build_camera_set_tool",
+            "build_character_controller_set_tool",
+            "build_navmesh_agent_set_tool",
+        ):
+            try:
+                component_builder = getattr(module, component_builder_name, None)
+                if callable(component_builder):
+                    tools = list(tools) + [
+                        component_builder(self.get_service(context), root=root)
+                    ]
+            except Exception:
+                pass
         registered: List[Any] = []
         for tool in tools:
             try:
