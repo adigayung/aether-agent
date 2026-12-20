@@ -421,6 +421,17 @@ class Unity3dCoderExtension(Extension):
                 ]
         except Exception:
             pass
+        # Tool ke-47 (run, ADDITIVE): ``play_mode`` — menjalankan scene di play
+        # mode (PlayMode test batchmode), timeboxed, dengan pembersihan temp.
+        # Builder terpisah supaya semua builder lama di atas tidak berubah.
+        try:
+            play_mode_builder = getattr(module, "build_play_mode_tool", None)
+            if callable(play_mode_builder):
+                tools = list(tools) + [
+                    play_mode_builder(self.get_service(context), root=root)
+                ]
+        except Exception:
+            pass
         registered: List[Any] = []
         for tool in tools:
             try:

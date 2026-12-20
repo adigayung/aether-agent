@@ -816,6 +816,38 @@ def build_component_tools(
     return [cls(service, root=root) for cls in COMPONENT_TOOL_CLASSES]
 
 
+# --- Tahap 14: tool play_mode (additive, modul terpisah) -------------------
+# ``unity3d.coder.play_mode`` tinggal di ``tools/play_mode_tools.py``. Nama di
+# sini hanya di re-export supaya ``extension.py`` bisa mendaftarkannya lewat
+# ``getattr(module, builder_name)`` tanpa mengubah kontrak tool lama.
+_PLAY_MODE_PUBLIC_NAMES = (
+    "PlayModeTool",
+    "build_play_mode_tool",
+)
+
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from play_mode_tools import (  # noqa: E402,F401
+        PlayModeTool,
+        build_play_mode_tool,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu14
+    import sys as _sys14
+
+    _play_mod = _sys14.modules.get("play_mode_tools")
+    if _play_mod is None:
+        _spec14 = _ilu14.spec_from_file_location(
+            "play_mode_tools",
+            str(Path(__file__).resolve().parent / "play_mode_tools.py"),
+        )
+        if _spec14 is None or _spec14.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load play_mode_tools.py")
+        _play_mod = _ilu14.module_from_spec(_spec14)
+        _sys14.modules["play_mode_tools"] = _play_mod
+        _spec14.loader.exec_module(_play_mod)
+    globals().update({_n: getattr(_play_mod, _n) for _n in _PLAY_MODE_PUBLIC_NAMES})
+
+
 # --- Tahap 10: rebind nama duplikat ke file pecahan (definisi lama dihapus) ---
 # Definisi tunggal tiap nama ada di file pecahan; di sini hanya import ulang.
 from scene_tools import (  # noqa: E402,F401
@@ -1062,6 +1094,7 @@ __all__ = [
     "build_character_controller_set_tool",
     "build_navmesh_agent_set_tool",
     "build_screenshot_tool",
+    "build_play_mode_tool",
     "build_component_tools",
     "build_setting_tools",
     "ADDABLE_COMPONENTS",
@@ -1086,6 +1119,7 @@ __all__ = [
     "CharacterControllerSetTool",
     "NavMeshAgentSetTool",
     "ScreenshotTool",
+    "PlayModeTool",
     "COMPONENT_TOOL_CLASSES",
     "SETTING_TOOL_CLASSES",
     "IMPORT_PROFILES",
