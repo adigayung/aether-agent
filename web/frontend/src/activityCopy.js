@@ -37,6 +37,11 @@ export const READ_SUMMARY_MAX_FILES = 5;
 export const RESULT_SIZE_WARN_TOKENS = 10000;
 export const SEARCH_QUERY_MAX_CHARS = 60;
 
+// Panjang maksimum TASK yang disalin pada baris "Task:" di header [AGENT].
+// Task yang lebih panjang dipotong di batas ini + penanda "… [dipotong]".
+export const TASK_COPY_MAX_CHARS = 1000;
+export const TASK_COPY_TRUNCATION_SUFFIX = "… [dipotong]";
+
 // ---------------------------------------------------------------------------
 // TABEL TUNGGAL: jenis aktivitas -> warna label + ikon (TAMPILAN SAJA).
 // Dipakai oleh AgentActivity.vue untuk mewarnai label + mengganti ikon baris
@@ -693,6 +698,21 @@ function buildFinalReportSection(events) {
   return report == null ? null : ["[FINAL REPORT]", "", report].join("\n");
 }
 
+// Baris "Task:" untuk header [AGENT] (TAMPILAN SAJA).
+//   - Baris baru di dalam task diringkas jadi satu baris (spasi) supaya header
+//     copy tetap ringkas.
+//   - Task > TASK_COPY_MAX_CHARS dipotong di 1000 karakter + "… [dipotong]".
+//   - Task pendek ditampilkan utuh apa adanya.
+//   - Data tidak tersedia (null/undefined/kosong) -> null (baris TIDAK dibuat,
+//     tidak pernah menampilkan "undefined"/"null").
+export function formatTaskForCopy(value) {
+  if (value == null) return null;
+  const oneLine = String(value).replace(/\s+/g, " ").trim();
+  if (!oneLine) return null;
+  if (oneLine.length <= TASK_COPY_MAX_CHARS) return oneLine;
+  return `${oneLine.slice(0, TASK_COPY_MAX_CHARS)}${TASK_COPY_TRUNCATION_SUFFIX}`;
+}
+
 // Bagian [AGENT]: hanya baris yang nilainya ada (provider/model/duration dll
 // bisa kosong untuk task yang belum sempat menjalankan provider).
 function buildAgentHeader(meta) {
@@ -711,6 +731,9 @@ function buildAgentHeader(meta) {
   add("LLM Rounds", m.llmRounds);
   add("Tool Calls", m.toolCalls);
   add("Tokens", m.tokens);
+  // Task asli user: SATU baris setelah "Tokens", dipotong bila > 1000 karakter.
+  // Tidak ditambahkan sama sekali bila datanya tidak tersedia.
+  add("Task", formatTaskForCopy(m.task));
   return ["AETHER AGENT ACTIVITY", "", "[AGENT]", ...rows].join("\n");
 }
 

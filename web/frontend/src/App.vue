@@ -196,6 +196,8 @@ activity = useAgentActivity({
     llmRounds: telemetry.taskLlmRounds.value,
     toolCalls: telemetry.taskToolCalls.value,
     tokens: telemetry.taskTokensLabel.value,
+    // Task asli user (teks yang dikirim) -> baris "Task:" di hasil Copy Activity.
+    task: task.text,
   }),
 });
 

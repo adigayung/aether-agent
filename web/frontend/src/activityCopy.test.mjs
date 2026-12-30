@@ -578,4 +578,101 @@ assert.ok(
 assert.ok(withReport.startsWith("AETHER AGENT ACTIVITY"), "pembuka tetap AETHER AGENT ACTIVITY");
 assert.ok(withReport.includes("Provider: openrouter") && withReport.includes("Model: deepseek/deepseek-v4-flash"));
 
-console.log(`[OK] activityCopy: format benar, urutan kronologis, truncation dari OLDEST, batas ${MAX} untuk activity, [FINAL REPORT] selalu utuh.`);
+// ============================================================================
+// Baris "Task:" di header [AGENT] — task asli yang dikirim user
+// ============================================================================
+// Urutan: baris Task berada TEPAT setelah baris Tokens.
+const taskMeta = {
+  ...meta,
+  tokens: "13.13K",
+  task: 'jangan lakukan apapun kecuali balas pesan saya ini dengan "hallo"',
+};
+const taskText = buildAgentActivityCopy({ events: [], meta: taskMeta });
+const headerBlock = taskText.slice(0, taskText.indexOf("[ACTIVITY]"));
+const headerLines = headerBlock.split("\n");
+const idxTokensLine = headerLines.findIndex((l) => l.startsWith("Tokens: "));
+const idxTaskLine = headerLines.findIndex((l) => l.startsWith("Task: "));
+assert.ok(idxTokensLine !== -1, "baris Tokens ada di header");
+assert.ok(idxTaskLine !== -1, "baris Task ada di header");
+assert.equal(idxTaskLine, idxTokensLine + 1, "baris Task TEPAT setelah baris Tokens");
+assert.equal(
+  headerLines[idxTaskLine],
+  'Task: jangan lakukan apapun kecuali balas pesan saya ini dengan "hallo"',
+  "task pendek ditampilkan utuh apa adanya"
+);
+assert.ok(
+  !headerLines[idxTaskLine].includes("…"),
+  "task pendek TIDAK diberi penanda pemotongan"
+);
+
+// Baris baru di dalam task diringkas jadi SATU baris.
+const multilineTask = buildAgentActivityCopy({
+  events: [],
+  meta: { taskId: "t-multi", task: "baris satu\nbaris dua\r\nbaris\ttiga" },
+});
+const multiHeaderLines = multilineTask.slice(0, multilineTask.indexOf("[ACTIVITY]")).split("\n");
+const multiTaskLines = multiHeaderLines.filter((l) => l.startsWith("Task: "));
+assert.equal(multiTaskLines.length, 1, "task multi-baris tetap jadi SATU baris Task");
+assert.equal(
+  multiTaskLines[0],
+  "Task: baris satu baris dua baris tiga",
+  "baris baru/tab diringkas jadi satu baris (spasi tunggal)"
+);
+
+// Task > 1000 karakter dipotong di 1000 karakter + penanda "… [dipotong]".
+const longTask = "A".repeat(1500);
+const longTaskText = buildAgentActivityCopy({ events: [], meta: { taskId: "t-long", task: longTask } });
+const longTaskLine = longTaskText
+  .slice(0, longTaskText.indexOf("[ACTIVITY]"))
+  .split("\n")
+  .find((l) => l.startsWith("Task: "));
+assert.ok(longTaskLine, "baris Task ada untuk task panjang");
+assert.equal(
+  longTaskLine,
+  `Task: ${"A".repeat(1000)}… [dipotong]`,
+  "task > 1000 karakter dipotong di 1000 karakter + penanda"
+);
+assert.equal(
+  longTaskLine.slice("Task: ".length),
+  `${"A".repeat(1000)}… [dipotong]`,
+  "isi task dipotong tepat di 1000 karakter"
+);
+
+// Task tepat 1000 karakter -> utuh, TANPA penanda pemotongan.
+const exactTask = "B".repeat(1000);
+const exactTaskText = buildAgentActivityCopy({ events: [], meta: { taskId: "t-exact", task: exactTask } });
+const exactTaskLine = exactTaskText
+  .slice(0, exactTaskText.indexOf("[ACTIVITY]"))
+  .split("\n")
+  .find((l) => l.startsWith("Task: "));
+assert.equal(exactTaskLine, `Task: ${exactTask}`, "task tepat 1000 karakter disalin utuh");
+
+// Data task TIDAK tersedia -> baris Task tidak ditampilkan sama sekali.
+for (const missing of [undefined, null, "", "   ", "\n\t "]) {
+  const noTaskText = buildAgentActivityCopy({
+    events: [],
+    meta: { taskId: "t-none", task: missing },
+  });
+  const noTaskHeader = noTaskText.slice(0, noTaskText.indexOf("[ACTIVITY]"));
+  assert.ok(
+    !noTaskHeader.split("\n").some((l) => l.startsWith("Task: ")),
+    `task tidak tersedia (${JSON.stringify(missing)}) -> baris Task tidak ditampilkan`
+  );
+  assert.ok(
+    !/Task: (undefined|null)/.test(noTaskText),
+    "tidak pernah muncul 'Task: undefined' / 'Task: null'"
+  );
+}
+// Meta tanpa field task sama sekali (payload lama) -> tidak ada baris Task.
+const legacyText = buildAgentActivityCopy({ events: [], meta: { taskId: "t-legacy", status: "completed" } });
+assert.ok(
+  !legacyText.split("\n").some((l) => l.startsWith("Task: ")),
+  "meta tanpa field task -> tanpa baris Task (tanpa undefined/null)"
+);
+// "Task ID:" tetap ada dan TIDAK tertukar dengan baris "Task:".
+assert.ok(
+  legacyText.split("\n").some((l) => l.startsWith("Task ID: t-legacy")),
+  "baris Task ID tidak terpengaruh perubahan"
+);
+
+console.log(`[OK] activityCopy: format benar, urutan kronologis, truncation dari OLDEST, batas ${MAX} untuk activity, [FINAL REPORT] selalu utuh, baris Task (1000 char + … [dipotong]) tepat setelah Tokens.`);
