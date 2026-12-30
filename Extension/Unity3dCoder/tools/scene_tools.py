@@ -347,6 +347,7 @@ using UnityEngine;
 
 public static class AetherTools_Attach
 {
+__FIND_DEEP__
     private const string ResultPath = @"__RESULT__";
     private const string ScenePath = @"__SCENE__";
     private const string ObjectName = @"__OBJECT__";
@@ -417,7 +418,7 @@ public static class AetherTools_Attach
         try
         {
             var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
-            var go = GameObject.Find(ObjectName);
+            var go = FindDeep(ObjectName);
             if (go == null)
             {
                 WriteResult(Payload(Field("status", "NOT_FOUND"), Field("game_object", Esc(ObjectName))));
@@ -492,6 +493,51 @@ def _cs_literal(text: Any) -> str:
     return quote + body + quote
 
 
+#: Blok C# ``FindDeep`` yang disisipkan ke setiap script scene_* supaya
+#: ``GameObject.Find`` (yang hanya mencari ROOT scene) diganti pencarian rekursif
+#: sampai ke dalam Canvas / Panel / Button. Satu sumber, dipakai semua template.
+_FIND_DEEP_CS = r'''    private static GameObject FindDeep(GameObject root, string name)
+    {
+        if (root == null) { return null; }
+        if (root.name == name) { return root; }
+        Transform transform = root.transform;
+        for (int i = 0; i < transform.childCount; i++)
+        {
+            GameObject found = FindDeep(transform.GetChild(i).gameObject, name);
+            if (found != null) { return found; }
+        }
+        return null;
+    }
+
+    private static GameObject FindDeep(string name)
+    {
+        GameObject[] roots = EditorSceneManager.GetActiveScene().GetRootGameObjects();
+        for (int i = 0; i < roots.Length; i++)
+        {
+            GameObject found = FindDeep(roots[i], name);
+            if (found != null) { return found; }
+        }
+        return null;
+    }
+
+'''
+
+
+def _find_deep_cs(indent: str = "    ") -> str:
+    """Blok C# ``FindDeep`` untuk disisipkan ke template script scene_*.
+
+    ``GameObject.Find`` hanya mengembalikan GameObject di ROOT scene, sehingga
+    objek di dalam ``Canvas/Panel/Button`` tidak pernah ketemu. ``FindDeep``
+    (bentuknya sama dengan helper di ``components_tools.py``) menelusuri
+    seluruh hierarki secara rekursif: setiap root GameObject lalu semua anak
+    sampai ketemu, jadi objek bersarang di bawah Canvas pun ditemukan.
+    """
+    block = _FIND_DEEP_CS.replace("\n    ", "\n" + indent)
+    if indent and indent != "    ":
+        block = indent + block.lstrip()
+    return block
+
+
 def _build_attach_script(
     result_path: str,
     scene_arg: str,
@@ -508,6 +554,7 @@ def _build_attach_script(
         pairs.append(_cs_literal(fields[key]))
     return (
         _ATTACH_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__FIND_DEEP__", _find_deep_cs())
         .replace("__SCENE__", _verbatim(scene_arg))
         .replace("__OBJECT__", _verbatim(go_name))
         .replace("__CLASS__", _verbatim(class_name))
@@ -959,6 +1006,7 @@ using UnityEngine;
 
 public static class AetherTools_Detach
 {
+__FIND_DEEP__
     private const string ResultPath = @"__RESULT__";
     private const string ScenePath = @"__SCENE__";
     private const string ObjectName = @"__OBJECT__";
@@ -1003,7 +1051,7 @@ public static class AetherTools_Detach
         try
         {
             var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
-            var go = GameObject.Find(ObjectName);
+            var go = FindDeep(ObjectName);
             if (go == null)
             {
                 WriteResult(Payload(Field("status", "NOT_FOUND"), Field("game_object", Esc(ObjectName))));
@@ -1058,6 +1106,7 @@ def _build_detach_script(
     """Isi file sementara ``Assets/Editor/AetherTools_Detach.cs``."""
     return (
         _DETACH_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__FIND_DEEP__", _find_deep_cs())
         .replace("__SCENE__", _verbatim(scene_arg))
         .replace("__OBJECT__", _verbatim(go_name))
         .replace("__CLASS__", _verbatim(class_name))
@@ -1537,6 +1586,7 @@ using UnityEngine;
 
 public static class AetherTools_Create
 {
+__FIND_DEEP__
     private const string ResultPath = @"__RESULT__";
     private const string ScenePath = @"__SCENE__";
     private const string ObjectName = @"__OBJECT__";
@@ -1601,7 +1651,7 @@ public static class AetherTools_Create
             GameObject parentGo = null;
             if (ParentName.Length > 0)
             {
-                parentGo = GameObject.Find(ParentName);
+                parentGo = FindDeep(ParentName);
                 if (parentGo == null)
                 {
                     WriteResult(Payload(
@@ -1612,7 +1662,7 @@ public static class AetherTools_Create
                 }
             }
 
-            if (GameObject.Find(ObjectName) != null)
+            if (FindDeep(ObjectName) != null)
             {
                 WriteResult(Payload(
                     Field("status", "ALREADY_EXISTS"),
@@ -1726,6 +1776,7 @@ def _build_create_script(
     """Isi file sementara ``Assets/Editor/AetherTools_Create.cs``."""
     return (
         _CREATE_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__FIND_DEEP__", _find_deep_cs())
         .replace("__SCENE__", _verbatim(scene_arg))
         .replace("__OBJECT__", _verbatim(go_name))
         .replace("__TYPE__", _verbatim(object_type))
@@ -2255,6 +2306,7 @@ using UnityEngine;
 
 public static class AetherTools_Move
 {
+__FIND_DEEP__
     private const string ResultPath = @"__RESULT__";
     private const string ScenePath = @"__SCENE__";
     private const string ObjectName = @"__OBJECT__";
@@ -2320,7 +2372,7 @@ public static class AetherTools_Move
         try
         {
             var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
-            GameObject go = GameObject.Find(ObjectName);
+            GameObject go = FindDeep(ObjectName);
             if (go == null)
             {
                 WriteResult(Payload(
@@ -2390,6 +2442,7 @@ def _build_move_script(
     """Isi file sementara ``Assets/Editor/AetherTools_Move.cs``."""
     return (
         _MOVE_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__FIND_DEEP__", _find_deep_cs())
         .replace("__SCENE__", _verbatim(scene_arg))
         .replace("__OBJECT__", _verbatim(go_name))
         .replace("__POSITION__", _vector_literal(position))
@@ -2902,6 +2955,7 @@ using UnityEngine;
 
 public static class AetherTools_Delete
 {
+__FIND_DEEP__
     private const string ResultPath = @"__RESULT__";
     private const string ScenePath = @"__SCENE__";
     private const string ObjectName = @"__OBJECT__";
@@ -2950,7 +3004,7 @@ public static class AetherTools_Delete
         try
         {
             var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
-            GameObject go = GameObject.Find(ObjectName);
+            GameObject go = FindDeep(ObjectName);
             if (go == null)
             {
                 WriteResult(Payload(
@@ -2986,6 +3040,7 @@ def _build_delete_script(result_path: str, scene_arg: str, go_name: str) -> str:
     """Isi file sementara ``Assets/Editor/AetherTools_Delete.cs``."""
     return (
         _DELETE_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__FIND_DEEP__", _find_deep_cs())
         .replace("__SCENE__", _verbatim(scene_arg))
         .replace("__OBJECT__", _verbatim(go_name))
     )
@@ -3760,6 +3815,7 @@ using UnityEngine;
 
 public static class AetherTools_SetParent
 {
+__FIND_DEEP__
     private const string ResultPath = @"__RESULT__";
     private const string ScenePath = @"__SCENE__";
     private const string ObjectName = @"__OBJECT__";
@@ -3809,7 +3865,7 @@ public static class AetherTools_SetParent
         try
         {
             var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
-            GameObject go = GameObject.Find(ObjectName);
+            GameObject go = FindDeep(ObjectName);
             if (go == null)
             {
                 WriteResult(Payload(
@@ -3818,7 +3874,7 @@ public static class AetherTools_SetParent
                 return;
             }
 
-            GameObject parent = GameObject.Find(ParentName);
+            GameObject parent = FindDeep(ParentName);
             if (parent == null)
             {
                 WriteResult(Payload(
@@ -3875,6 +3931,7 @@ def _build_set_parent_script(
     """Isi file sementara ``Assets/Editor/AetherTools_SetParent.cs``."""
     return (
         _SET_PARENT_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__FIND_DEEP__", _find_deep_cs())
         .replace("__SCENE__", _verbatim(scene_arg))
         .replace("__OBJECT__", _verbatim(go_name))
         .replace("__PARENT__", _verbatim(parent_name))
@@ -4143,6 +4200,7 @@ using UnityEngine;
 
 public static class AetherTools_SetTag
 {
+__FIND_DEEP__
     private const string ResultPath = @"__RESULT__";
     private const string ScenePath = @"__SCENE__";
     private const string ObjectName = @"__OBJECT__";
@@ -4208,7 +4266,7 @@ public static class AetherTools_SetTag
         try
         {
             var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
-            GameObject go = GameObject.Find(ObjectName);
+            GameObject go = FindDeep(ObjectName);
             if (go == null)
             {
                 WriteResult(Payload(
@@ -4258,6 +4316,7 @@ def _build_set_tag_script(
     """Isi file sementara ``Assets/Editor/AetherTools_SetTag.cs``."""
     return (
         _SET_TAG_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__FIND_DEEP__", _find_deep_cs())
         .replace("__SCENE__", _verbatim(scene_arg))
         .replace("__OBJECT__", _verbatim(go_name))
         .replace("__TAG__", _verbatim(tag_name))
@@ -4467,6 +4526,7 @@ using UnityEngine;
 
 public static class AetherTools_AddComponent
 {
+__FIND_DEEP__
     private const string ResultPath = @"__RESULT__";
     private const string ScenePath = @"__SCENE__";
     private const string ObjectName = @"__OBJECT__";
@@ -4526,7 +4586,7 @@ public static class AetherTools_AddComponent
         try
         {
             var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
-            GameObject go = GameObject.Find(ObjectName);
+            GameObject go = FindDeep(ObjectName);
             if (go == null)
             {
                 WriteResult(Payload(
@@ -4594,6 +4654,7 @@ def _build_add_component_script(
     """Isi file sementara ``Assets/Editor/AetherTools_AddComponent.cs``."""
     return (
         _ADD_COMPONENT_SCRIPT_TEMPLATE.replace("__RESULT__", _verbatim(result_path))
+        .replace("__FIND_DEEP__", _find_deep_cs())
         .replace("__SCENE__", _verbatim(scene_arg))
         .replace("__OBJECT__", _verbatim(go_name))
         .replace("__COMPONENT__", _verbatim(component_name))

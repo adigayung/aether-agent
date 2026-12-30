@@ -253,6 +253,31 @@ def test_generated_script_sets_clip_loop_and_volume(
     assert out["status"] == "ok", out
 
 
+# ---------------------------------------------------------------------------
+# AudioListener guarantee (scene must have a listener, added on Main Camera)
+# ---------------------------------------------------------------------------
+def test_generated_script_ensures_an_audio_listener(
+    tool, workspace, tools_module, monkeypatch
+):
+    cli = FakeCli(
+        workspace,
+        result=_ok_result(),
+        scene_after=_scene_text(guid=CLIP_GUID, loop=1, volume="0.8"),
+    )
+    _run(tool, workspace, cli, monkeypatch=monkeypatch, tools_module=tools_module)
+    script = cli.script_texts[0]
+    assert "UnityEngine.Object.FindObjectOfType(typeof(AudioListener)) == null" in script
+    assert 'GameObject host = GameObject.Find("Main Camera");' in script
+    assert "host.AddComponent<AudioListener>();" in script
+    assert "bool listenerAdded = false;" in script
+    # the listener is ensured BEFORE the scene is saved
+    assert script.index("AudioListener") < script.index("EditorSceneManager.SaveScene(scene)")
+    # an existing listener anywhere in the scene short-circuits the whole block
+    assert script.index("typeof(AudioListener)) == null") < script.index(
+        "host.AddComponent<AudioListener>();"
+    )
+
+
 def test_loop_false_is_embedded_in_the_script(tool, workspace, tools_module, monkeypatch):
     cli = FakeCli(
         workspace,

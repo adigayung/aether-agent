@@ -247,7 +247,7 @@ def test_generated_script_destroys_and_saves(tool, workspace, tools_module, monk
     assert "public static void DeleteGameObject()" in script_text
     assert f'private const string ObjectName = @"{PLAYER}";' in script_text
     assert "EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single)" in script_text
-    assert "GameObject go = GameObject.Find(ObjectName);" in script_text
+    assert "GameObject go = FindDeep(ObjectName);" in script_text
     assert "UnityEngine.Object.DestroyImmediate(go);" in script_text
     assert "EditorSceneManager.SaveScene(scene)" in script_text
     assert 'BoolField("deleted", true)' in script_text

@@ -538,6 +538,28 @@ public static class AetherTools_AudioSetClip
             source.loop = LoopFlag;
             source.volume = VolumeValue;
 
+            // FIX: audio_set_clip — AudioSource tidak terdengar tanpa AudioListener.
+            bool listenerAdded = false;
+            if (UnityEngine.Object.FindObjectOfType(typeof(AudioListener)) == null)
+            {
+                GameObject host = GameObject.Find("Main Camera");
+                if (host == null)
+                {
+                    Camera anyCamera = UnityEngine.Object.FindObjectOfType(typeof(Camera)) as Camera;
+                    if (anyCamera != null) { host = anyCamera.gameObject; }
+                }
+                if (host == null)
+                {
+                    host = new GameObject("Main Camera");
+                    host.AddComponent<Camera>();
+                }
+                if (host.GetComponent<AudioListener>() == null)
+                {
+                    host.AddComponent<AudioListener>();
+                    listenerAdded = true;
+                }
+            }
+
             EditorSceneManager.MarkSceneDirty(scene);
             bool saved = EditorSceneManager.SaveScene(scene);
             AssetDatabase.SaveAssets();
@@ -549,6 +571,7 @@ public static class AetherTools_AudioSetClip
                 Field("clip_name", Esc(source.clip != null ? source.clip.name : "")),
                 Field("file_id", Esc(fileId)),
                 BoolField("added", added),
+                BoolField("listener_added", listenerAdded),
                 BoolField("loop", source.loop),
                 NumberField("volume", source.volume),
                 BoolField("saved", saved)));
@@ -588,7 +611,8 @@ class AudioSetClipTool(_UnityCliAssetTool):
         "installed Unity Editor from the command line: a temporary "
         "Assets/Editor/AetherTools_AudioSetClip.cs script is written (GameObject.Find -> "
         "AssetDatabase.LoadAssetAtPath<AudioClip> -> GetComponent<AudioSource>() ?? "
-        "AddComponent<AudioSource>() -> clip / loop / volume -> EditorSceneManager.SaveScene), "
+        "AddComponent<AudioSource>() -> clip / loop / volume -> AudioListener ensured on the "
+        "Main Camera when the scene has none -> EditorSceneManager.SaveScene), "
         "Unity runs in batchmode (-batchmode -nographics -quit -projectPath <workspace> "
         "-executeMethod AetherTools_AudioSetClip.SetClip -logFile <temp log>, 120s timeout) and "
         "the script plus its .meta are removed again afterwards. Args: target (exact m_Name), "
@@ -792,6 +816,7 @@ class AudioSetClipTool(_UnityCliAssetTool):
             "volume": float(volume),
             "file_id": file_id,
             "audio_source_added": bool(result.get("added")),
+            "listener_added": bool(result.get("listener_added")),
             "clip_set": True,
             "unity_status": status,
             "unity_result": result,

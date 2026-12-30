@@ -51,6 +51,23 @@ _PROJECT_MAP_READ_TOOLS = frozenset({
     "project_map_status",
 })
 
+#: Tool "aktivasi" yang TIDAK mengubah file apa pun: hanya menyalakan state
+#: per-task di memori proses (mis. ``enable_tool_group`` -> mengaktifkan grup
+#: tool Extension untuk task berjalan, lihat tools/tool_groups.py). Tidak ada
+#: tulis/hapus file, tidak ada command, tidak ada network -> aman seperti tool
+#: baca, sehingga tidak boleh memicu prompt approval (sebelumnya jatuh ke
+#: ActionClass.UNKNOWN -> require_approval).
+_SAFE_ACTIVATION_TOOLS = frozenset({
+    "enable_tool_group",
+})
+
+#: Tool review read-only (lihat tools/review.py): hanya membaca perubahan /
+#: diff (git diff / diff internal), tanpa menulis apa pun.
+_REVIEW_READ_TOOLS = frozenset({
+    "review_changes",
+    "diff_file",
+})
+
 #: Tool Project Map yang MENULIS file map di dalam project
 #: (`<root>/.aether/map/*.json`) lewat engine Atlas/RIG (lihat
 #: tools/project_map.py + projects/project_map.py). Hanya Agent yang punya.
@@ -120,6 +137,10 @@ class ActionClassifier:
         if name in _COMMAND_TOOLS:
             return ActionClass.COMMAND_EXECUTION
         if name in _PROJECT_MAP_READ_TOOLS:
+            return ActionClass.READ_ONLY
+        if name in _SAFE_ACTIVATION_TOOLS:
+            return ActionClass.READ_ONLY
+        if name in _REVIEW_READ_TOOLS:
             return ActionClass.READ_ONLY
         if name in _PROJECT_MAP_WRITE_TOOLS:
             return ActionClass.WORKSPACE_WRITE

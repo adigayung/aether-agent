@@ -238,7 +238,7 @@ def test_happy_path_creates_temp_script_runs_cli_and_cleans_up(
     for needle in (
         "public static void AttachComponent()",
         "EditorSceneManager.OpenScene",
-        "GameObject.Find",
+        "FindDeep",
         "GetComponent",
         "AddComponent",
         "SetField",

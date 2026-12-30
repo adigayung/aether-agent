@@ -135,17 +135,18 @@ def main() -> int:
     for group in ("unity", "playwright"):
         d = manager.check("enable_tool_group", {"group": group})
         _expect(
-            not d.allowed and d.requires_approval,
-            f"enable_tool_group({group}) HARUS tetap minta approval",
+            d.allowed and not d.requires_approval,
+            f"enable_tool_group({group}) harus ALLOW tanpa approval "
+            "(hanya menyalakan grup tool, tidak mengubah file)",
         )
         print(f"[4] enable_tool_group(group='{group}') -> allowed={d.allowed} "
               f"requires_approval={d.requires_approval}")
 
-    # Grup campuran (blender + unity) -> tetap minta approval (tidak semua exempt)
+    # Grup campuran (blender + unity) -> juga ALLOW tanpa approval.
     d = manager.check("enable_tool_group", {"group": ["blender", "unity"]})
     _expect(
-        not d.allowed and d.requires_approval,
-        "enable_tool_group dengan grup non-Blender harus tetap minta approval",
+        d.allowed and not d.requires_approval,
+        "enable_tool_group grup campuran harus ALLOW tanpa approval",
     )
     print(f"[4] enable_tool_group(group=['blender','unity']) -> allowed={d.allowed} "
           f"requires_approval={d.requires_approval}")
@@ -249,6 +250,16 @@ def main() -> int:
     _expect(not gate_calls, f"enable_tool_group(blender) TIDAK boleh minta approval: {gate_calls}")
     print("[8a] executor enable_tool_group(group='blender') -> approval gate TIDAK dipanggil")
 
+    # 8a-2. enable_tool_group(group="unity") -> JUGA tanpa prompt approval.
+    #       Hanya menyalakan state grup tool per-task (bukan grup Extension yang
+    #       di-exempt di setting global), tapi memang tidak mengubah file.
+    executor.execute_tool_call(ToolCall.create("enable_tool_group", {"group": "unity"}))
+    _expect(
+        not gate_calls,
+        f"enable_tool_group(unity) TIDAK boleh minta approval: {gate_calls}",
+    )
+    print("[8a-2] executor enable_tool_group(group='unity') -> approval gate TIDAK dipanggil")
+
     # 8b. tool Blender yang MENULIS output (thumbnail) -> tanpa prompt approval.
     # 8b. tool Blender yang MENULIS output (thumbnail) -> tanpa prompt approval.
     # Daftarkan tool Blender ASLI lewat mekanisme Extension yang sudah ada,
@@ -294,18 +305,20 @@ def main() -> int:
         f"approval gate TIDAK dipanggil (hasil tool: {str(payload.output)[:70]})"
     )
 
-    # 8c. tool di luar Blender yang sebelumnya minta approval -> gate DIPANGGIL.
-    # (enable_tool_group untuk grup NON-Blender tetap berstatus ASK.)
+    # 8c. tool di luar Blender yang memang harus approval -> gate DIPANGGIL.
+    #     (enable_tool_group(group="unity") sendiri TIDAK butuh approval —
+    #      hanya menyalakan grup tool, lihat 8a; jadi dipakai action UNKNOWN
+    #      bawaan sebagai bukti gate masih bekerja.)
     payload_other = executor.execute_tool_call(
-        ToolCall.create("enable_tool_group", {"group": "unity"})
+        ToolCall.create("tool_ajaib_tanpa_kategori", {})
     )
     _expect(
-        len(gate_calls) == 1 and gate_calls[0].get("tool") == "enable_tool_group",
-        f"tool di luar Blender HARUS minta approval: {gate_calls}",
+        len(gate_calls) == 1 and gate_calls[0].get("tool") == "tool_ajaib_tanpa_kategori",
+        f"action yang harus approval HARUS minta approval: {gate_calls}",
     )
     _expect("Approval Required" in str(payload_other.output), "pesan Approval Required hilang")
     print(
-        "[8c] executor enable_tool_group(group='unity') -> approval gate DIPANGGIL "
+        "[8c] executor tool_ajaib_tanpa_kategori (action UNKNOWN) -> approval gate DIPANGGIL "
         f"(tool={gate_calls[0].get('tool')}, target={gate_calls[0].get('target')!r}, "
         "pesan='Approval Required' ada)"
     )

@@ -443,7 +443,7 @@ def test_parent_is_wired_in_generated_script(tool, workspace, tools_module, monk
     )
     script_text = cli.script_texts[0]
     assert f'private const string ParentName = @"{CAMERA_NAME}";' in script_text
-    assert "parentGo = GameObject.Find(ParentName);" in script_text
+    assert "parentGo = FindDeep(ParentName);" in script_text
     assert 'Field("status", "PARENT_NOT_FOUND")' in script_text
     assert "go.transform.SetParent(parentGo.transform, false);" in script_text
     assert out["status"] == "ok", out

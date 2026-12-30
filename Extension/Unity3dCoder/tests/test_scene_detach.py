@@ -251,7 +251,7 @@ def test_happy_path_creates_temp_script_runs_cli_and_cleans_up(
         "public static class AetherTools_Detach",
         "public static void DetachComponent()",
         "EditorSceneManager.OpenScene",
-        "GameObject.Find",
+        "FindDeep",
         "GetComponent",
         "DestroyImmediate(component)",
         "EditorSceneManager.SaveScene",

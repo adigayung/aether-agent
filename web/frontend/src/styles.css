@@ -3180,6 +3180,68 @@ tr:hover .q-copy-btn.hist-copy {
 .act-toggle-label {
   letter-spacing: 0.05em;
 }
+/* ---- TAB FILTER aktivitas Agent Activity (murni tampilan) ----
+   Klik tab hanya MENYEMBUNYIKAN baris (.act-hidden) yang tidak cocok; baris
+   tetap ada di DOM/log. Angka per tab real-time dari item timeline yang
+   sudah ada. Warna aksen tab mengikuti SATU tabel ACTIVITY_VISUALS (lewat
+   inline style dari komponen), tab aktif memakai token warna yang sama. */
+.act-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 0 6px;
+  border-bottom: 1px solid var(--border-soft);
+  margin-bottom: 6px;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-card);
+}
+.act-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-faint);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.7;
+  cursor: pointer;
+  transition: color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+.act-tab:hover {
+  color: var(--text-dim);
+  background: var(--bg-hover);
+}
+.act-tab.active {
+  color: var(--text);
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+.act-tab-count {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-faint);
+  background: rgba(255, 255, 255, 0.045);
+  border-radius: 999px;
+  padding: 0 5px;
+  line-height: 1.6;
+}
+.act-tab.active .act-tab-count {
+  color: var(--text-dim);
+}
+.act-filter-empty {
+  color: var(--text-faint);
+}
+/* Baris yang tidak cocok dengan tab terpilih: disembunyikan, bukan dihapus. */
+.act-row.act-hidden {
+  display: none;
+}
 /* Lapisan 2: detail mentah (daftar file + event TOOL/RESULT/OBSERVATION). */
 .act-detail {
   margin: 3px 0 7px 20px;

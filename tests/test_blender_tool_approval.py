@@ -8,8 +8,9 @@ Kontrak yang diuji:
      -> ALLOW tanpa approval.
   3. Tool Blender BARU (nama arbitrari ber-namespace `blender.coder.`) ikut
      ALLOW tanpa setting ulang (pengecualian berbasis namespace).
-  4. Tool di luar Blender + `enable_tool_group` grup non-Blender + action
-     UNKNOWN bawaan -> TETAP require_approval.
+  4. Tool di luar Blender + action UNKNOWN bawaan -> TETAP require_approval.
+     (`enable_tool_group` sendiri AMAN untuk SEMUA grup: hanya menyalakan
+     state grup tool per-task, tidak menulis file.)
   5. Guard workspace / path terlarang TIDAK dilonggarkan (DENY tetap DENY).
   6. Persisten: policy baru (restart / task baru) membaca setting yang sama.
 
@@ -36,7 +37,12 @@ from agent_ai.permission import (  # noqa: E402
     PermissionManager,
     PermissionPolicy,
 )
-from agent_ai.permission.models import ActionScope, MatrixAction, PolicyMode  # noqa: E402
+from agent_ai.permission.models import (  # noqa: E402
+    ActionClass,
+    ActionScope,
+    MatrixAction,
+    PolicyMode,
+)
 
 SETTINGS_FILE = PROJECT_ROOT / "data" / "settings.json"
 
@@ -114,17 +120,21 @@ def test_non_blender_tools_still_require_approval(tool_name):
     assert d.requires_approval is True
 
 
-@pytest.mark.parametrize("group", ["unity", "playwright"])
-def test_enable_tool_group_other_groups_still_require_approval(group):
+@pytest.mark.parametrize("group", ["blender", "unity", "playwright"])
+def test_enable_tool_group_never_requires_approval(group):
+    """`enable_tool_group` hanya menyalakan state grup tool per-task (tidak
+    menulis file / tidak menjalankan command) -> ALLOW tanpa approval untuk
+    SEMUA grup, bukan hanya grup Extension yang di-exempt."""
     d = _manager().check("enable_tool_group", {"group": group})
-    assert d.allowed is False
-    assert d.requires_approval is True
+    assert d.allowed is True, d.reason
+    assert d.requires_approval is False
+    assert d.action_class is ActionClass.READ_ONLY
 
 
-def test_enable_tool_group_mixed_group_still_requires_approval():
+def test_enable_tool_group_mixed_group_no_approval():
     d = _manager().check("enable_tool_group", {"group": ["blender", "unity"]})
-    assert d.allowed is False
-    assert d.requires_approval is True
+    assert d.allowed is True
+    assert d.requires_approval is False
 
 
 # --------------------------------------------------------------------------- #
@@ -173,4 +183,4 @@ def test_setting_persists_across_new_policy_instance():
     fresh = PermissionManager(policy=PermissionPolicy(PermissionConfig()))
     assert fresh.check("enable_tool_group", {"group": "blender"}).allowed is True
     assert fresh.check("blender.coder.rig_auto_humanoid", {"path": "a.fbx"}).allowed is True
-    assert fresh.check("enable_tool_group", {"group": "unity"}).requires_approval is True
+    assert fresh.check("enable_tool_group", {"group": "unity"}).requires_approval is False

@@ -68,6 +68,7 @@ using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.UI;
+using UnityEngine.EventSystems;
 
 public static class __CLASS__
 {
@@ -165,6 +166,66 @@ _UI_SCRIPT_BODY = r'''
         }
     }
 
+    // FIX: ui-event-system — deteksi EventSystem HANYA di hierarchy scene aktif.
+    // Lookup lama (FindObjectsOfTypeAll) juga mengembalikan komponen dari
+    // prefab/asset di luar scene, sehingga Canvas dibuat tanpa EventSystem di
+    // scene. Sekarang: telusuri root scene aktif (termasuk object inactive +
+    // semua child-nya).
+    private static EventSystem FindEventSystemInScene()
+    {
+        try
+        {
+            UnityEngine.SceneManagement.Scene scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+            if (!scene.IsValid() || !scene.isLoaded) { return null; }
+            GameObject[] roots = scene.GetRootGameObjects();
+            if (roots == null) { return null; }
+            for (int i = 0; i < roots.Length; i++)
+            {
+                GameObject root = roots[i];
+                if (root == null) { continue; }
+                // includeInactive = true -> object inactive (dan child-nya) ikut diperiksa.
+                EventSystem found = root.GetComponentInChildren<EventSystem>(true);
+                if (found != null) { return found; }
+            }
+        }
+        catch (Exception) { }
+        return null;
+    }
+
+    private static bool HasEventSystem()
+    {
+        return FindEventSystemInScene() != null;
+    }
+
+    private static void EnsureEventSystem()
+    {
+        EventSystem existing = FindEventSystemInScene();
+        if (existing != null)
+        {
+            // Sudah ada di scene -> JANGAN buat EventSystem kedua. Cukup pastikan
+            // GameObject + component-nya aktif dan modul input-nya ada.
+            if (!existing.gameObject.activeSelf) { existing.gameObject.SetActive(true); }
+            if (!existing.enabled) { existing.enabled = true; }
+            if (existing.GetComponent<StandaloneInputModule>() == null)
+            {
+                existing.gameObject.AddComponent<StandaloneInputModule>();
+            }
+            return;
+        }
+
+        GameObject go = new GameObject("EventSystem");
+        EventSystem system = go.AddComponent<EventSystem>();
+        if (system == null)
+        {
+            UnityEngine.Object.DestroyImmediate(go);
+            return;
+        }
+        if (go.GetComponent<StandaloneInputModule>() == null)
+        {
+            go.AddComponent<StandaloneInputModule>();
+        }
+    }
+
     private static Canvas FindOrCreateCanvas()
     {
         Canvas existing = null;
@@ -211,6 +272,8 @@ _UI_SCRIPT_BODY = r'''
             if (Kind == "canvas")
             {
                 go = canvas.gameObject;
+                // FIX: ui_create_canvas — Canvas tanpa EventSystem = tombol tidak bisa diklik.
+                EnsureEventSystem();
             }
             else if (Kind == "panel")
             {
@@ -356,6 +419,7 @@ _UI_SCRIPT_BODY = r'''
                 Field("canvas", Esc(canvas.name)),
                 Field("parent", Esc(go.transform.parent != null ? go.transform.parent.name : "")),
                 BoolField("has_rect_transform", go.GetComponent<RectTransform>() != null),
+                BoolField("has_event_system", HasEventSystem()),
                 Field("file_id", ObjectFileId(go)),
                 BoolField("saved", saved)));
         }
@@ -967,7 +1031,7 @@ def build_ui_tools(service, root=None, base_module=None) -> List[Any]:
     """Tools 32..37: dedicated UI tools."""
     base = _make_ui_base(base_module)
     specs = [
-        ("ui_create_canvas", "canvas", "Create a Canvas (Render Mode Screen Space Overlay / Camera / World Space) with a CanvasScaler Reference Resolution."),
+        ("ui_create_canvas", "canvas", "Create a Canvas (Render Mode Screen Space Overlay / Camera / World Space) with a CanvasScaler Reference Resolution. An EventSystem + StandaloneInputModule is added when the ACTIVE SCENE has none (buttons stay clickable). The lookup walks the active scene hierarchy only (inactive objects and their children included, prefab/asset EventSystems ignored): an EventSystem already in the scene is reused (re-activated when it was inactive, missing StandaloneInputModule added to it) and never duplicated."),
         ("ui_create_text", "text", "Create a Text element under a Canvas (RectTransform): text, font size, color, alignment, position."),
         ("ui_create_button", "button", "Create a Button with a child Text under a Canvas: label, normal / highlighted / pressed colors and an optional OnClick method."),
         ("ui_create_image", "image", "Create an Image under a Canvas for HUD / icon / background: sprite, color, fill amount."),

@@ -46,6 +46,16 @@ import {
   rawPreview,
   RESULT_SIZE_WARN_TOKENS,
 } from "../activityCopy.js";
+// TAB FILTER Agent Activity (murni tampilan): menyembunyikan baris yang tidak
+// cocok dengan tab terpilih. Tidak menghapus log / tidak mengubah payload.
+import {
+  ACTIVITY_FILTER_TABS,
+  ACTIVITY_FILTER_DEFAULT,
+  activityFilterOf,
+  countActivityFilters,
+  filterActivityItems,
+  normalizeActivityFilter,
+} from "../activityFilter.js";
 
 const props = defineProps({
   events: { type: Array, default: () => [] },
@@ -466,6 +476,9 @@ function describeTool(group, status) {
     at: group.at,
     ts: group.ts,
     kind: "tool",
+    // Nama tool mentah ikut dibawa HANYA untuk klasifikasi tab filter
+    // (activityFilter.js) — tidak ditampilkan, tidak mengubah baris apa pun.
+    tool: group.tool,
     icon: visual.icon,
     color: visual.color,
     title: meta.verb,
@@ -532,6 +545,8 @@ function describeEvent(e, index) {
         ...base,
         key: `status-${index}`,
         kind: "status",
+        // Ditandai gagal HANYA agar ikut tab filter "Error" (status task gagal).
+        state: "err",
         icon: "✕",
         color: activityVisual("failed").color,
         title: "Task failed",
@@ -546,6 +561,9 @@ function describeEvent(e, index) {
         key: `notice-${index}`,
         kind: "notice",
         icon: d.success === false ? "✕" : "✓",
+        // `state: "err"` hanya menandai kegagalan untuk tab filter "Error";
+        // warna baris tetap diatur lewat `color` di bawah (tampilan lama).
+        state: d.success === false ? "err" : undefined,
         color: d.success === false ? activityVisual("failed").color : undefined,
         title: d.success === false ? "Validation failed" : "Validation completed",
       };
@@ -631,6 +649,70 @@ const timeline = computed(() => {
 });
 
 const empty = computed(() => !timeline.value.length);
+
+// ---------------------------------------------------------------------------
+// TAB FILTER aktivitas (murni tampilan).
+//   - `counts` dihitung dari `timeline` (item yang SUDAH ADA) -> angka tiap tab
+//     ikut berubah real-time saat event baru masuk.
+//   - `visibleTimeline` hanya MENYEMBUNYIKAN baris yang tidak cocok dengan tab
+//     terpilih; `timeline`/`props.events` TIDAK diubah (log tidak dihapus).
+//   - `activeFilter` adalah state lokal komponen dan TIDAK pernah di-reset oleh
+//     event baru, sehingga tab pilihan user bertahan saat aktivitas masuk.
+//   - Logika klasifikasi ada di activityFilter.js agar bisa diuji tanpa UI.
+// ---------------------------------------------------------------------------
+const activeFilter = ref(ACTIVITY_FILTER_DEFAULT);
+
+const filterCounts = computed(() => countActivityFilters(timeline.value));
+
+const filterTabs = computed(() =>
+  ACTIVITY_FILTER_TABS.map((tab) => ({
+    key: tab.key,
+    label: tab.label,
+    count: filterCounts.value[tab.key] || 0,
+    // Kelas warna aksen tab mengikuti jenis aktivitas (SATU tabel
+    // ACTIVITY_VISUALS) — "all"/"error" memakai baris tabel masing-masing.
+    color:
+      tab.key === "all"
+        ? undefined
+        : activityVisual(filterTabVisualKind(tab.key)).color,
+  }))
+);
+
+// "execute" pada tab filter = jenis aktivitas "command" di ACTIVITY_VISUALS.
+function filterTabVisualKind(key) {
+  return key === "execute" ? "command" : key;
+}
+
+function setFilter(key) {
+  activeFilter.value = normalizeActivityFilter(key);
+}
+
+// Baris yang ditampilkan sesuai tab terpilih (urutan & isi baris tidak diubah).
+const showAll = computed(() => normalizeActivityFilter(activeFilter.value) === ACTIVITY_FILTER_DEFAULT);
+const visibleTimeline = computed(() =>
+  filterActivityItems(timeline.value, activeFilter.value)
+);
+
+// Tab terpilih tapi belum ada aktivitas jenis itu (mis. membuka tab "Error"
+// saat belum ada yang gagal) -> tampilkan pemberitahuan ringkas; log tetap aman.
+const filterEmpty = computed(() => !showAll.value && !visibleTimeline.value.length);
+
+// Key baris yang LOLOS filter — dipakai template untuk MENYEMBUNYIKAN baris
+// yang tidak cocok (baris tetap ada di DOM/log, hanya tidak ditampilkan).
+const visibleKeys = computed(() => new Set(visibleTimeline.value.map((item) => item.key)));
+
+function itemFilterClass(item) {
+  const key = activityFilterOf(item);
+  return key ? `flt-${key}` : "";
+}
+
+// Kelas baris aktivitas: bentuk lama `{ dim: item.dim }` DIPERTAHANKAN (kontrak
+// tampilan redup untuk search 0 hasil), ditambah `.act-hidden` saat baris tidak
+// cocok dengan tab filter terpilih.
+function rowClass(item) {
+  const hidden = !showAll.value && !visibleKeys.value.has(item.key);
+  return [{ dim: item.dim }, hidden ? "act-hidden" : ""];
+}
 
 // Warna + ikon baris live "Agent reasoning." — tetap dari SATU tabel.
 const reasoningVisual = activityVisual("reasoning");
@@ -823,6 +905,27 @@ watch(
 
 <template>
   <div ref="scroller" class="term-body act-body" @scroll.passive="onScroll">
+    <!-- TAB FILTER aktivitas (murni tampilan). Klik tab hanya MENYEMBUNYIKAN
+         baris yang tidak cocok; log/event tidak dihapus dan tab terpilih tidak
+         pernah di-reset oleh aktivitas baru. Angka tiap tab ikut real-time. -->
+    <div v-if="!empty" class="act-tabs" role="tablist" aria-label="Filter aktivitas">
+      <button
+        v-for="tab in filterTabs"
+        :key="tab.key"
+        type="button"
+        role="tab"
+        class="act-tab"
+        :class="{ active: activeFilter === tab.key }"
+        :aria-selected="activeFilter === tab.key ? 'true' : 'false'"
+        :data-filter="tab.key"
+        :style="activeFilter === tab.key && tab.color ? { color: tab.color, borderColor: tab.color } : null"
+        @click="setFilter(tab.key)"
+      >
+        <span class="act-tab-label">{{ tab.label }}</span>
+        <span class="act-tab-count">{{ tab.count }}</span>
+      </button>
+    </div>
+
     <div v-if="empty" class="log-line info">
       <span class="msg">
         <template v-if="status === 'running'">AETHER is working…</template>
@@ -838,9 +941,17 @@ watch(
       </button>
     </div>
 
+    <!-- Tab terpilih belum punya aktivitas jenis itu: baris lain DISEMBUNYIKAN
+         (bukan dihapus). -->
+    <div v-if="filterEmpty" class="log-line info act-filter-empty">
+      <span class="msg">No activity in this filter yet.</span>
+    </div>
+
     <template v-for="item in timeline" :key="item.key">
-      <!-- Lapisan 1: baris aktivitas ringkas (satu aktivitas = satu baris). -->
-      <div :class="['act-row', item.kind, item.state, { dim: item.dim }]" :style="item.dim ? { opacity: 0.45 } : null">
+      <!-- Lapisan 1: baris aktivitas ringkas (satu aktivitas = satu baris).
+           `.act-hidden` diberikan saat baris tidak cocok dengan tab terpilih:
+           baris DISEMBUNYIKAN saja (CSS), log tidak dihapus. -->
+      <div :class="['act-row', item.kind, item.state, itemFilterClass(item), rowClass(item)]" :style="item.dim ? { opacity: 0.45 } : null">
         <span class="act-time">{{ stamp(item.ts) }}</span>
         <span class="act-ico" aria-hidden="true">{{ item.icon }}</span>
         <span class="act-title" :style="item.color ? { color: item.color } : null" :title="item.title">{{ item.title }}</span>
@@ -864,8 +975,9 @@ watch(
         </button>
       </div>
 
-      <!-- Lapisan 2: detail mentah (hanya dirender saat baris dibuka). -->
-      <div v-if="isOpen(item.key)" class="act-detail">
+      <!-- Lapisan 2: detail mentah (hanya dirender saat baris dibuka; ikut
+           tersembunyi saat barisnya tidak cocok dengan tab terpilih). -->
+      <div v-if="isOpen(item.key) && (showAll || visibleKeys.has(item.key))" class="act-detail">
         <div v-if="item.detailText" class="act-detail-text">{{ item.detailText }}</div>
         <div v-if="item.files && item.files.length" class="act-files">
           <span v-for="(name, fi) in item.files" :key="fi" class="act-file">{{ name }}</span>
@@ -883,8 +995,10 @@ watch(
 
       <!-- Agent Report final: ditampilkan UTUH (tanpa truncate/ellipsis).
            Markdown mengikuti renderer yang sama dengan ReportViewer.
-           Tombol Copy kecil di pojok kiri bawah area report. -->
-      <div v-if="item.reportHtml" class="act-report-block">
+           Tombol Copy kecil di pojok kiri bawah area report.
+           Baris "Task completed" yang memuat report ini termasuk tab LLM,
+           sehingga ikut disembunyikan bila tidak cocok dengan tab terpilih. -->
+      <div v-if="item.reportHtml && (showAll || visibleKeys.has(item.key))" class="act-report-block">
         <!-- eslint-disable-next-line vue/no-v-html -->
         <div class="md act-report" v-html="item.reportHtml"></div>
         <div class="cmsg-actions">

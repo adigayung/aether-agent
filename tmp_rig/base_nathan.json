@@ -1,0 +1,587 @@
+{
+ "ok": true,
+ "report": {
+  "input": "J:\\AETHER_DI_EDIT\\aether-agent\\_blender_test_nathan\\nathan_mesh_only.blend",
+  "output": "J:\\AETHER_DI_EDIT\\aether-agent\\tmp_rig\\base_nathan.fbx",
+  "format_out": "fbx",
+  "output_bytes": 23590540,
+  "armature_name": "Armature",
+  "pose_mode": "auto",
+  "forward_axis_requested": "auto",
+  "report_deformation_test": true,
+  "detected_pose": "t_pose",
+  "arm_angle_deg": 1.531,
+  "forward_axis": "-Y",
+  "forward_detail": {
+   "head_band_offset": -0.016478,
+   "feet_band_offset": -0.055869
+  },
+  "left_right_axis": "X",
+  "landmarks": {
+   "height": 1.869131,
+   "z_min": -0.01305,
+   "z_max": 1.856081,
+   "crotch_z": {
+    "value": 0.641146,
+    "source": "geometry"
+   },
+   "hips_z": {
+    "value": 0.790676,
+    "source": "geometry"
+   },
+   "knee_z": {
+    "value": 0.519652,
+    "source": "percent"
+   },
+   "chest_z": {
+    "value": 1.332724,
+    "source": "percent"
+   },
+   "neck_z": {
+    "value": 1.566366,
+    "source": "percent"
+   },
+   "head_base_z": {
+    "value": 1.641131,
+    "source": "percent"
+   },
+   "ankle_z": {
+    "value": 0.052369,
+    "source": "percent"
+   },
+   "shoulder_z": {
+    "value": 1.482255,
+    "source": "geometry"
+   },
+   "shoulder_lateral": {
+    "value": 0.174502,
+    "source": "geometry"
+   },
+   "arm_span": {
+    "value": 0.959093,
+    "source": "geometry"
+   },
+   "percentages": {
+    "hips_offset": 0.08,
+    "knee": 0.285,
+    "chest": 0.72,
+    "neck": 0.845,
+    "head_base": 0.885
+   }
+  },
+  "limb_landmarks": {
+   ".L": {
+    "fingertip_lateral": -0.927802,
+    "fingertip_forward": 0.008123,
+    "fingertip_z": 1.519088,
+    "wrist_lateral": -0.738181,
+    "wrist_z": 1.522419,
+    "elbow_lateral": -0.487882,
+    "elbow_z": 1.522419,
+    "hand_length": 0.189641,
+    "arm_length": 0.758563,
+    "arm_forward": 0.018605,
+    "arm_axis_samples": 7,
+    "arm_center_offset_max": 0.013217,
+    "leg_axis_lateral": -0.109905,
+    "leg_axis_forward": 0.01047,
+    "leg_axis_samples": 4,
+    "toe_tip_mesh_forward": -0.213505,
+    "toe_tail_forward": -0.213505,
+    "heel_forward": 0.084445,
+    "ball_forward": -0.160408,
+    "hip_joint_z": 0.706565,
+    "knee_z": 0.519652,
+    "ankle_z": 0.052369,
+    "knee_inside_silhouette": true,
+    "ankle_inside_silhouette": true
+   },
+   ".R": {
+    "fingertip_lateral": 0.915919,
+    "fingertip_forward": 0.010472,
+    "fingertip_z": 1.520761,
+    "wrist_lateral": 0.73186,
+    "wrist_z": 1.524878,
+    "elbow_lateral": 0.488903,
+    "elbow_z": 1.524878,
+    "hand_length": 0.184081,
+    "arm_length": 0.736324,
+    "arm_forward": 0.021161,
+    "arm_axis_samples": 7,
+    "arm_center_offset_max": 0.007667,
+    "leg_axis_lateral": 0.107183,
+    "leg_axis_forward": -0.007485,
+    "leg_axis_samples": 4,
+    "toe_tip_mesh_forward": -0.210177,
+    "toe_tail_forward": -0.210177,
+    "heel_forward": 0.085865,
+    "ball_forward": -0.158778,
+    "hip_joint_z": 0.706565,
+    "knee_z": 0.519652,
+    "ankle_z": 0.052369,
+    "knee_inside_silhouette": true,
+    "ankle_inside_silhouette": true
+   }
+  },
+  "vertex_group_count": 19,
+  "vertex_group_names": [
+   "Hips",
+   "Spine",
+   "Chest",
+   "Neck",
+   "Head",
+   "UpperArm.L",
+   "ForeArm.L",
+   "Hand.L",
+   "UpperArm.R",
+   "ForeArm.R",
+   "Hand.R",
+   "UpperLeg.L",
+   "LowerLeg.L",
+   "Foot.L",
+   "Toe.L",
+   "UpperLeg.R",
+   "LowerLeg.R",
+   "Foot.R",
+   "Toe.R"
+  ],
+  "bones_without_weight": [],
+  "bone_count": 19,
+  "bone_names": [
+   "Hips",
+   "Spine",
+   "Chest",
+   "Neck",
+   "Head",
+   "UpperArm.L",
+   "ForeArm.L",
+   "Hand.L",
+   "UpperArm.R",
+   "ForeArm.R",
+   "Hand.R",
+   "UpperLeg.L",
+   "LowerLeg.L",
+   "Foot.L",
+   "Toe.L",
+   "UpperLeg.R",
+   "LowerLeg.R",
+   "Foot.R",
+   "Toe.R"
+  ],
+  "bones": [
+   {
+    "name": "Hips",
+    "parent": null,
+    "head": [
+     0.005183,
+     -0.007951,
+     0.790676
+    ],
+    "tail": [
+     0.005183,
+     -0.007951,
+     1.295342
+    ],
+    "length": 0.504665,
+    "use_deform": true
+   },
+   {
+    "name": "Spine",
+    "parent": "Hips",
+    "head": [
+     0.005183,
+     -0.007951,
+     1.295342
+    ],
+    "tail": [
+     0.005183,
+     -0.007951,
+     1.332724
+    ],
+    "length": 0.037383,
+    "use_deform": true
+   },
+   {
+    "name": "Chest",
+    "parent": "Spine",
+    "head": [
+     0.005183,
+     -0.007951,
+     1.332724
+    ],
+    "tail": [
+     0.005183,
+     -0.007951,
+     1.566366
+    ],
+    "length": 0.233641,
+    "use_deform": true
+   },
+   {
+    "name": "Neck",
+    "parent": "Chest",
+    "head": [
+     0.005183,
+     -0.007951,
+     1.566366
+    ],
+    "tail": [
+     0.005183,
+     -0.007951,
+     1.641131
+    ],
+    "length": 0.074765,
+    "use_deform": true
+   },
+   {
+    "name": "Head",
+    "parent": "Neck",
+    "head": [
+     0.005183,
+     -0.007951,
+     1.641131
+    ],
+    "tail": [
+     0.005183,
+     -0.007951,
+     1.856081
+    ],
+    "length": 0.21495,
+    "use_deform": true
+   },
+   {
+    "name": "UpperArm.L",
+    "parent": "Chest",
+    "head": [
+     -0.169319,
+     0.018605,
+     1.522419
+    ],
+    "tail": [
+     -0.487882,
+     0.018605,
+     1.522419
+    ],
+    "length": 0.318563,
+    "use_deform": true
+   },
+   {
+    "name": "ForeArm.L",
+    "parent": "UpperArm.L",
+    "head": [
+     -0.487882,
+     0.018605,
+     1.522419
+    ],
+    "tail": [
+     -0.738181,
+     0.018605,
+     1.522419
+    ],
+    "length": 0.250299,
+    "use_deform": true
+   },
+   {
+    "name": "Hand.L",
+    "parent": "ForeArm.L",
+    "head": [
+     -0.738181,
+     0.018605,
+     1.522419
+    ],
+    "tail": [
+     -0.927802,
+     0.008123,
+     1.519088
+    ],
+    "length": 0.189939,
+    "use_deform": true
+   },
+   {
+    "name": "UpperArm.R",
+    "parent": "Chest",
+    "head": [
+     0.179685,
+     0.021161,
+     1.524878
+    ],
+    "tail": [
+     0.488903,
+     0.021161,
+     1.524878
+    ],
+    "length": 0.309218,
+    "use_deform": true
+   },
+   {
+    "name": "ForeArm.R",
+    "parent": "UpperArm.R",
+    "head": [
+     0.488903,
+     0.021161,
+     1.524878
+    ],
+    "tail": [
+     0.73186,
+     0.021161,
+     1.524878
+    ],
+    "length": 0.242957,
+    "use_deform": true
+   },
+   {
+    "name": "Hand.R",
+    "parent": "ForeArm.R",
+    "head": [
+     0.73186,
+     0.021161,
+     1.524878
+    ],
+    "tail": [
+     0.915919,
+     0.010472,
+     1.520761
+    ],
+    "length": 0.184415,
+    "use_deform": true
+   },
+   {
+    "name": "UpperLeg.L",
+    "parent": "Hips",
+    "head": [
+     -0.107782,
+     0.009902,
+     0.706565
+    ],
+    "tail": [
+     -0.112028,
+     0.011038,
+     0.519652
+    ],
+    "length": 0.186965,
+    "use_deform": true
+   },
+   {
+    "name": "LowerLeg.L",
+    "parent": "UpperLeg.L",
+    "head": [
+     -0.112028,
+     0.011038,
+     0.519652
+    ],
+    "tail": [
+     -0.106663,
+     -0.001119,
+     0.052369
+    ],
+    "length": 0.467472,
+    "use_deform": true
+   },
+   {
+    "name": "Foot.L",
+    "parent": "LowerLeg.L",
+    "head": [
+     -0.106663,
+     -0.001119,
+     0.052369
+    ],
+    "tail": [
+     -0.106663,
+     -0.160408,
+     0.043024
+    ],
+    "length": 0.159564,
+    "use_deform": true
+   },
+   {
+    "name": "Toe.L",
+    "parent": "Foot.L",
+    "head": [
+     -0.106663,
+     -0.160408,
+     0.043024
+    ],
+    "tail": [
+     -0.106663,
+     -0.213505,
+     0.005641
+    ],
+    "length": 0.064936,
+    "use_deform": true
+   },
+   {
+    "name": "UpperLeg.R",
+    "parent": "Hips",
+    "head": [
+     0.1181,
+     -0.010389,
+     0.706565
+    ],
+    "tail": [
+     0.115184,
+     -0.013271,
+     0.519652
+    ],
+    "length": 0.186958,
+    "use_deform": true
+   },
+   {
+    "name": "LowerLeg.R",
+    "parent": "UpperLeg.R",
+    "head": [
+     0.115184,
+     -0.013271,
+     0.519652
+    ],
+    "tail": [
+     0.099182,
+     -0.00458,
+     0.052369
+    ],
+    "length": 0.467637,
+    "use_deform": true
+   },
+   {
+    "name": "Foot.R",
+    "parent": "LowerLeg.R",
+    "head": [
+     0.099182,
+     -0.00458,
+     0.052369
+    ],
+    "tail": [
+     0.099182,
+     -0.158778,
+     0.043024
+    ],
+    "length": 0.154481,
+    "use_deform": true
+   },
+   {
+    "name": "Toe.R",
+    "parent": "Foot.R",
+    "head": [
+     0.099182,
+     -0.158778,
+     0.043024
+    ],
+    "tail": [
+     0.099182,
+     -0.210177,
+     0.005641
+    ],
+    "length": 0.063556,
+    "use_deform": true
+   }
+  ],
+  "vertex_count": 10828,
+  "unweighted_vertex_count_before_fix": 0,
+  "unweighted_vertex_count_after": 0,
+  "max_influences_after": 4,
+  "cross_side_bleed_count": 280,
+  "cross_side_bleed_max_weight": 0.14141,
+  "head_to_arm_max_weight": 0.0,
+  "weight_cleanup": {
+   "midline_half_band_abs": 0.06542,
+   "midline_half_band_pct_of_height": 0.035,
+   "midline_threshold_rule": "abs(lateral_offset_from_torso_centre) <= 0.035 * mesh_height",
+   "head_region_z_threshold": 1.566366,
+   "head_region_allowed_bones": [
+    "Head",
+    "Neck",
+    "Chest"
+   ],
+   "head_region_removed_arm_bones": [
+    "UpperArm.L",
+    "ForeArm.L",
+    "Hand.L",
+    "UpperArm.R",
+    "ForeArm.R",
+    "Hand.R"
+   ]
+  },
+  "cross_side_bleed_count_before_cleanup": 317,
+  "cross_side_bleed_max_weight_before_cleanup": 0.141284,
+  "cross_side_bleed_count_after_cleanup": 280,
+  "cross_side_bleed_max_weight_after_cleanup": 0.14141,
+  "cross_side_bleed_outside_midline_count_after_cleanup": 0,
+  "cross_side_bleed_outside_midline_max_weight_after_cleanup": 0.0,
+  "head_to_arm_max_weight_before_cleanup": 0.118915,
+  "head_to_arm_max_weight_after_cleanup": 0.0,
+  "removed_weight_assignment_count": 245,
+  "repaired_unweighted_vertex_count": 20,
+  "armature_modifier": {
+   "name": "Armature",
+   "object": "Armature",
+   "use_vertex_groups": true,
+   "use_bone_envelopes": false
+  },
+  "mesh_parent": "Armature",
+  "deformation_test": {
+   "tests": [
+    {
+     "bone": "ForeArm.L",
+     "vertex_moved_percent": 9.512,
+     "max_displacement": 0.534606,
+     "edge_stretch_max": 1.7784,
+     "edge_stretch_over_1_5_count": 4,
+     "still_region_definition": "vertex dominan .R",
+     "still_region_vertex_count": 2774,
+     "still_region_max_displacement": 0.0
+    },
+    {
+     "bone": "UpperLeg.L",
+     "vertex_moved_percent": 17.095,
+     "max_displacement": 0.567949,
+     "edge_stretch_max": 2.1594,
+     "edge_stretch_over_1_5_count": 1,
+     "still_region_definition": "vertex dominan Right/.R",
+     "still_region_vertex_count": 2774,
+     "still_region_max_displacement": 2.3e-05
+    },
+    {
+     "bone": "Head",
+     "vertex_moved_percent": 31.834,
+     "max_displacement": 0.093057,
+     "edge_stretch_max": 1.3852,
+     "edge_stretch_over_1_5_count": 0,
+     "still_region_definition": "vertex dominan UpperLeg/LowerLeg/Foot/Toe",
+     "still_region_vertex_count": 2786,
+     "still_region_max_displacement": 0.0
+    },
+    {
+     "bone": "Spine",
+     "vertex_moved_percent": 63.28,
+     "max_displacement": 0.194769,
+     "edge_stretch_max": 1.3001,
+     "edge_stretch_over_1_5_count": 0,
+     "still_region_definition": "vertex dominan UpperLeg/LowerLeg/Foot/Toe",
+     "still_region_vertex_count": 2786,
+     "still_region_max_displacement": 0.0
+    }
+   ],
+   "pose_reset_residual_max": 0.0
+  },
+  "warnings": [],
+  "manual_fix_required": false,
+  "before": {
+   "objects": 1,
+   "meshes": 1,
+   "armatures": 0,
+   "vertices": 10828,
+   "triangles": 21506,
+   "materials": 1,
+   "has_uv": true
+  },
+  "after": {
+   "objects": 2,
+   "meshes": 1,
+   "armatures": 1,
+   "vertices": 10828,
+   "triangles": 21506,
+   "materials": 1,
+   "has_uv": true
+  },
+  "geometry_unchanged": true
+ }
+}
