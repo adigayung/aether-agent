@@ -13,12 +13,16 @@ temp script + .meta cleanup (also when the CLI raises), an existing script is
 NEVER overwritten, ALREADY_EXISTS from Unity, missing result JSON, timeout,
 license hint, ``Library/`` + non-.cs + outside-Assets guards, path escape,
 missing editor, invalid class name, and the on-disk verification.
+Also regression tests for the Batch-2 smoke bug: the generated script must use
+REAL newlines (no literal ``\n``) and a Unity log with compiler errors must make
+the tool answer error instead of ok.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -58,6 +62,37 @@ GENERATED_BODY = (
     "    }\n"
     "}\n"
 )
+
+
+_CSHARP_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|\bClassName\b')
+_BODY_APPEND_RE = re.compile(r"body\.Append\((.*?)\);\n")
+
+
+def _decode_csharp_literal(text: str) -> str:
+    """Nilai runtime dari satu string literal C# (``\\n`` -> newline, dst.)."""
+    return (
+        text.replace("\\\\", "\x00")
+        .replace('\\"', '"')
+        .replace("\\n", "\n")
+        .replace("\\r", "\r")
+        .replace("\\t", "\t")
+        .replace("\x00", "\\")
+    )
+
+
+def _rendered_script_body(script_text: str, class_name: str) -> str:
+    """Simulasikan isi script yang ditulis C# (``body.Append(...)``) ke disk."""
+    chunks = []
+    for match in _BODY_APPEND_RE.finditer(script_text):
+        expression = match.group(1)
+        parts = []
+        for token in _CSHARP_LITERAL_RE.finditer(expression):
+            if token.group(0) == "ClassName":
+                parts.append(class_name)
+            else:
+                parts.append(_decode_csharp_literal(token.group(1)))
+        chunks.append("".join(parts))
+    return "".join(chunks)
 
 
 def _write(path: Path, text: str) -> Path:
@@ -269,6 +304,78 @@ def test_temp_script_removed_when_cli_raises(tool, workspace, tools_module, monk
     editor_dir = workspace["root"] / "Assets" / "Editor"
     assert not (editor_dir / SCRIPT_NAME).exists()
     assert not editor_dir.exists()
+
+
+# ---------------------------------------------------------------------------
+# regression: Batch-2 smoke bug (literal \n + compile error reported as ok)
+# ---------------------------------------------------------------------------
+def test_generated_script_body_uses_real_newlines(tool, workspace, tools_module, monkeypatch):
+    """C# template harus menulis newline ASLI, bukan escape '\\n' literal (CS1056)."""
+    cli = FakeCli(workspace, result=_ok_result())
+    _run(tool, workspace, cli, monkeypatch=monkeypatch, tools_module=tools_module)
+
+    script_text = cli.script_texts[0]
+    rendered = _rendered_script_body(script_text, "GameManager")
+
+    # isi yang benar-benar ditulis ke disk = GENERATED_BODY
+    assert rendered == GENERATED_BODY
+    # newline asli ada, escape '\n' literal tidak ada
+    assert "\n" in rendered
+    assert "\\n" not in rendered
+    assert rendered.count("\n") == GENERATED_BODY.count("\n")
+    # baris pertama utuh, bukan satu baris raksasa
+    assert rendered.splitlines()[0] == "using UnityEngine;"
+    assert rendered.splitlines()[2] == "public class GameManager : MonoBehaviour"
+
+
+def test_verification_fails_on_literal_backslash_n(tool, workspace, tools_module, monkeypatch):
+    """Script hasil generate yang berisi '\\n' literal harus gagal verifikasi."""
+    one_line = (
+        "using UnityEngine;\\n\\npublic class GameManager : MonoBehaviour\\n{\\n"
+        "    private void Start()\\n    {\\n    }\\n}\\n"
+    )
+    cli = FakeCli(workspace, result=_ok_result(), file_text=one_line)
+    out = _run(tool, workspace, cli, monkeypatch=monkeypatch, tools_module=tools_module)
+    assert out["status"] == "error"
+    assert "Verifikasi script baru gagal" in out["reason"]
+    assert "\\n" in out["reason"]
+
+
+def test_compile_error_in_unity_log_is_error_not_ok(tool, workspace, tools_module, monkeypatch):
+    """Compiler error di log Unity => hasil tool error (bukan ok) dan pesannya menyebut errornya."""
+    cli = FakeCli(
+        workspace,
+        result=_ok_result(),
+        log_text=(
+            "Unity Editor version is 6000.0.23f1\n"
+            "Assets/Scripts/GameManager.cs(2,7): error CS1056: Unexpected character '\\'\n"
+            "Asset import worker finished.\n"
+            "Exiting batchmode.\n"
+        ),
+    )
+    out = _run(tool, workspace, cli, monkeypatch=monkeypatch, tools_module=tools_module)
+    assert out["status"] == "error"
+    assert "CS1056" in out["reason"]
+    assert "compile" in out["reason"].lower()
+    assert out["compile_errors"]
+    assert any("CS1056" in item for item in out["compile_errors"])
+    # status Unity sendiri tetap ok, tapi tool TIDAK boleh melaporkan ok
+    assert out["unity_status"] == "ok"
+
+
+def test_compile_error_is_found_even_when_far_from_log_tail(
+    tool, workspace, tools_module, monkeypatch
+):
+    """Error compile di awal log tetap terdeteksi walau ada banyak baris sesudahnya."""
+    log_text = (
+        "Assets/Scripts/GameManager.cs(2,7): error CS1056: Unexpected character '\\'\n"
+        + "\n".join(f"importing asset {i}" for i in range(60))
+        + "\nExiting batchmode.\n"
+    )
+    cli = FakeCli(workspace, result=_ok_result(), log_text=log_text)
+    out = _run(tool, workspace, cli, monkeypatch=monkeypatch, tools_module=tools_module)
+    assert out["status"] == "error"
+    assert "CS1056" in out["reason"]
 
 
 # ---------------------------------------------------------------------------

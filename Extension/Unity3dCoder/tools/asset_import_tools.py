@@ -481,19 +481,19 @@ public static class AetherTools_CreateScript
             }
 
             var body = new StringBuilder();
-            body.Append("using UnityEngine;\\n");
-            body.Append("\\n");
-            body.Append("public class " + ClassName + " : MonoBehaviour\\n");
-            body.Append("{\\n");
-            body.Append("    // TODO: isi logic di sini.\\n");
-            body.Append("    private void Start()\\n");
-            body.Append("    {\\n");
-            body.Append("    }\\n");
-            body.Append("\\n");
-            body.Append("    private void Update()\\n");
-            body.Append("    {\\n");
-            body.Append("    }\\n");
-            body.Append("}\\n");
+            body.Append("using UnityEngine;\n");
+            body.Append("\n");
+            body.Append("public class " + ClassName + " : MonoBehaviour\n");
+            body.Append("{\n");
+            body.Append("    // TODO: isi logic di sini.\n");
+            body.Append("    private void Start()\n");
+            body.Append("    {\n");
+            body.Append("    }\n");
+            body.Append("\n");
+            body.Append("    private void Update()\n");
+            body.Append("    {\n");
+            body.Append("    }\n");
+            body.Append("}\n");
             File.WriteAllText(ScriptPath, body.ToString(), new UTF8Encoding(false));
 
             // Refresh supaya Unity meng-import script ini dan mengenal class-nya.
@@ -514,6 +514,11 @@ public static class AetherTools_CreateScript
     }
 }
 '''
+
+
+#: Baris compiler error C# di log Unity, mis.
+#: ``Assets/Scripts/Foo.cs(2,7): error CS1056: Unexpected character '\'``.
+_COMPILE_ERROR_RE = re.compile(r"error CS\d+")
 
 
 def _build_create_script_script(result_path: str, script_arg: str, class_name: str) -> str:
@@ -585,8 +590,33 @@ class ScriptCreateTool(_UnityCliAssetTool):
             )
         return f"Unity mengembalikan status yang tidak dikenal: {status!r}."
 
+    @staticmethod
+    def _log_tail(log_path: Path, limit: int = 20) -> List[str]:
+        """Tail log Unity, TAPI baris compiler error selalu disertakan.
+
+        Error compile bisa muncul jauh sebelum akhir log (Unity masih
+        meng-import aset lain setelahnya), jadi memotong 20 baris terakhir saja
+        bisa menyembunyikan penyebab project gagal compile.
+        """
+        tail = _UnityCliAssetTool._log_tail(log_path, limit)
+        try:
+            if not log_path.is_file():
+                return tail
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:  # noqa: BLE001 - best effort
+            return tail
+        merged: List[str] = []
+        for line in [item[:300] for item in lines if _COMPILE_ERROR_RE.search(item)][-limit:] + tail:
+            if line not in merged:
+                merged.append(line)
+        return merged
+
+    def _compile_errors(self, log_tail: List[str]) -> List[str]:
+        """Baris compiler error C# yang ditemukan di log Unity."""
+        return [line for line in log_tail if _COMPILE_ERROR_RE.search(line)]
+
     def _verify(self, script: Path, class_name: str) -> str:
-        """Verifikasi on-disk: file ada, .meta dibuat, class sesuai nama file."""
+        """Verifikasi on-disk: file ada, .meta dibuat, isi script valid (newline asli)."""
         if not script.is_file():
             return (
                 f"file script baru tidak ada di '{script.as_posix()}' setelah Unity selesai "
@@ -602,6 +632,16 @@ class ScriptCreateTool(_UnityCliAssetTool):
             text = script.read_text(encoding="utf-8", errors="replace")
         except Exception as exc:  # noqa: BLE001 - best effort
             return f"script baru tidak bisa dibaca: {type(exc).__name__}: {exc}"
+        if "\\n" in text:
+            return (
+                f"script '{script.name}' berisi escape '\\n' literal (seluruh isi jadi satu "
+                "baris) — newline harus asli; Unity akan gagal compile (CS1056)."
+            )
+        if "\n" not in text or not text.strip():
+            return (
+                f"script '{script.name}' tidak berisi newline asli / isinya kosong "
+                "(verifikasi newline gagal)."
+            )
         if f"class {class_name}" not in text:
             return (
                 f"script '{script.name}' tidak berisi 'class {class_name}' — nama class harus "
@@ -693,6 +733,23 @@ class ScriptCreateTool(_UnityCliAssetTool):
         )
         if error_payload is not None:
             return error_payload
+
+        # Log Unity bisa berisi compiler error untuk script ini walaupun script
+        # hasil generator tetap menulis status ok (mis. escape '\n' literal ->
+        # CS1056). Jangan pernah laporkan ok kalau script gagal compile.
+        log_tail = run.get("log_tail") or []
+        compile_errors = self._compile_errors(log_tail)
+        if compile_errors:
+            return self._error(
+                "Script gagal di-compile Unity: " + "; ".join(compile_errors[:5]),
+                unity_status=status,
+                unity_result=run.get("result"),
+                compile_errors=compile_errors,
+                log_tail=log_tail,
+                command=run.get("command"),
+                returncode=run.get("returncode"),
+                **context,
+            )
 
         failure = self._verify(script, class_name)
         if failure:
