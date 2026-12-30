@@ -432,6 +432,22 @@ class Unity3dCoderExtension(Extension):
                 ]
         except Exception:
             pass
+        # Batch 2 Unity3dCoder (ADDITIVE): ``scene_new`` (buat file .unity baru
+        # berisi Main Camera + Directional Light) dan ``script_create`` (buat
+        # file .cs MonoBehaviour baru + refresh Unity). Builder terpisah supaya
+        # semua builder lama di atas tidak berubah.
+        for batch2_builder_name in (
+            "build_scene_new_tool",
+            "build_script_create_tool",
+        ):
+            try:
+                batch2_builder = getattr(module, batch2_builder_name, None)
+                if callable(batch2_builder):
+                    tools = list(tools) + [
+                        batch2_builder(self.get_service(context), root=root)
+                    ]
+            except Exception:
+                pass
         registered: List[Any] = []
         for tool in tools:
             try:

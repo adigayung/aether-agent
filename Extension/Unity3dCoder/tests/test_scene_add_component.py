@@ -83,6 +83,23 @@ def _scene_text(components=("Transform",)) -> str:
     return text
 
 
+def _scene_text_with_monobehaviour(script_name: str, script_guid="a" * 32) -> str:
+    """Scene ``Player`` yang punya MonoBehaviour script custom (guid != 0).
+
+    scene_parse memberi label komponen ``MonoBehaviour`` untuk dokumen
+    MonoBehaviour tanpa ``m_Name``, jadi verifikasi komponen custom harus
+    menerima label itu.
+    """
+    return _scene_text(("Transform",)) + (
+        f"--- !u!114 &{PLAYER_FILE_ID + 50}\n"
+        "MonoBehaviour:\n"
+        "  m_ObjectHideFlags: 0\n"
+        f"  m_GameObject: {{fileID: {PLAYER_FILE_ID}}}\n"
+        f"  m_Script: {{fileID: 11500000, guid: {script_guid}, type: 3}}\n"
+        f"  m_Name: {script_name}\n"
+    )
+
+
 def _write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -313,21 +330,144 @@ def test_temp_script_removed_when_cli_raises(tool, workspace, tools_module, monk
 # ---------------------------------------------------------------------------
 # pre-flight checks
 # ---------------------------------------------------------------------------
-def test_unsupported_component_is_rejected(tool, workspace, tools_module, monkeypatch):
-    cli = FakeCli(workspace, result=_ok_result("NavMeshAgent"))
+def test_invalid_component_name_is_rejected(tool, workspace, tools_module, monkeypatch):
+    """Batch 2: nama komponen custom (class MonoBehaviour) sekarang BOLEH.
+
+    Yang ditolak pre-flight tinggal nama yang BUKAN identifier C#/dotted
+    (mis. mengandung spasi atau tanda baca) — Unity tidak dijalankan.
+    """
+    cli = FakeCli(workspace, result=_ok_result("Nav Mesh Agent"))
     out = _run(
         tool,
         workspace,
         cli,
         monkeypatch=monkeypatch,
         tools_module=tools_module,
-        component="NavMeshAgent",
+        component="Nav Mesh Agent",
     )
     assert out["status"] == "error"
-    assert "tidak didukung" in out["reason"]
-    assert "Rigidbody" in out["reason"]
+    assert "tidak valid" in out["reason"]
     assert out["unity_status"] == "UNKNOWN_TYPE"
     assert cli.commands == []
+
+
+# ---------------------------------------------------------------------------
+# Batch 2: custom MonoBehaviour (bukan component bawaan Unity)
+# ---------------------------------------------------------------------------
+def test_generated_script_can_resolve_custom_monobehaviour(
+    tool, workspace, tools_module, monkeypatch
+):
+    cli = FakeCli(
+        workspace,
+        result=_ok_result("GameManager"),
+        scene_after=_scene_text_with_monobehaviour("GameManager"),
+    )
+    out = _run(
+        tool,
+        workspace,
+        cli,
+        monkeypatch=monkeypatch,
+        tools_module=tools_module,
+        component="GameManager",
+    )
+    script = cli.script_texts[0]
+    # built-in whitelist dipertahankan, tapi ada fallback ke type custom
+    assert 'return FindCustomComponentType(name);' in script
+    assert "candidate.FullName == name" in script
+    assert "candidate.Name == name" in script
+    assert "typeof(Component).IsAssignableFrom(candidate)" in script
+    assert out["status"] == "ok", out
+    assert out["component"] == "GameManager"
+
+
+def test_namespaced_component_name_is_accepted(tool, workspace, tools_module, monkeypatch):
+    cli = FakeCli(
+        workspace,
+        result=_ok_result("GameNS.GameManager"),
+        scene_after=_scene_text_with_monobehaviour("GameManager"),
+    )
+    out = _run(
+        tool,
+        workspace,
+        cli,
+        monkeypatch=monkeypatch,
+        tools_module=tools_module,
+        component="GameNS.GameManager",
+    )
+    assert out["status"] == "ok", out
+    assert out["component"] == "GameNS.GameManager"
+    script = cli.script_texts[0]
+    assert 'private const string ComponentName = @"GameNS.GameManager";' in script
+    assert "candidate.FullName == name" in script
+
+
+def test_unknown_custom_class_is_a_clear_error(tool, workspace, tools_module, monkeypatch):
+    """Class tidak ada / script belum ter-compile -> pesan jelas sebut nama class."""
+    cli = FakeCli(
+        workspace,
+        result={
+            "status": "UNKNOWN_TYPE",
+            "game_object": PLAYER,
+            "component": "GhostManager",
+        },
+    )
+    out = _run(
+        tool,
+        workspace,
+        cli,
+        monkeypatch=monkeypatch,
+        tools_module=tools_module,
+        component="GhostManager",
+    )
+    assert out["status"] == "error"
+    assert out["unity_status"] == "UNKNOWN_TYPE"
+    assert "GhostManager" in out["reason"]
+    assert "ter-compile" in out["reason"]
+
+
+def test_add_failed_status_is_reported_not_silently_ok(
+    tool, workspace, tools_module, monkeypatch
+):
+    """Unity melaporkan ADD_FAILED -> tool TIDAK pernah mengembalikan status ok."""
+    cli = FakeCli(
+        workspace,
+        result={
+            "status": "ADD_FAILED",
+            "reason": "AddComponent('GameManager') mengembalikan null",
+            "game_object": PLAYER,
+            "component": "GameManager",
+        },
+    )
+    out = _run(
+        tool,
+        workspace,
+        cli,
+        monkeypatch=monkeypatch,
+        tools_module=tools_module,
+        component="GameManager",
+    )
+    assert out["status"] == "error"
+    assert out["unity_status"] == "ADD_FAILED"
+    assert "ADD_FAILED" in out["reason"]
+    assert "GameManager" in out["reason"]
+
+
+def test_custom_component_missing_after_add_fails_verification(
+    tool, workspace, tools_module, monkeypatch
+):
+    """Unity bilang ok tapi scene tidak berubah -> verifikasi scene_parse gagal."""
+    cli = FakeCli(workspace, result=_ok_result("GameManager"), scene_after=_scene_text())
+    out = _run(
+        tool,
+        workspace,
+        cli,
+        monkeypatch=monkeypatch,
+        tools_module=tools_module,
+        component="GameManager",
+    )
+    assert out["status"] == "error"
+    assert "Verifikasi scene_parse gagal" in out["reason"]
+    assert "GameManager" in out["reason"]
 
 
 def test_unknown_gameobject_is_rejected(tool, workspace, tools_module, monkeypatch):

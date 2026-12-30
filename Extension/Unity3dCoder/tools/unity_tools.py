@@ -153,6 +153,7 @@ _SCENE_PUBLIC_NAMES = (
     "SceneSetParentTool",
     "SceneSetTagTool",
     "SceneAddComponentTool",
+    "SceneNewTool",
     "build_scene_attach_tool",
     "build_scene_detach_tool",
     "build_scene_create_tool",
@@ -161,6 +162,7 @@ _SCENE_PUBLIC_NAMES = (
     "build_scene_set_parent_tool",
     "build_scene_set_tag_tool",
     "build_scene_add_component_tool",
+    "build_scene_new_tool",
 )
 
 try:  # jalur normal: direktori tools/ ada di sys.path
@@ -174,6 +176,7 @@ try:  # jalur normal: direktori tools/ ada di sys.path
         SceneSetParentTool,
         SceneSetTagTool,
         SceneAddComponentTool,
+        SceneNewTool,
         build_scene_attach_tool,
         build_scene_detach_tool,
         build_scene_create_tool,
@@ -182,6 +185,7 @@ try:  # jalur normal: direktori tools/ ada di sys.path
         build_scene_set_parent_tool,
         build_scene_set_tag_tool,
         build_scene_add_component_tool,
+        build_scene_new_tool,
     )
 except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
     import importlib.util as _ilu
@@ -892,6 +896,11 @@ from scene_tools import (  # noqa: E402,F401
     _SCENE_FATHER_RE,
     _SCENE_GO_REF_RE,
     _SCENE_LOCAL_POSITION_RE,
+    _SCENE_NEW_EXPECTED_OBJECTS,
+    _SCENE_NEW_METHOD,
+    _SCENE_NEW_SCRIPT_NAME,
+    _SCENE_NEW_SCRIPT_TEMPLATE,
+    _SCENE_NEW_TIMEOUT,
     _SCENE_TAG_RE,
     _SET_PARENT_METHOD,
     _SET_PARENT_SCRIPT_NAME,
@@ -956,6 +965,36 @@ from asset_import_tools import (  # noqa: E402,F401
     _FORBIDDEN_SUFFIXES,
     _build_asset_import_script,
 )
+# --- Batch 2: ``script_create`` (additive, modul asset_import_tools.py) -----
+# Definisi tunggal ada di asset_import_tools.py; di sini hanya re-export supaya
+# extension.py bisa mendaftarkannya lewat ``getattr(module, builder_name)``
+# tanpa mengubah kontrak tool lama (tidak ada rename).
+_SCRIPT_CREATE_PUBLIC_NAMES = (
+    "ScriptCreateTool",
+    "build_script_create_tool",
+)
+
+try:  # jalur normal: direktori tools/ ada di sys.path
+    from asset_import_tools import (  # noqa: E402,F401
+        ScriptCreateTool,
+        build_script_create_tool,
+    )
+except Exception:  # pragma: no cover - AETHER loader memuat modul via file path
+    import importlib.util as _ilu15
+    import sys as _sys15
+
+    _sc_mod = _sys15.modules.get("asset_import_tools")
+    if _sc_mod is None:
+        _spec15 = _ilu15.spec_from_file_location(
+            "asset_import_tools",
+            str(Path(__file__).resolve().parent / "asset_import_tools.py"),
+        )
+        if _spec15 is None or _spec15.loader is None:  # pragma: no cover
+            raise ImportError("Cannot load asset_import_tools.py")
+        _sc_mod = _ilu15.module_from_spec(_spec15)
+        _sys15.modules["asset_import_tools"] = _sc_mod
+        _spec15.loader.exec_module(_sc_mod)
+    globals().update({_n: getattr(_sc_mod, _n) for _n in _SCRIPT_CREATE_PUBLIC_NAMES})
 from material_tools import (  # noqa: E402,F401
     RENDERER_COMPONENTS,
     _MATERIAL_ASSIGN_METHOD,
@@ -1030,6 +1069,9 @@ EXTRA_TOOL_CLASSES: List[type] = [
     TerrainSetHeightTool,
     TerrainPaintTool,
     TerrainPlaceTreeTool,
+    # --- Batch 2 Unity3dCoder: scene_new + script_create (additive) ---
+    SceneNewTool,
+    ScriptCreateTool,
 ]
 
 
@@ -1072,6 +1114,8 @@ __all__ = [
     "build_scene_set_parent_tool",
     "build_scene_set_tag_tool",
     "build_scene_add_component_tool",
+    "build_scene_new_tool",
+    "build_script_create_tool",
     "build_prefab_set_field_tool",
     "build_asset_import_tool",
     "build_prefab_create_from_fbx_tool",
@@ -1141,6 +1185,8 @@ __all__ = [
     "SceneSetParentTool",
     "SceneSetTagTool",
     "SceneAddComponentTool",
+    "SceneNewTool",
+    "ScriptCreateTool",
     "PrefabSetFieldTool",
     "set_injected_root",
     "TOOL_CLASSES",
